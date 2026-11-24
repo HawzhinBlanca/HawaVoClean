@@ -1,3 +1,20 @@
+# Speech evidence and finishing follow-up — 25 November 2026
+
+Local validation complete:233 related checks,strict typing/style and13 frozen
+source-bound pilots passed. Hiss false rejection is fixed with verified local
+speech evidence. Speech-only,stereo-linked level planning avoids noise-floor
+false positives. A separate guarded finishing alternative reduces measured
+stationary mains lines without notching unmeasured harmonics. Natural B control
+is preserved;full Flute output matches the first live upgrade exactly. Music,
+overlap,uncertainty and stereo admission thresholds remain unchanged.
+
+Worker release and fresh real two-stem self-test are pending at this checkpoint.
+No frontend/database/access changes are needed. Cloud AI/reconstruction stay off.
+See audio-auto-followup-20261125.json and the dated speech-evidence-finishing report.
+The previous completed release below remains the verified live baseline.
+
+---
+
 # Automatic quality upgrade — 25 November 2026
 
 Implemented, published and verified live: https://hawzhin.app/audio-cleaner

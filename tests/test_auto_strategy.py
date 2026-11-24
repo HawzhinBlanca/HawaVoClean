@@ -240,3 +240,121 @@ def test_studio_preview_replays_exact_native_source_unit_context(
     with pytest.raises(ValueError, match="not applied"):
         auto._core(audio, sr, "studio", no_speech)
     assert len(calls) == 3
+
+
+@pytest.mark.parametrize("axis", ["mos", "coloration", "discontinuity", "noisiness"])
+def test_finishing_has_a_separate_purpose_but_keeps_local_quality_regression_guards(
+    axis: str,
+) -> None:
+    windows = [evidence(3.0), evidence(3.0)]
+    assert auto._finishing_safe(aggregate_window_evidence(windows))
+    assert auto._candidate_value(aggregate_window_evidence(windows)) is None
+    windows[-1]["quality"][axis] -= 0.3
+    assert not auto._finishing_safe(aggregate_window_evidence(windows))
+
+
+def test_finishing_fallback_is_actually_changed_and_rechecked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sr = 8000
+    t = np.arange(sr * 24) / sr
+    x = np.asarray(0.1 * np.sin(2 * np.pi * 180 * t), np.float32)
+    x[8 * sr : 16 * sr] *= 0.2
+    source = tmp_path / "source.wav"
+    sf.write(source, x, sr, subtype="FLOAT")
+    monkeypatch.setattr(auto, "_eligible", lambda *_: (True, ""))
+    monkeypatch.setattr(auto, "_shortlist", lambda *_: ["production", "studio"])
+    from hawavoclean import auto_voice
+
+    monkeypatch.setattr(
+        auto_voice,
+        "analyze_speech_activity",
+        lambda *_: {
+            "available": True,
+            "channels": [{"window_seconds": 0.4, "active_windows": [True] * 60}],
+        },
+    )
+    full_routes = []
+
+    def render(
+        src: Path,
+        output: Path,
+        plan_path: Path,
+        route: str,
+        gains_path: Path,
+        *,
+        preview: bool,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        plan = json.loads(plan_path.read_text())
+        assert plan["level_rider"]
+        if route != "delivery":
+            return evidence(3.0)  # neither denoiser adds useful benefit
+        data, rate = auto._read(src)
+        result, finishing = auto._finish(data, rate, plan, np.load(gains_path), preview=preview)
+        sf.write(output, result.T, rate, subtype="PCM_24")
+        proof = {
+            **evidence(3.0),
+            "provenance": {},
+            "finishing": finishing,
+            "output_sha256": hash_file(output),
+        }
+        if not preview:
+            full_routes.append(route)
+            proof["final_windows"] = [
+                {**evidence(3.0), "score_start": w["score_start"], "score_end": w["score_end"]}
+                for w in plan["verification_windows"]
+            ]
+        return proof
+
+    monkeypatch.setattr(auto, "_run_candidate", render)
+    manifest = auto.run_auto_clean(source, tmp_path / "out")
+    summary = json.loads((tmp_path / "out/summary.json").read_text())
+    assert manifest["outcome"] == "processed"
+    assert full_routes == ["delivery"] and summary["selectedCandidate"] == "delivery"
+    assert summary["finishing"]["changed"]
+    assert summary["reconstruction"]["applied"] is False
+
+
+def test_leveling_uses_speech_variation_rather_than_noise_or_pauses() -> None:
+    from hawavoclean.auto_strategy import plan_speech_leveling
+
+    sr = 8000
+    t = np.arange(sr * 24) / sr
+    x = np.asarray(0.1 * np.sin(2 * np.pi * 180 * t), np.float32)
+    active = [i < 20 or i >= 40 for i in range(60)]
+    x[8 * sr : 16 * sr] *= 0.01  # non-speech low background
+    activity = {"window_seconds": 0.4, "active_windows": active}
+    gains, info = plan_speech_leveling(x, sr, activity)
+    assert not info["needed"] and np.all(gains == 1)
+    x[8 * sr : 16 * sr] *= 20  # now a known quiet speech region
+    activity["active_windows"] = [True] * 60
+    gains, info = plan_speech_leveling(x, sr, activity)
+    assert info["needed"] and info["speech_spread_db"] > 13
+    assert np.min(gains) >= 10 ** (-3 / 20) - 1e-6
+    assert np.max(gains) <= 10 ** (2 / 20) + 1e-6
+    assert np.mean(gains[9 * sr : 15 * sr]) > np.mean(gains[sr : 7 * sr])
+    fallback, info = plan_speech_leveling(x, sr, None)
+    assert not info["needed"] and np.all(fallback == 1)
+
+
+def test_stereo_riding_shares_a_curve_and_cannot_shift_channel_balance() -> None:
+    from hawavoclean.auto_strategy import plan_linked_speech_leveling
+
+    sr = 8000
+    t = np.arange(sr * 24) / sr
+    x = np.asarray(0.1 * np.sin(2 * np.pi * 180 * t), np.float32)
+    x[8 * sr : 16 * sr] *= 0.2
+    stereo = np.stack([x, 0.3 * x])
+    channel = {"window_seconds": 0.4, "active_windows": [True] * 60}
+    gain, info = plan_linked_speech_leveling(
+        stereo, sr, {"available": True, "channels": [channel] * 2}
+    )
+    assert info[0]["needed"] and info[0]["linked_channels"] == 2
+    assert np.array_equal(gain[0], gain[1])
+    result = stereo * gain
+    assert np.allclose(result[1], 0.3 * result[0], atol=1e-8)
+    fallback, info = plan_linked_speech_leveling(stereo, sr, {"available": False, "channels": []})
+    assert not info[0]["needed"] and np.all(fallback == 1)
+    assert not auto._finishing_safe({"passed": True, "windows": []})

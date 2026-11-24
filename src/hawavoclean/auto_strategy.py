@@ -10,7 +10,7 @@ from typing import Any
 
 import numpy as np
 
-STRATEGY_REVISION = "speech-multiwindow-2026-11-25"
+STRATEGY_REVISION = "speech-evidence-finishing-2026-11-25"
 
 
 def verification_windows(length: int, sr: int) -> list[tuple[int, int]]:
@@ -123,3 +123,87 @@ def aggregate_window_evidence(windows: list[dict[str, Any]]) -> dict[str, Any]:
                 },
             }
     return result
+
+
+def plan_speech_leveling(
+    channel: np.ndarray,
+    sr: int,
+    activity: dict[str, Any] | None,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Bounded slow riding from verified speech windows, never noise-floor swings.
+
+    Natural speech dynamics remain unless the robust active-speech spread
+    exceeds 10 dB. The same source-derived envelope is replayed on all candidates.
+    """
+    gains = np.ones_like(channel)
+    frame = max(1, round(sr * 0.4))
+    count = (len(channel) + frame - 1) // frame
+    reason = "Reliable local speech windows were unavailable; automatic riding skipped."
+    if not activity or activity.get("window_seconds") != 0.4:
+        return gains, {"needed": False, "reason": reason}
+    active = activity.get("active_windows", [])
+    if len(active) != count or not all(type(value) is bool for value in active):
+        return gains, {"needed": False, "reason": reason}
+    active_mask = np.asarray(active, dtype=bool)
+    if np.count_nonzero(active_mask) < 8:
+        return gains, {
+            "needed": False,
+            "reason": "Too few reliable speech windows for automatic riding.",
+        }
+    rms = np.array(
+        [
+            np.sqrt(np.mean(channel[start : start + frame].astype(np.float64) ** 2))
+            for start in range(0, len(channel), frame)
+        ]
+    )
+    levels = 20 * np.log10(np.maximum(rms, 1e-9))
+    speech = levels[active_mask]
+    spread = float(np.percentile(speech, 90) - np.percentile(speech, 20))
+    info: dict[str, Any] = {"needed": False, "speech_spread_db": spread}
+    if spread <= 10 or float(np.median(speech)) < -62:
+        info["reason"] = "Measured speech dynamics did not require automatic riding."
+        return gains, info
+    desired = np.zeros(count)
+    desired[active_mask] = np.clip(0.35 * (np.median(speech) - speech), -3, 2)
+    centers = np.array(
+        [
+            0.5 * (start + min(start + frame, len(channel)) - 1)
+            for start in range(0, len(channel), frame)
+        ]
+    )
+    gain_db = np.interp(np.arange(len(channel)), centers, desired)
+    gains = np.asarray(10 ** (gain_db / 20), dtype=np.float32)
+    info.update(
+        needed=True,
+        reason="Uneven measured speech levels justified bounded slow gain riding.",
+        gain_min_db=float(np.min(gain_db)),
+        gain_max_db=float(np.max(gain_db)),
+    )
+    return gains, info
+
+
+def plan_linked_speech_leveling(
+    audio: np.ndarray,
+    sr: int,
+    activity: dict[str, Any] | None,
+) -> tuple[np.ndarray, list[dict[str, Any]]]:
+    """Share one gain curve across stereo so automatic riding cannot move the image."""
+    channels = activity.get("channels", []) if activity and activity.get("available") else []
+    shared = None
+    if len(channels) == audio.shape[0]:
+        windows = [item.get("active_windows", []) for item in channels]
+        if windows and all(item.get("window_seconds") == 0.4 for item in channels):
+            length = len(windows[0])
+            if all(len(values) == length for values in windows):
+                shared = {
+                    "window_seconds": 0.4,
+                    "active_windows": [
+                        all(values[i] is True for values in windows) for i in range(length)
+                    ],
+                }
+    # RMS channel power cannot cancel out-of-phase signals. It is only a level
+    # measurement; per-channel speech/content/stereo eligibility is unchanged.
+    power = np.asarray(np.sqrt(np.mean(audio.astype(np.float64) ** 2, axis=0)), np.float32)
+    gain, info = plan_speech_leveling(power, sr, shared)
+    gains = np.repeat(gain[None, :], audio.shape[0], axis=0)
+    return gains, [{**info, "linked_channels": audio.shape[0]} for _ in audio]

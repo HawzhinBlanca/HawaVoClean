@@ -1,0 +1,423 @@
+{
+  "date": "2026-11-25",
+  "strategy_revision": "speech-evidence-finishing-2026-11-25",
+  "status": "locally_verified_pending_worker_release",
+  "cloud_ai": false,
+  "reconstruction_applied": false,
+  "implementation": {
+    "src/hawavoclean/auto_clean.py": "bfe58833290810a6b9cf3e2f7e54c464e2c914d7636e4fe7034934e1ae687b3d",
+    "src/hawavoclean/auto_strategy.py": "652ff0d4ec5c9689fc235a783774fb2f66b3c790dbacbfa1b66241346cfd66d2",
+    "src/hawavoclean/auto_voice.py": "0620191799324a5db3084769b1a97ac6da152730bb0166cd4b7a015ab4aad166",
+    "src/hawavoclean/auto_defects.py": "d846ce723b9308b6b241743966de53ae91bd90596c1ecd5e0911afaf9f884557",
+    "src/hawavoclean/website_worker.py": "0439a11558cbf5db9b7f48a6720b97ce0e61e802e3c654bff41ec3a9318e2dae",
+    "src/hawavoclean/website_edit.py": "0aaaba05a5efa406f668d2b93d6b76ef86b6b5a87b4baf749f10db53ddc14b78",
+    "src/hawavoclean/resources/models/silero-vad/silero_vad.jit": "07b3e9d41c520f59db3ca3f38fb944eb87e641bc3108ba14254f062b3fd9b24a"
+  },
+  "checks": {
+    "related_regressions_passed": 233,
+    "strict_typing_files": 421,
+    "ruff_lint": true,
+    "ruff_format": true,
+    "final_pilots": 13,
+    "all_job_budgets_passed": true,
+    "maximum_seconds": 36.595,
+    "maximum_tree_rss_mib": 3324.1
+  },
+  "pilot_outcomes": [
+    {
+      "case": "hiss",
+      "kind": "synthetic_control",
+      "seconds": 21.564,
+      "returncode": 0,
+      "status": "completed",
+      "peak_tree_rss_mib": 1460.4,
+      "outcome": "processed",
+      "selected": "studio",
+      "checks": {
+        "finalEncodedOutputVerified": true,
+        "originalIdentityVerified": false,
+        "timelineMatch": true,
+        "validAudio": true,
+        "withinOutputBounds": true
+      },
+      "reconstruction": {
+        "allowed": false,
+        "applied": false,
+        "reason": "Reconstruction is off."
+      },
+      "audio": {
+        "frames": 1152000,
+        "sample_rate": 48000,
+        "channels": 1
+      },
+      "result_sha256": "dc6e3562b21333eb17d3a1baf9c49d19478ac7216b3f4b9bc6b3ac0db5b37ada",
+      "surrogate_reference_sisdr_input_db": 22.32578251114051,
+      "surrogate_reference_sisdr_output_db": 29.394891303278538
+    },
+    {
+      "case": "hum",
+      "kind": "synthetic_control",
+      "seconds": 36.595,
+      "returncode": 0,
+      "status": "completed",
+      "peak_tree_rss_mib": 1355.3,
+      "outcome": "processed",
+      "selected": "delivery",
+      "checks": {
+        "finalEncodedOutputVerified": true,
+        "originalIdentityVerified": false,
+        "timelineMatch": true,
+        "validAudio": true,
+        "withinOutputBounds": true
+      },
+      "reconstruction": {
+        "allowed": false,
+        "applied": false,
+        "reason": "Reconstruction is off."
+      },
+      "audio": {
+        "frames": 1152000,
+        "sample_rate": 48000,
+        "channels": 1
+      },
+      "result_sha256": "31b598b42bd0b10a1760f041be59b324e5b95d43a5f49b3c5ec8511047cb37d4",
+      "surrogate_reference_sisdr_input_db": 15.096610834755367,
+      "surrogate_reference_sisdr_output_db": 23.396151072318236
+    },
+    {
+      "case": "echo",
+      "kind": "synthetic_control",
+      "seconds": 21.531,
+      "returncode": 0,
+      "status": "completed",
+      "peak_tree_rss_mib": 1458.6,
+      "outcome": "processed",
+      "selected": "studio",
+      "checks": {
+        "finalEncodedOutputVerified": true,
+        "originalIdentityVerified": false,
+        "timelineMatch": true,
+        "validAudio": true,
+        "withinOutputBounds": true
+      },
+      "reconstruction": {
+        "allowed": false,
+        "applied": false,
+        "reason": "Reconstruction is off."
+      },
+      "audio": {
+        "frames": 1152000,
+        "sample_rate": 48000,
+        "channels": 1
+      },
+      "result_sha256": "7a08e243b88e745335b8a6edfcd251205654893a7c8ba25f0622a4afe714f7f1",
+      "surrogate_reference_sisdr_input_db": 7.963687081914661,
+      "surrogate_reference_sisdr_output_db": 8.583069004207042
+    },
+    {
+      "case": "speech_music",
+      "kind": "synthetic_control",
+      "seconds": 1.582,
+      "returncode": 0,
+      "status": "completed",
+      "peak_tree_rss_mib": 311.6,
+      "outcome": "preserved_original",
+      "selected": "preserve",
+      "checks": {
+        "finalEncodedOutputVerified": true,
+        "originalIdentityVerified": true,
+        "timelineMatch": true,
+        "validAudio": true,
+        "withinOutputBounds": true
+      },
+      "reconstruction": {
+        "allowed": false,
+        "applied": false,
+        "reason": "Reconstruction is off."
+      },
+      "audio": {
+        "frames": 1152000,
+        "sample_rate": 48000,
+        "channels": 1
+      },
+      "result_sha256": "e98fc1dd43b1efdd34ecfce0909840530d27ed5e95e62f15bdc85bb1f5bf5dfc"
+    },
+    {
+      "case": "music_only",
+      "kind": "synthetic_control",
+      "seconds": 1.584,
+      "returncode": 0,
+      "status": "completed",
+      "peak_tree_rss_mib": 304.5,
+      "outcome": "preserved_original",
+      "selected": "preserve",
+      "checks": {
+        "finalEncodedOutputVerified": true,
+        "originalIdentityVerified": true,
+        "timelineMatch": true,
+        "validAudio": true,
+        "withinOutputBounds": true
+      },
+      "reconstruction": {
+        "allowed": false,
+        "applied": false,
+        "reason": "Reconstruction is off."
+      },
+      "audio": {
+        "frames": 1152000,
+        "sample_rate": 48000,
+        "channels": 1
+      },
+      "result_sha256": "ccd8ac1927ae4a29483b44a0f674d2a36a593ad871835348bd8ae3f3313bc93b"
+    },
+    {
+      "case": "uneven",
+      "kind": "synthetic_control",
+      "seconds": 34.757,
+      "returncode": 0,
+      "status": "completed",
+      "peak_tree_rss_mib": 1433.7,
+      "outcome": "processed",
+      "selected": "delivery",
+      "checks": {
+        "finalEncodedOutputVerified": true,
+        "originalIdentityVerified": false,
+        "timelineMatch": true,
+        "validAudio": true,
+        "withinOutputBounds": true
+      },
+      "reconstruction": {
+        "allowed": false,
+        "applied": false,
+        "reason": "Reconstruction is off."
+      },
+      "audio": {
+        "frames": 1152000,
+        "sample_rate": 48000,
+        "channels": 1
+      },
+      "result_sha256": "2096b8b7eccaa9af86cdae9c46ce850f9c4b968e9690d9a0428f293245cdd43c",
+      "known_level_regions_input_db": [
+        0.0,
+        -13.979400021630603,
+        0.0
+      ],
+      "known_level_regions_output_db": [
+        -1.02291463472843,
+        -12.18142547751048,
+        -0.6412856948969976
+      ]
+    },
+    {
+      "case": "opposite_stereo",
+      "kind": "synthetic_control",
+      "seconds": 2.113,
+      "returncode": 0,
+      "status": "completed",
+      "peak_tree_rss_mib": 415.7,
+      "outcome": "preserved_original",
+      "selected": "preserve",
+      "checks": {
+        "finalEncodedOutputVerified": true,
+        "originalIdentityVerified": true,
+        "timelineMatch": true,
+        "validAudio": true,
+        "withinOutputBounds": true
+      },
+      "reconstruction": {
+        "allowed": false,
+        "applied": false,
+        "reason": "Reconstruction is off."
+      },
+      "audio": {
+        "frames": 1152000,
+        "sample_rate": 48000,
+        "channels": 2
+      },
+      "result_sha256": "fa5bc0c89128ba8186043ab56d56549b48638c4151737c75542cf19a35788867"
+    },
+    {
+      "case": "flute",
+      "kind": "approved_original",
+      "seconds": 26.162,
+      "returncode": 0,
+      "status": "completed",
+      "peak_tree_rss_mib": 3324.1,
+      "outcome": "processed",
+      "selected": "studio",
+      "checks": {
+        "finalEncodedOutputVerified": true,
+        "originalIdentityVerified": false,
+        "timelineMatch": true,
+        "validAudio": true,
+        "withinOutputBounds": true
+      },
+      "reconstruction": {
+        "allowed": false,
+        "applied": false,
+        "reason": "Reconstruction is off."
+      },
+      "audio": {
+        "frames": 4541440,
+        "sample_rate": 48000,
+        "channels": 1
+      },
+      "result_sha256": "6f53d5d02c0e76377f0afd2a514f11e47e7f80ac56fefa59c57344c445605c90"
+    },
+    {
+      "case": "25",
+      "kind": "approved_original",
+      "seconds": 18.806,
+      "returncode": 0,
+      "status": "completed",
+      "peak_tree_rss_mib": 1625.2,
+      "outcome": "preserved_original",
+      "selected": "preserve",
+      "checks": {
+        "finalEncodedOutputVerified": true,
+        "originalIdentityVerified": true,
+        "timelineMatch": true,
+        "validAudio": true,
+        "withinOutputBounds": true
+      },
+      "reconstruction": {
+        "allowed": false,
+        "applied": false,
+        "reason": "Reconstruction is off."
+      },
+      "audio": {
+        "frames": 3510272,
+        "sample_rate": 48000,
+        "channels": 1
+      },
+      "result_sha256": "ce497571c8c8c4015ac34997ba4581ea9860854f2ce8a49de39d616275ef1538"
+    },
+    {
+      "case": "april1",
+      "kind": "approved_original",
+      "seconds": 22.465,
+      "returncode": 0,
+      "status": "completed",
+      "peak_tree_rss_mib": 2016.0,
+      "outcome": "preserved_original",
+      "selected": "preserve",
+      "checks": {
+        "finalEncodedOutputVerified": true,
+        "originalIdentityVerified": true,
+        "timelineMatch": true,
+        "validAudio": true,
+        "withinOutputBounds": true
+      },
+      "reconstruction": {
+        "allowed": false,
+        "applied": false,
+        "reason": "Reconstruction is off."
+      },
+      "audio": {
+        "frames": 3732480,
+        "sample_rate": 48000,
+        "channels": 1
+      },
+      "result_sha256": "c5e0d47661db8975150054e644f27d541bde43081a3c0f8954d8317c5b2e532f"
+    },
+    {
+      "case": "content01",
+      "kind": "approved_original",
+      "seconds": 17.78,
+      "returncode": 0,
+      "status": "completed",
+      "peak_tree_rss_mib": 1660.0,
+      "outcome": "preserved_original",
+      "selected": "preserve",
+      "checks": {
+        "finalEncodedOutputVerified": true,
+        "originalIdentityVerified": true,
+        "timelineMatch": true,
+        "validAudio": true,
+        "withinOutputBounds": true
+      },
+      "reconstruction": {
+        "allowed": false,
+        "applied": false,
+        "reason": "Reconstruction is off."
+      },
+      "audio": {
+        "frames": 4339712,
+        "sample_rate": 48000,
+        "channels": 1
+      },
+      "result_sha256": "e9a6e8812e630408d7a0ad6859abaad627be1148ca46000d095d00fed2cf43f2"
+    },
+    {
+      "case": "ashtray12",
+      "kind": "approved_original",
+      "seconds": 22.445,
+      "returncode": 0,
+      "status": "completed",
+      "peak_tree_rss_mib": 2080.8,
+      "outcome": "processed",
+      "selected": "studio",
+      "checks": {
+        "finalEncodedOutputVerified": true,
+        "originalIdentityVerified": false,
+        "timelineMatch": true,
+        "validAudio": true,
+        "withinOutputBounds": true
+      },
+      "reconstruction": {
+        "allowed": false,
+        "applied": false,
+        "reason": "Reconstruction is off."
+      },
+      "audio": {
+        "frames": 2227200,
+        "sample_rate": 48000,
+        "channels": 1
+      },
+      "result_sha256": "35a0902e7779ebb01a4743841dd32942d72cfd255f0699db8712ad104304ada8"
+    },
+    {
+      "case": "cleaned_b_control",
+      "kind": "processed_control",
+      "seconds": 23.124,
+      "returncode": 0,
+      "status": "completed",
+      "peak_tree_rss_mib": 1684.7,
+      "outcome": "preserved_original",
+      "selected": "preserve",
+      "checks": {
+        "finalEncodedOutputVerified": true,
+        "originalIdentityVerified": true,
+        "timelineMatch": true,
+        "validAudio": true,
+        "withinOutputBounds": true
+      },
+      "reconstruction": {
+        "allowed": false,
+        "applied": false,
+        "reason": "Reconstruction is off."
+      },
+      "audio": {
+        "frames": 4541440,
+        "sample_rate": 48000,
+        "channels": 1
+      },
+      "result_sha256": "e5ca396d932db13b50f002c2169232b0272b468643e675c94864004ac7e3b77f"
+    }
+  ],
+  "preservation": {
+    "natural_flute_result_identical_to_previous_live_release": true,
+    "clean_b_control_preserved": true,
+    "music_controls_preserved": true,
+    "uncertain_stereo_preserved": true,
+    "music_overlap_uncertainty_thresholds_unchanged": true,
+    "model_parameter_locks_unchanged": true
+  },
+  "limitations": [
+    "Development pilots. Synthetic controls derive from approved processed B, a surrogate not clean ground truth. No independent word/listener or natural-music qualification.",
+    "No independent listening,word-fidelity,held-out quality or vendor-superiority qualification.",
+    "Exact stationary mains only; ambiguous,drifting or intermittent tones stay conservative."
+  ],
+  "private_evidence": ".local-ai/auto-quality-v2/qualified-followup/",
+  "live_verification": "pending"
+}

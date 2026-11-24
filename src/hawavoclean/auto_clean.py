@@ -31,12 +31,12 @@ from hawavoclean.audio.types import AudioBuffer
 from hawavoclean.auto_strategy import (
     STRATEGY_REVISION,
     aggregate_window_evidence,
+    plan_linked_speech_leveling,
     prefer_denoiser_comparison,
     quality_regression,
     select_comparison_windows,
     verification_windows,
 )
-from hawavoclean.finishing.dynamics import apply_dialogue_leveler
 from hawavoclean.finishing.limiter import apply_lookahead_limiter
 from hawavoclean.finishing.loudness import measure_loudness_and_peaks
 from hawavoclean.hashing import hash_bytes, hash_file, hash_json_canonical
@@ -59,7 +59,7 @@ TREATMENT_NAMES = {
     "production": "Gentle noise reduction",
     "dereverb": "Room echo reduction",
     "lowband": "Low-band speech cleanup",
-    "delivery": "Listening level adjustment",
+    "delivery": "Measured audio finishing",
     "restore_source": "Optional source reconstruction",
 }
 
@@ -307,6 +307,7 @@ def _finish(
     gain_output: np.ndarray | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     current = audio.astype(np.float32, copy=True)
+    from hawavoclean.auto_defects import subtract_mains_lines
     from hawavoclean.finishing.repair import remove_electrical_hum
 
     actions: dict[str, Any] = {"dc": False, "hum": False, "clicks": 0, "deess": False}
@@ -318,6 +319,11 @@ def _finish(
             current[i] = remove_electrical_hum(current[i], sr, hum_freq_hz=stage["hum"])
             actions["hum"] = True
         offset = plan.get("preview_context_start", 0) if preview else 0
+        if stage.get("hum_lines"):
+            current[i] = subtract_mains_lines(
+                current[i], sr, stage["hum_lines"], start_sample=offset
+            )
+            actions["hum"] = True
         for position in stage.get("click_positions", []):
             index = position - offset
             if 2 <= index < current.shape[-1] - 2:
@@ -343,7 +349,11 @@ def _finish(
     limited = apply_lookahead_limiter(current, sr, ceiling_dbtp=-1.05)
     if limited.max_gain_reduction_db > 3.0:
         raise ValueError("Required limiting exceeds the conservative 3 dB budget.")
-    actions.update(static_gain_db=gain_db, limiter_max_gr_db=limited.max_gain_reduction_db)
+    actions.update(
+        static_gain_db=gain_db,
+        limiter_max_gr_db=limited.max_gain_reduction_db,
+        changed=not np.array_equal(limited.limited_waveform, audio),
+    )
     if gain_output is not None:
         if gain_output.shape != audio.shape:
             raise ValueError("Analysis gain envelope changed the source timeline or channels.")
@@ -566,12 +576,25 @@ def _run_candidate(
                 process.wait()
 
 
-def _eligible(reports: list[StreamingAcousticReport], audio: np.ndarray) -> tuple[bool, str]:
+def _eligible(
+    reports: list[StreamingAcousticReport],
+    audio: np.ndarray,
+    voice_activity: dict[str, Any] | None = None,
+) -> tuple[bool, str]:
     if not reports or not all(report.valid for report in reports):
         return False, "Not enough reliable speech evidence; original preserved."
     if float(np.max(np.abs(audio))) < 1e-5:
         return False, "Silent recording; original preserved."
-    if any(report.speech_dominance.conservative < 0.60 for report in reports):
+    neural_support = (
+        isinstance(voice_activity, dict)
+        and voice_activity.get("available") is True
+        and len(voice_activity.get("channels", [])) == len(reports)
+        and all(c.get("supports_speech") is True for c in voice_activity["channels"])
+    )
+    if (
+        any(report.speech_dominance.conservative < 0.60 for report in reports)
+        and not neural_support
+    ):
         return False, "Speech is uncertain; music and background were preserved."
     if any(
         report.music_risk.conservative > 0.30
@@ -587,6 +610,37 @@ def _eligible(reports: list[StreamingAcousticReport], audio: np.ndarray) -> tupl
         if coherence < 0.3:
             return False, "Separate or uncertain stereo channels were preserved."
     return True, ""
+
+
+def _finishing_needed(plan: dict[str, Any]) -> bool:
+    """A fixed source-derived correction has a purpose independent of denoising."""
+    return bool(
+        plan.get("level_rider")
+        or plan.get("static_gain_db", 0) != 0
+        or any(
+            stage.get("dc")
+            or stage.get("hum")
+            or stage.get("hum_lines")
+            or stage.get("click_positions")
+            for stage in plan.get("channel_stages", [])
+        )
+    )
+
+
+def _finishing_safe(evidence: dict[str, Any]) -> bool:
+    """Finishing need not increase MOS, but may not hide a local regression."""
+    windows = evidence.get("windows", [evidence])
+    return (
+        bool(evidence.get("passed"))
+        and bool(windows)
+        and all(
+            item.get("passed")
+            and item.get("quality")
+            and item.get("baseline_quality")
+            and not quality_regression(item["quality"], item["baseline_quality"])
+            for item in windows
+        )
+    )
 
 
 def _shortlist(reports: list[StreamingAcousticReport], plan: dict[str, Any]) -> list[str]:
@@ -778,36 +832,27 @@ def run_auto_clean(
     if actual_sr != sr or not np.array_equal(reference, audio):
         raise ValueError("Canonical reference does not match decoded source.")
     reports = [analyze_audio_stream([AudioBuffer(channel, sr)]) for channel in audio]
+    from hawavoclean.auto_voice import analyze_speech_activity
+
+    voice_activity = analyze_speech_activity(audio, sr) if all(r.valid for r in reports) else None
+    check()
     source_measure = _measure(audio, sr)
+    from hawavoclean.auto_defects import analyze_mains_lines
     from hawavoclean.finishing.detect import detect_defects
 
     stages = []
-    gains = np.ones_like(audio)
+    gains, level_decisions = plan_linked_speech_leveling(audio, sr, voice_activity)
     for i, channel in enumerate(audio):
         defects = detect_defects(channel, sr)
+        hum_evidence = analyze_mains_lines(channel, sr)
         click_plan = _preflight_click_repairs(channel, sr, reports[i].estimated_cutoff_hz or 8000)
-        frame = max(1, round(sr * 0.4))
-        envelope = np.array(
-            [
-                float(np.sqrt(np.mean(channel[x : x + frame].astype(np.float64) ** 2)))
-                for x in range(0, len(channel), frame)
-            ]
-        )
-        voiced = envelope[envelope > max(1e-5, float(np.max(envelope)) * 0.08)]
-        needs_level = bool(
-            len(voiced) > 4
-            and 20 * np.log10(np.percentile(voiced, 90) / max(1e-9, np.percentile(voiced, 20))) > 10
-        )
-        if needs_level:
-            leveled, _ = apply_dialogue_leveler(channel, sr)
-            gains[i] = np.divide(
-                leveled, channel, out=np.ones_like(channel), where=np.abs(channel) > 1e-8
-            )
-            gains[i] = np.clip(gains[i], 10 ** (-3 / 20), 10 ** (2 / 20))
         stages.append(
             {
+                "level_evidence": level_decisions[i],
                 "dc": defects.dc_level if defects.has_dc_offset else 0,
-                "hum": defects.hum_freq_hz if defects.has_hum else 0,
+                "hum": 0,
+                "hum_lines": hum_evidence["lines"],
+                "hum_evidence": hum_evidence,
                 "clicks": bool(click_plan["positions"]),
                 "click_positions": click_plan["positions"],
                 "click_candidates": click_plan["detected"],
@@ -908,7 +953,7 @@ def run_auto_clean(
     plan_path, gains_path = output_directory / "plan.json", output_directory / "gains.npy"
     _json(plan_path, plan)
     np.save(gains_path, gains, allow_pickle=False)
-    eligible, preserve_reason = _eligible(reports, audio)
+    eligible, preserve_reason = _eligible(reports, audio, voice_activity)
     routes = ([manual["profile"]] if manual else _shortlist(reports, plan)) if eligible else []
     reconstruction_reason = "Reconstruction is off."
     if allow_reconstruction:
@@ -933,6 +978,10 @@ def run_auto_clean(
             reconstruction_reason = (
                 "Reconstruction was not needed or safe for this recording and source rate."
             )
+    # Finishing is a bounded DSP alternative, not a third neural model.
+    # Do not make useful measured leveling depend on a denoiser winning.
+    if eligible and not manual and _finishing_needed(plan) and "delivery" not in routes:
+        routes.append("delivery")
     candidates: list[dict[str, Any]] = []
     selected = "preserve"
     provenance: dict[str, Any] = {
@@ -997,9 +1046,10 @@ def run_auto_clean(
                 value = _candidate_value(evidence)
                 if manual and evidence["passed"]:
                     value = 0.02
-                if route == "delivery" and evidence["passed"]:
-                    # Explicit delivery/level request has a measured purpose distinct from MOS.
-                    value = 0.01
+                if route == "delivery":
+                    # Source-derived corrections have their own purpose, while
+                    # preserving every per-passage quality regression limit.
+                    value = 0.01 if _finishing_needed(plan) and _finishing_safe(evidence) else None
                 candidates.append(
                     {
                         "candidate": route,
@@ -1049,6 +1099,14 @@ def run_auto_clean(
                 if actual_bounds != expected_bounds:
                     entry["reason"] = (
                         "Full recording rejected: chronological quality checks are missing."
+                    )
+                    continue
+                if route == "delivery" and (
+                    evidence.get("finishing", {}).get("changed") is not True
+                    or not _finishing_safe(aggregate_window_evidence(full_windows))
+                ):
+                    entry["reason"] = (
+                        "Full recording rejected: finishing did not establish a safe measured change."
                     )
                     continue
                 if not manual and route != "delivery":
@@ -1133,7 +1191,7 @@ def run_auto_clean(
         )
     for kind, reason in (
         ("dc", "Measured DC offset corrected."),
-        ("hum", "Measured electrical hum reduced with narrow filters."),
+        ("hum", "Measured stationary mains hum reduced using its fixed source estimate."),
         ("clicks", "Detected isolated transient clicks repaired."),
     ):
         if finishing.get(kind):
@@ -1225,6 +1283,25 @@ def run_auto_clean(
         "selector_maturity": "experimental",
         "analysis": {
             "strategy_revision": STRATEGY_REVISION,
+            "speech_activity": (
+                {
+                    **voice_activity,
+                    "channels": [
+                        {
+                            **{
+                                key: value for key, value in item.items() if key != "active_windows"
+                            },
+                            "measured_window_count": len(item.get("active_windows", [])),
+                            "active_window_count": sum(item.get("active_windows", [])),
+                        }
+                        for item in voice_activity.get("channels", [])
+                    ],
+                }
+                if voice_activity
+                else None
+            ),
+            "level_decisions": [stage["level_evidence"] for stage in stages],
+            "hum_decisions": [stage["hum_evidence"] for stage in stages],
             "comparison_windows": [
                 {"start_seconds": w["score_start"] / sr, "end_seconds": w["score_end"] / sr}
                 for w in comparison_windows
