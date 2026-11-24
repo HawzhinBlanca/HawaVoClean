@@ -1,6 +1,6 @@
 # Speech evidence and finishing follow-up — 25 November 2026
 
-Local validation complete:233 related checks,strict typing/style and13 frozen
+Local validation complete: 233 related checks, strict typing/style and 13 frozen
 source-bound pilots passed. Hiss false rejection is fixed with verified local
 speech evidence. Speech-only,stereo-linked level planning avoids noise-floor
 false positives. A separate guarded finishing alternative reduces measured
@@ -8,14 +8,24 @@ stationary mains lines without notching unmeasured harmonics. Natural B control
 is preserved;full Flute output matches the first live upgrade exactly. Music,
 overlap,uncertainty and stereo admission thresholds remain unchanged.
 
-Worker release and fresh real two-stem self-test are pending at this checkpoint.
-No frontend/database/access changes are needed. Cloud AI/reconstruction stay off.
-See audio-auto-followup-20261125.json and the dated speech-evidence-finishing report.
-The previous completed release below remains the verified live baseline.
+Deployed and verified at https://hawzhin.app/audio-cleaner. Worker is restored
+and running with a fresh real two-stem MPS extraction/self-test (35.146 s), bound
+to final engine source b400922. 66 focused release checks,including real packaged
+source sizes,re-passed after correcting the source/model receipt registration.
+The 1 MiB source-file guard and pinned model-byte verification remain unchanged.
+
+Actual live downloads match local results exactly:automatic hiss cleanup,local
+chat choosing leveling-only,and full original Flute09 Auto. Original downloads
+match uploaded bytes. This verifies integration,not independent listening or
+word fidelity.13 pilots stayed below 36.595 s and3324.1 MiB observed tree RSS.
+No frontend/database/access changes were needed. Cloud AI/reconstruction remain
+off. See audio-auto-followup-20261125.json,the three follow-up live proofs,and
+the dated speech-evidence-finishing report. Private audio/screenshots remain
+ignored under .local-ai/auto-quality-v2/. Earlier release history follows.
 
 ---
 
-# Automatic quality upgrade — 25 November 2026
+## Earlier published baseline — 25 November 2026
 
 Implemented, published and verified live: https://hawzhin.app/audio-cleaner
 

@@ -1,7 +1,7 @@
 {
   "date": "2026-11-25",
   "strategy_revision": "speech-evidence-finishing-2026-11-25",
-  "status": "locally_verified_pending_worker_release",
+  "status": "deployed_and_live_verified",
   "cloud_ai": false,
   "reconstruction_applied": false,
   "implementation": {
@@ -21,7 +21,9 @@
     "final_pilots": 13,
     "all_job_budgets_passed": true,
     "maximum_seconds": 36.595,
-    "maximum_tree_rss_mib": 3324.1
+    "maximum_tree_rss_mib": 3324.1,
+    "post_registration_focused_checks_passed": 66,
+    "real_packaged_source_receipt_regression": true
   },
   "pilot_outcomes": [
     {
@@ -419,7 +421,11 @@
     "Exact stationary mains only; ambiguous,drifting or intermittent tones stay conservative."
   ],
   "private_evidence": ".local-ai/auto-quality-v2/qualified-followup/",
-  "live_verification": "pending",
+  "live_verification": {
+    "automatic_hiss": "auto-quality-followup-live-hiss-20261125.json",
+    "local_chat_leveling": "auto-quality-followup-live-chat-20261125.json",
+    "full_original_flute": "auto-quality-followup-live-flute-20261125.json"
+  },
   "release_registration_fix": {
     "reason": "The source-only functional receipt has a 1 MiB file bound; the 2.24 MiB JIT belongs to pinned runtime model verification,not the source-file list.",
     "before_website_worker_sha256": "0439a11558cbf5db9b7f48a6720b97ce0e61e802e3c654bff41ec3a9318e2dae",
@@ -427,5 +433,35 @@
     "audio_processing_implementation_unchanged_since_final_pilots": true,
     "source_file_size_guard_unchanged": true,
     "runtime_model_sha256_verification_unchanged": true
+  },
+  "functional_self_test": {
+    "passed": true,
+    "seconds": 35.145540874997096,
+    "operation": "extract",
+    "provider": "mps",
+    "cloud_ai": false,
+    "reconstruction_applied": false,
+    "engine_commit": "b4009223b9b29da1f0349e8b15d0138c23a3b133"
+  },
+  "release_source_bindings": {
+    "src/hawavoclean/auto_clean.py": "bfe58833290810a6b9cf3e2f7e54c464e2c914d7636e4fe7034934e1ae687b3d",
+    "src/hawavoclean/auto_strategy.py": "652ff0d4ec5c9689fc235a783774fb2f66b3c790dbacbfa1b66241346cfd66d2",
+    "src/hawavoclean/auto_voice.py": "0620191799324a5db3084769b1a97ac6da152730bb0166cd4b7a015ab4aad166",
+    "src/hawavoclean/auto_defects.py": "d846ce723b9308b6b241743966de53ae91bd90596c1ecd5e0911afaf9f884557",
+    "src/hawavoclean/website_worker.py": "97b47bbf048dcad0fb6be0c51a70b6d1816c0bcfa0fca1645d5f83a55647243d",
+    "src/hawavoclean/website_edit.py": "0aaaba05a5efa406f668d2b93d6b76ef86b6b5a87b4baf749f10db53ddc14b78",
+    "src/hawavoclean/resources/models/silero-vad/silero_vad.jit": "07b3e9d41c520f59db3ca3f38fb944eb87e641bc3108ba14254f062b3fd9b24a"
+  },
+  "engine_source_commit": "b4009223b9b29da1f0349e8b15d0138c23a3b133",
+  "worker": {
+    "restored_and_running": true,
+    "source_bound_functional_receipt_passed": true,
+    "existing_permissions_and_launch_configuration_unchanged": true
+  },
+  "website": {
+    "frontend_unchanged": true,
+    "database_and_permissions_unchanged": true,
+    "frontend_release": "6e5816c7",
+    "url": "https://hawzhin.app/audio-cleaner"
   }
 }

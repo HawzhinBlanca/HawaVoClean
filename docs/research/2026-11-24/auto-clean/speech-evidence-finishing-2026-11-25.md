@@ -71,10 +71,43 @@ Research and verification date: 2026-11-25.
 
 ## Verification
 
-See the bounded follow-up receipt in `integration/` for final source bindings,
-regression results, all control/original pilot outcomes and live verification.
-Private audio and full diagnostics remain ignored under
-`.local-ai/auto-quality-v2/qualified-followup/`.
+Final frozen-source matrix: 13 pilots,all within the existing 300-second/8 GiB
+bounds;observed max 36.595 s and 3324.1 MiB process-tree RSS. 233 related checks passed;
+66 focused checks re-passed after the source/model receipt registration fix,
+including a regression with real packaged source files. Strict typing/style pass.
+
+| Control | Final decision | Surrogate result |
+|---|---|---|
+| Known added hiss | Contextual DFN3 | SI-SDR 22.33 → 29.39 dB |
+| Known stationary mains | Measured finishing only | SI-SDR 15.10 → 23.40 dB |
+| Known echo | Contextual DFN3 | SI-SDR 7.96 → 8.58 dB; no echo-removal superiority claim |
+| Known quiet middle | Speech-only level riding | Bounded correction,not full normalization |
+| Speech with synthetic music | Original preserved | No selective removal |
+| Pure synthetic music | Original preserved | No speech cleanup |
+| Opposite-phase stereo | Original preserved | No collapsing channels |
+
+Five approved originals plus processed B control:Flute/Ashtray receive Studio;
+25/April1/Content01 and B control are preserved without an established checked
+benefit. Full Flute is identical to the previous natural live render.
+
+The source-only receipt deliberately caps files at 1 MiB. The 2.24 MiB JIT initially
+failed that registration bound despite actual extraction succeeding. The fix
+keeps large weights out of the source list,binds their pinned loader code,and
+retains exact runtime model-byte verification. Audio-processing source stayed
+identical to the frozen pilots. A fresh real two-stem MPS extraction was repeated
+against final source b400922 and passed in 35.146 s before restoring the worker.
+
+Three actual website jobs were completed:automatic hiss cleanup,local-language
+cleanup selecting measured level finishing,and full original Flute Auto. Each
+result download is byte-identical to its local pilot. Original downloads checked
+on hiss/Flute match uploaded encoded bytes. No frontend,database,access or launch
+configuration changes were required. The existing worker is running;cloud AI
+and reconstruction are off.
+
+See integration/audio-auto-followup-20261125.json and the three dated live
+follow-up proof files for source bindings and identities. Private audio/full
+diagnostics remain ignored under .local-ai/auto-quality-v2/qualified-followup/;
+the signed-in screenshot remains private and is not committed.
 
 This remains experimental selection. No independent listener panel, clean
 reference corpus, word-fidelity check, held-out benchmark or iZotope/Waves
