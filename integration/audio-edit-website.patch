@@ -1,0 +1,671 @@
+diff --git a/src/features/audio-cleaner/audio-cleaner.css b/src/features/audio-cleaner/audio-cleaner.css
+index 27cba81c..9ee63ea6 100644
+--- a/src/features/audio-cleaner/audio-cleaner.css
++++ b/src/features/audio-cleaner/audio-cleaner.css
+@@ -107,6 +107,11 @@
+ .audio-mode button[aria-pressed=true] { border-bottom-color: hsl(var(--primary)); color: hsl(var(--primary)); font-weight: 650; }
+ .audio-auto-description h2 { font-size: 22px; font-weight: 650; letter-spacing: -.02em; }
+ .audio-auto-description p, .audio-action-help, .audio-manual-help { color: var(--audio-muted); font-size: 13px; margin-top: 8px; }
++.audio-prompt-examples { display: flex; flex-wrap: wrap; column-gap: 24px; margin-top: 8px; font-size: 13px; }
++.audio-prompt-examples .audio-example { color: hsl(var(--primary)); text-align: left; }
++.audio-assistant-question { border-left: 2px solid hsl(var(--primary)); padding: 4px 0 4px 16px; margin-bottom: 24px; }
++.audio-assistant-question h2 { font-size: 16px; font-weight: 650; }
++.audio-assistant-question p { font-size: 14px; color: var(--audio-muted); margin-top: 6px; overflow-wrap: anywhere; }
+ .audio-options { display: flex; align-items: flex-start; gap: 32px; margin-top: 24px; }
+ .audio-delivery { display: flex; flex-direction: column; gap: 8px; font-size: 13px; font-weight: 600; }
+ .audio-delivery select { min-height: 44px; min-width: 180px; padding: 8px 36px 8px 12px; border: 1px solid hsl(var(--input)); border-radius: 5px; background: white; font-weight: 450; }
+diff --git a/src/features/audio-cleaner/useAudioJob.ts b/src/features/audio-cleaner/useAudioJob.ts
+index ebb2a956..095e79c4 100644
+--- a/src/features/audio-cleaner/useAudioJob.ts
++++ b/src/features/audio-cleaner/useAudioJob.ts
+@@ -4,32 +4,45 @@ import { captureAuthRequestOwner, useAuth } from '@/hooks/useAuth';
+ import { MAX_AUDIO_BYTES, MAX_GENERATED_AUDIO_BYTES, inspectRecording, recordingBasename, recordingContentType } from './audio';
+ 
+ export type CleanOptions = { version: 1; mode: 'auto' | 'manual'; instruction?: string; delivery: 'natural' | 'podcast'; reconstruction: { allow: boolean; consent_version: 'voice-reconstruction-v1' | null }; original_name: string; content_type: string };
++export type EditTurn = { role: 'user' | 'assistant'; content: string };
++export type EditOptions = { version: 1; mode: 'edit'; instruction: string; history?: EditTurn[]; original_name: string; content_type: string };
++type StartSettings = Pick<CleanOptions, 'mode' | 'delivery' | 'reconstruction' | 'instruction'> | Pick<EditOptions, 'mode' | 'instruction' | 'history'>;
+ export type CleanSummary = {
+-  version?: number; outcome?: 'processed' | 'preserved_original'; selected_outcome?: string;
+-  findings?: Array<{ kind?: string; summary?: string; evidence?: string }>;
++  version?: number; outcome?: 'processed' | 'preserved_original' | 'needs_clarification'; selected_outcome?: string;
++  operation?: 'clean' | 'extract' | 'remove'; target?: string | null; complement_role?: 'target' | 'residual'; needs_clarification?: boolean; question?: string;
++  findings?: Array<{ kind?: string; severity?: 'info' | 'warning'; summary?: string; evidence?: string }>;
+   treatments?: Array<{ kind?: string; name?: string; status: string; reason?: string; summary?: string }>;
+   reconstruction?: { allowed?: boolean; applied?: boolean; reason?: string };
+   listen_match?: { original_gain_db: number; result_gain_db: number };
+   limitations?: string[];
+ };
+ export type AudioCapabilities = { version: 1; policy: string; auto: { available: boolean; reason?: string }; reconstruction: { available: boolean; reason?: string }; cloud_ai: false; updated_at: string; expires_at: string };
++export type EditCapabilities = { version: 1; policy: 'local-audio-edit-v1'; chat: { available: boolean; reason?: string }; separation: { available: boolean; reason?: string }; cloud_ai: false; updated_at: string; expires_at: string };
+ export type AudioJob = {
+   id: string; state: 'uploading' | 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'; instruction: string;
+-  message: string; expires_at: string; cancel_requested: boolean; request_version?: number; options?: CleanOptions;
++  message: string; expires_at: string; cancel_requested: boolean; request_version?: number; options?: CleanOptions | EditOptions;
+   phase?: string; summary?: CleanSummary | null; reference_path?: string | null; result_path?: string | null;
+-  manifest?: { version: number; outcome: 'processed' | 'preserved_original'; reference: { path: string }; result: { path: string }; audio: { frames: number; sample_rate: number; channels: number } } | null;
++  manifest?: { version: number; outcome: 'processed' | 'preserved_original'; operation?: 'clean' | 'extract' | 'remove'; reference: { path: string }; result: { path: string }; complement?: { path: string }; audio: { frames: number; sample_rate: number; channels: number } } | null;
+ };
+ export const isActiveJob = (job: AudioJob | null) => !!job && ['uploading', 'queued', 'running'].includes(job.state);
+ export function freshCapabilities(value: AudioCapabilities | null) {
+   return !!value && value.version === 1 && value.policy === 'speech-preserve-v1' && value.cloud_ai === false && typeof value.auto?.available === 'boolean' && typeof value.reconstruction?.available === 'boolean' && Number.isFinite(Date.parse(value.expires_at)) && Date.parse(value.expires_at) > Date.now();
+ }
+-type LoadedAudio = { jobId: string; original: string; cleaned: string; download: string; downloadName: string; originalDownload: string; originalName: string; preserved: boolean };
++export function freshEditCapabilities(value: EditCapabilities | null) {
++  return !!value && value.version === 1 && value.policy === 'local-audio-edit-v1' && value.cloud_ai === false && typeof value.chat?.available === 'boolean' && typeof value.separation?.available === 'boolean' && Number.isFinite(Date.parse(value.expires_at)) && Date.parse(value.expires_at) > Date.now();
++}
++export function resultOperation(job: AudioJob | null) { return job?.summary?.operation || job?.manifest?.operation || 'clean'; }
++export function resultLabel(job: AudioJob | null) { return resultOperation(job) === 'extract' ? 'Kept sound' : resultOperation(job) === 'remove' ? 'Remaining audio' : 'Result'; }
++type DownloadArtifact = { url: string; name: string };
++type LoadedAudio = { jobId: string; original: string; cleaned: string; download: string; downloadName: string; originalDownload: string; originalName: string; preserved: boolean; complementPath?: string; complement?: DownloadArtifact };
+ const columns = 'id,state,instruction,message,expires_at,cancel_requested,request_version,options,phase,summary,reference_path,result_path,manifest';
+ function friendlyError(error: unknown) {
+   const message = error && typeof error === 'object' && 'message' in error ? String(error.message) : '';
+   if (/prototype is busy|processor is busy/i.test(message)) return 'The audio processor is busy with another recording. Please try again shortly.';
+   if (/access denied|jwt|sign in|account changed/i.test(message)) return 'Your session has changed. Please sign in again to continue.';
+-  if (/auto.*unavailable|capabilit/i.test(message)) return 'Automatic cleanup is temporarily unavailable. Reconnect or use manual cleanup.';
++  if (/auto.*unavailable/i.test(message)) return 'Automatic cleanup is temporarily unavailable. Reconnect or ask for a change.';
++  if (/capabilit/i.test(message)) return 'The private audio processor is temporarily unavailable. Reconnect and try again.';
++  if (/assistant.*unavailable|local.*unavailable|worker.*prepared/i.test(message)) return 'The private audio assistant is temporarily unavailable. Reconnect and try again.';
+   if (/network|fetch|offline/i.test(message)) return 'Connection interrupted. Check your connection and try again.';
+   return 'Could not start this recording. Check your connection and try again.';
+ }
+@@ -37,12 +50,15 @@ export function useAudioJob(enabled: boolean) {
+   const { user, principalRevision } = useAuth();
+   const [job, setJob] = useState<AudioJob | null>(null);
+   const [capabilities, setCapabilities] = useState<AudioCapabilities | null>(null);
++  const [editCapabilities, setEditCapabilities] = useState<EditCapabilities | null>(null);
+   const [stage, setStage] = useState<'reserving' | 'uploading' | 'submitting' | null>(null);
+   const [error, setError] = useState(''); const [refreshError, setRefreshError] = useState('');
+   const [cancelling, setCancelling] = useState(false); const [loadingResult, setLoadingResult] = useState(false);
++  const [loadingComplement, setLoadingComplement] = useState(false);
+   const [loaded, setLoaded] = useState<LoadedAudio | null>(null);
+   const scope = useMemo(() => ({ userId: user?.id, revision: principalRevision, alive: false }), [user?.id, principalRevision]);
+   const requestVersion = useRef(0); const mutation = useRef(false); const resultRequest = useRef(false);
++  const complementRequest = useRef(false);
+   const urls = useRef<string[]>([]); const currentJobId = useRef<string | null>(null);
+   const revoke = useCallback(() => { urls.current.forEach(URL.revokeObjectURL); urls.current = []; }, []);
+   const client = useCallback(() => {
+@@ -56,18 +72,23 @@ export function useAudioJob(enabled: boolean) {
+     return { api, owner, current, userId: scope.userId! };
+   }, [scope]);
+   useEffect(() => {
+-    scope.alive = true; requestVersion.current++; mutation.current = false; resultRequest.current = false;
+-    currentJobId.current = null; setJob(null); setCapabilities(null); setLoaded(null); setStage(null); setError(''); setRefreshError(''); setCancelling(false); setLoadingResult(false);
++    scope.alive = true; requestVersion.current++; mutation.current = false; resultRequest.current = false; complementRequest.current = false;
++    currentJobId.current = null; setJob(null); setCapabilities(null); setEditCapabilities(null); setLoaded(null); setStage(null); setError(''); setRefreshError(''); setCancelling(false); setLoadingResult(false); setLoadingComplement(false);
+     const versions = requestVersion;
+     return () => { scope.alive = false; versions.current++; revoke(); };
+   }, [scope, revoke]);
+   const refreshCapabilities = useCallback(async () => {
+     if (!enabled || !scope.userId) return;
+-    try {
+-      const { api, current } = client(); const response = await api.rpc('audio_auto_capabilities');
+-      if (response.error) throw response.error;
+-      if (current()) setCapabilities(response.data && typeof response.data === 'object' ? response.data as AudioCapabilities : null);
+-    } catch { if (scope.alive) setCapabilities(null); }
++    await Promise.all([
++      (async () => {
++        try { const { api, current } = client(); const response = await api.rpc('audio_auto_capabilities'); if (response.error) throw response.error; if (current()) setCapabilities(response.data && typeof response.data === 'object' ? response.data as AudioCapabilities : null); }
++        catch { if (scope.alive) setCapabilities(null); }
++      })(),
++      (async () => {
++        try { const { api, current } = client(); const response = await api.rpc('audio_edit_capabilities'); if (response.error) throw response.error; if (current()) setEditCapabilities(response.data && typeof response.data === 'object' ? response.data as EditCapabilities : null); }
++        catch { if (scope.alive) setEditCapabilities(null); }
++      })(),
++    ]);
+   }, [enabled, scope, client]);
+   const refresh = useCallback(async () => {
+     if (!enabled || !scope.userId || mutation.current) return;
+@@ -94,26 +115,37 @@ export function useAudioJob(enabled: boolean) {
+     window.addEventListener('online', recover); window.addEventListener('focus', recover);
+     return () => { stopped = true; clearTimeout(timer); clearInterval(capabilityTimer); window.removeEventListener('online', recover); window.removeEventListener('focus', recover); };
+   }, [enabled, scope, refresh, refreshCapabilities]);
+-  async function start(file: File, settings: Pick<CleanOptions, 'mode' | 'delivery' | 'reconstruction' | 'instruction'>) {
++  async function start(file: File, settings: StartSettings) {
+     if (mutation.current || !enabled || isActiveJob(job)) return false;
+-    if (settings.mode === 'auto' && (!freshCapabilities(capabilities) || !capabilities?.auto.available)) { setError('Automatic cleanup is temporarily unavailable. Reconnect or use manual cleanup.'); return false; }
+-    if (settings.reconstruction.allow && (settings.mode !== 'auto' || !freshCapabilities(capabilities) || !capabilities?.reconstruction.available)) { setError('Reconstruction is unavailable. Turn it off to continue.'); return false; }
++    const editing = settings.mode === 'edit';
++    if (editing && (!freshEditCapabilities(editCapabilities) || !editCapabilities?.chat.available || !editCapabilities.separation.available)) { setError(freshEditCapabilities(editCapabilities) && editCapabilities?.chat.available ? editCapabilities.separation.reason?.slice(0, 500) || 'Sound separation is temporarily unavailable. Reconnect and try again.' : 'The private audio assistant is temporarily unavailable. Reconnect and try again.'); return false; }
++    if (settings.mode === 'auto' && (!freshCapabilities(capabilities) || !capabilities?.auto.available)) { setError('Automatic cleanup is temporarily unavailable. Reconnect or ask for a change.'); return false; }
++    if (!editing && settings.reconstruction.allow && (settings.mode !== 'auto' || !freshCapabilities(capabilities) || !capabilities?.reconstruction.available)) { setError('Reconstruction is unavailable. Turn it off to continue.'); return false; }
+     mutation.current = true; requestVersion.current++; setStage('reserving'); setError('');
+     const id = crypto.randomUUID(); let reserved = false;
+     const context = (() => { try { return client(); } catch { return null; } })();
+-    const options: CleanOptions = { version: 1, ...settings, reconstruction: settings.mode === 'manual' ? { allow: false, consent_version: null } : settings.reconstruction, original_name: recordingBasename(file.name), content_type: recordingContentType(file) };
+-    if (settings.mode === 'auto') delete options.instruction;
+-    else options.instruction = settings.instruction?.trim() || '';
++    const metadata = { original_name: recordingBasename(file.name), content_type: recordingContentType(file) };
++    const options: CleanOptions | EditOptions = editing
++      ? { version: 1, mode: 'edit', instruction: settings.instruction.trim(), ...(settings.history?.length ? { history: settings.history.slice(-4) } : {}), ...metadata }
++      : { version: 1, ...settings, reconstruction: settings.mode === 'manual' ? { allow: false, consent_version: null } : settings.reconstruction, ...metadata };
++    if (options.mode === 'auto') delete options.instruction;
++    else options.instruction = options.instruction?.trim() || '';
+     try {
+       if (!context) throw new Error('Please sign in again.');
++      if (options.mode === 'edit') {
++        if (!options.instruction || options.instruction.length > 2000) { if (context.current()) setError('Please describe your request in 2,000 characters or fewer.'); return false; }
++        while (new TextEncoder().encode(JSON.stringify(options)).length > 8192 && options.history?.length) options.history.splice(0, 2);
++        if (!options.history?.length) delete options.history;
++        if (new TextEncoder().encode(JSON.stringify(options)).length > 8192) { if (context.current()) setError('Please shorten your request and try again.'); return false; }
++      }
+       const { api, current, userId } = context; await inspectRecording(file); if (!current()) return false;
+-      const reserve = await api.rpc('audio_auto_reserve', { job_id: id, options }); if (reserve.error) throw reserve.error;
++      const reserve = await api.rpc(editing ? 'audio_edit_reserve' : 'audio_auto_reserve', { job_id: id, options }); if (reserve.error) throw reserve.error;
+       reserved = true; if (!current()) return false; revoke(); setLoaded(null); setStage('uploading');
+       const upload = await api.storage.from('audio-prototype').upload(`${userId}/${id}/input.wav`, file, { contentType: options.content_type, upsert: false });
+       if (upload.error) throw upload.error; if (!current()) return false; setStage('submitting');
+       const submit = await api.rpc('audio_prototype_submit', { job_id: id }); if (submit.error) throw submit.error; if (!current()) return false;
+       currentJobId.current = id;
+-      setJob({ id, state: 'queued', request_version: 2, options, instruction: options.instruction || '', message: 'Waiting for the private audio processor.', expires_at: '', cancel_requested: false });
++      setJob({ id, state: 'queued', request_version: editing ? 3 : 2, options, instruction: options.instruction || '', message: 'Waiting for the private audio processor.', expires_at: '', cancel_requested: false });
+       setRefreshError(''); return id;
+     } catch (failure) {
+       if (context?.current()) {
+@@ -142,7 +174,7 @@ export function useAudioJob(enabled: boolean) {
+         if (response.error || !response.data || !response.data.size || response.data.size > limit) throw new Error('Download unavailable');
+         return response.data;
+       };
+-      const modern = job.request_version === 2;
++      const modern = job.request_version === 2 || job.request_version === 3;
+       const referencePath = job.reference_path || job.manifest?.reference.path;
+       const resultPath = job.result_path || job.manifest?.result.path;
+       if (modern && (!referencePath || !resultPath)) throw new Error('Result manifest unavailable');
+@@ -157,9 +189,30 @@ export function useAudioJob(enabled: boolean) {
+       const rawUrl = original === reference ? originalUrl : URL.createObjectURL(original); if (rawUrl !== originalUrl) urls.current.push(rawUrl);
+       const downloadUrl = preserved ? rawUrl : cleanedUrl;
+       const name = recordingBasename(job.options?.original_name || 'recording.wav');
+-      setLoaded({ jobId: job.id, original: originalUrl, cleaned: cleanedUrl, download: downloadUrl, originalDownload: rawUrl, originalName: name, downloadName: preserved ? name : `${name.replace(/\.(?:wav|m4a|mp4)$/i, '').replace(/\.m4a$/i, '')}-cleaned.wav`, preserved });
++      const suffix = resultOperation(job) === 'extract' ? 'kept-sound' : resultOperation(job) === 'remove' ? 'remaining-audio' : 'cleaned';
++      setLoaded({ jobId: job.id, original: originalUrl, cleaned: cleanedUrl, download: downloadUrl, originalDownload: rawUrl, originalName: name, downloadName: preserved ? name : `${name.replace(/\.(?:wav|m4a|mp4)$/i, '').replace(/\.m4a$/i, '')}-${suffix}.wav`, preserved, ...(job.request_version === 3 && job.manifest?.complement?.path ? { complementPath: job.manifest.complement.path } : {}) });
+     } catch { if (scope.alive) setError('Could not load the result. It is available for 24 hours. Check your connection and retry.'); }
+     finally { if (scope.alive) { resultRequest.current = false; setLoadingResult(false); } }
+   }
+-  return { job, capabilities, stage, error, clearError: () => setError(''), refreshError, refresh: async () => { await Promise.all([refresh(), refreshCapabilities()]); }, cancelling, cancel, start, loaded, loadingResult, loadResult };
++  async function loadComplement(): Promise<DownloadArtifact | null> {
++    if (!job || job.state !== 'completed' || !loaded || loaded.jobId !== job.id || !loaded.complementPath || complementRequest.current) return null;
++    complementRequest.current = true; setLoadingComplement(true); setError('');
++    try {
++      const { api, current, userId } = client();
++      if (!current() || currentJobId.current !== job.id) return null;
++      if (loaded.complement) return loaded.complement;
++      const path = loaded.complementPath;
++      if (!path.startsWith(`${userId}/${job.id}/`) || path.split('/').some(part => part === '..' || part === '.')) throw new Error('Invalid artifact');
++      const response = await api.storage.from('audio-generated').download(path);
++      if (!current() || currentJobId.current !== job.id) return null;
++      if (response.error || !response.data || !response.data.size || response.data.size > MAX_GENERATED_AUDIO_BYTES) throw new Error('Download unavailable');
++      const url = URL.createObjectURL(response.data); urls.current.push(url);
++      const role = job.summary?.complement_role || (resultOperation(job) === 'remove' ? 'target' : 'residual');
++      const artifact = { url, name: `${loaded.originalName.replace(/\.(?:wav|m4a|mp4)$/i, '').replace(/\.m4a$/i, '')}-${role === 'target' ? 'removed-sound' : 'other-sounds'}.wav` };
++      setLoaded(previous => previous?.jobId === job.id ? { ...previous, complement: artifact } : previous);
++      return artifact;
++    } catch { if (scope.alive) setError('Could not prepare the other sound. Check your connection and retry.'); return null; }
++    finally { if (scope.alive) { complementRequest.current = false; setLoadingComplement(false); } }
++  }
++  return { job, capabilities, editCapabilities, stage, error, clearError: () => setError(''), refreshError, refresh: async () => { await Promise.all([refresh(), refreshCapabilities()]); }, cancelling, cancel, start, loaded, loadingResult, loadResult, loadingComplement, loadComplement };
+ }
+diff --git a/src/pages/AudioCleaner.tsx b/src/pages/AudioCleaner.tsx
+index 361f1cca..dd066ef0 100644
+--- a/src/pages/AudioCleaner.tsx
++++ b/src/pages/AudioCleaner.tsx
+@@ -3,11 +3,11 @@ import { AudioLines, Check, Download, RefreshCw, Upload, X } from '@/lib/icons';
+ import { useAuth } from '@/hooks/useAuth';
+ import { inspectRecording, formatTime, isCompressedRecording, recordingFormat, RECORDING_ACCEPT, type RecordingInfo } from '@/features/audio-cleaner/audio';
+ import { RecordingPlayer } from '@/features/audio-cleaner/RecordingPlayer';
+-import { freshCapabilities, isActiveJob, useAudioJob } from '@/features/audio-cleaner/useAudioJob';
++import { freshCapabilities, freshEditCapabilities, isActiveJob, resultLabel, resultOperation, useAudioJob, type EditTurn } from '@/features/audio-cleaner/useAudioJob';
+ import '@/features/audio-cleaner/audio-cleaner.css';
+ 
+ type Draft = { file: File; info: RecordingInfo; url: string };
+-const phaseLabels: Record<string, string> = { analyzing: 'Analyzing your recording', comparing: 'Comparing treatments', choosing: 'Choosing a treatment', processing: 'Cleaning your recording', balancing: 'Balancing speech levels', checking: 'Checking the final recording', publishing: 'Preparing your result' };
++const phaseLabels: Record<string, string> = { analyzing: 'Analyzing your recording', comparing: 'Comparing treatments', choosing: 'Choosing a treatment', processing: 'Cleaning your recording', balancing: 'Balancing speech levels', understanding: 'Understanding your request', loading: 'Preparing the private processor', separating: 'Separating the requested sound', cleaning: 'Cleaning your recording', checking: 'Checking the final recording', publishing: 'Preparing your result' };
+ const statusLabels: Record<string, string> = { uploading: 'Uploading recording', queued: 'Waiting for the processor', running: 'Cleaning your recording', completed: 'Your recording is ready', failed: 'This recording could not be cleaned', cancelled: 'Cleaning cancelled' };
+ export default function AudioCleaner() {
+   const { user, principalRevision } = useAuth();
+@@ -21,8 +21,9 @@ function AudioCleanerWorkspace() {
+   const [draft, setDraft] = useState<Draft | null>(null);
+   const [newDraft, setNewDraft] = useState(false);
+   const [draftJobId, setDraftJobId] = useState<string | null>(null);
+-  const [instruction, setInstruction] = useState('Clean noise gently');
+-  const [mode, setMode] = useState<'auto' | 'manual'>('auto');
++  const [instruction, setInstruction] = useState('');
++  const [history, setHistory] = useState<EditTurn[]>([]);
++  const [mode, setMode] = useState<'auto' | 'edit'>('auto');
+   const [delivery, setDelivery] = useState<'natural' | 'podcast'>('natural');
+   const [reconstruction, setReconstruction] = useState(false);
+   const [validation, setValidation] = useState('');
+@@ -35,6 +36,8 @@ function AudioCleanerWorkspace() {
+   const selected = useRef(0);
+   const draftURL = useRef<string | null>(null);
+   const scope = useRef(0);
++  const submittedEdit = useRef<{ id: string; instruction: string; selection: number } | null>(null);
++  const handledReplies = useRef(new Set<string>());
+   const job = workflow.job;
+   const active = isActiveJob(job);
+   const uploading = !!workflow.stage;
+@@ -46,15 +49,18 @@ function AudioCleanerWorkspace() {
+   const capsFresh = freshCapabilities(workflow.capabilities);
+   const autoAvailable = capsFresh && workflow.capabilities!.auto.available;
+   const reconstructionAvailable = autoAvailable && workflow.capabilities!.reconstruction.available;
+-  useEffect(() => { if (!reconstructionAvailable || mode === 'manual') setReconstruction(false); }, [reconstructionAvailable, mode]);
++  const chatAvailable = freshEditCapabilities(workflow.editCapabilities) && workflow.editCapabilities!.chat.available;
++  const editAvailable = chatAvailable && workflow.editCapabilities!.separation.available;
++  useEffect(() => { if (!reconstructionAvailable || mode === 'edit') setReconstruction(false); }, [reconstructionAvailable, mode]);
+   useEffect(() => {
+     scope.current++; selected.current++;
+-    autoLoadedJob.current = null; focusResult.current = false; setDraft(null); setDraftJobId(null); setNewDraft(false); setInstruction('Clean noise gently'); setValidation(''); setChecking(false); setDragging(false); setMode('auto'); setDelivery('natural'); setReconstruction(false);
++    autoLoadedJob.current = null; focusResult.current = false; submittedEdit.current = null; handledReplies.current.clear(); setDraft(null); setDraftJobId(null); setNewDraft(false); setInstruction(''); setHistory([]); setValidation(''); setChecking(false); setDragging(false); setMode('auto'); setDelivery('natural'); setReconstruction(false);
+     const selections = selected, lifetimes = scope;
+     return () => { selections.current++; lifetimes.current++; if (draftURL.current) URL.revokeObjectURL(draftURL.current); draftURL.current = null; };
+   }, [user?.id, principalRevision]);
+-  const restoredInstruction = visibleJob?.instruction;
++  const restoredInstruction = visibleJob?.options?.mode === 'auto' ? null : visibleJob?.instruction;
+   useEffect(() => { if (!draft && restoredInstruction) setInstruction(restoredInstruction); }, [restoredInstruction, draft]);
++  useEffect(() => { if (!draft && visibleJob?.request_version === 3) setMode('edit'); }, [visibleJob?.id, visibleJob?.request_version, draft]);
+ 
+   async function choose(file?: File) {
+     if (!file || locked) return;
+@@ -65,16 +71,34 @@ function AudioCleanerWorkspace() {
+       if (version !== selected.current) return;
+       if (draftURL.current) URL.revokeObjectURL(draftURL.current);
+       const url = URL.createObjectURL(file); draftURL.current = url;
+-      setDraft({ file, info, url }); setNewDraft(true); setReconstruction(false);
++      if (draft || visibleJob) setInstruction('');
++      setDraft({ file, info, url }); setNewDraft(true); setReconstruction(false); setHistory([]); submittedEdit.current = null; handledReplies.current.clear();
+     } catch (failure) {
+       if (version === selected.current) setValidation(failure instanceof Error ? failure.message : 'This recording could not be opened. Please try another recording.');
+     } finally { if (version === selected.current) setChecking(false); if (input.current) input.current.value = ''; }
+   }
+   async function submit() {
+-    if (!shownDraft || locked || checking || validation || (mode === 'manual' && !instruction.trim())) return;
++    if (!shownDraft || locked || checking || validation || (mode === 'edit' && !instruction.trim())) return;
+     const currentScope = scope.current;
+-    const jobId = await workflow.start(shownDraft.file, { mode, delivery, ...(mode === 'manual' ? { instruction } : {}), reconstruction: { allow: mode === 'auto' && reconstruction, consent_version: mode === 'auto' && reconstruction ? 'voice-reconstruction-v1' : null } });
+-    if (jobId && currentScope === scope.current) { setDraftJobId(jobId); setNewDraft(false); }
++    const selection = selected.current;
++    const jobId = await workflow.start(shownDraft.file, mode === 'edit' ? { mode, instruction, history } : { mode, delivery, reconstruction: { allow: reconstruction, consent_version: reconstruction ? 'voice-reconstruction-v1' : null } });
++    if (jobId && currentScope === scope.current && selection === selected.current) { setDraftJobId(jobId); setNewDraft(false); submittedEdit.current = mode === 'edit' ? { id: jobId, instruction: instruction.trim(), selection } : null; }
++  }
++  useEffect(() => {
++    const submitted = submittedEdit.current;
++    if (!job || !submitted || job.id !== submitted.id || submitted.selection !== selected.current || handledReplies.current.has(job.id) || !['completed', 'failed', 'cancelled'].includes(job.state)) return;
++    handledReplies.current.add(job.id);
++    if (job.state === 'failed' && (job.summary?.needs_clarification || job.summary?.outcome === 'needs_clarification')) {
++      const question = (job.summary.question || job.message).slice(0, 700);
++      setHistory(previous => submitted.instruction.length <= 1000 ? [...previous, { role: 'user' as const, content: submitted.instruction }, { role: 'assistant' as const, content: question }].slice(-4) : []);
++      setInstruction('');
++    } else if (job.state === 'completed') setHistory([]);
++  }, [job]);
++  async function downloadComplement() {
++    const currentScope = scope.current, selection = selected.current;
++    const artifact = await workflow.loadComplement();
++    if (!artifact || currentScope !== scope.current || selection !== selected.current) return;
++    const link = document.createElement('a'); link.href = artifact.url; link.download = artifact.name; link.click();
+   }
+   const { loadingResult, loadResult } = workflow;
+   useEffect(() => {
+@@ -93,13 +117,19 @@ function AudioCleanerWorkspace() {
+   const hasRecording = !!shownDraft || !!loaded;
+   const preserved = loaded?.preserved || visibleJob?.manifest?.outcome === 'preserved_original';
+   const summary = visibleJob?.summary;
++  const operation = resultOperation(visibleJob);
++  const quietSelection = visibleJob?.request_version === 3 && operation === 'extract' ? summary?.findings?.find(finding => finding.kind === 'quiet_selection' && finding.severity === 'warning') : undefined;
++  const clarification = visibleJob?.request_version === 3 && visibleJob.state === 'failed' && (summary?.needs_clarification || summary?.outcome === 'needs_clarification');
++  const clarificationQuestion = clarification ? (summary?.question || visibleJob.message).slice(0, 700) : '';
++  const complementLabel = summary?.complement_role === 'target' || operation === 'remove' ? 'Download removed sound' : 'Download other sounds';
++  const downloadLabel = loaded?.preserved ? 'Download original' : operation === 'extract' ? 'Download kept sound' : operation === 'remove' ? 'Download remaining audio' : 'Download cleaned WAV';
+   const resultDuration = visibleJob?.manifest?.audio?.sample_rate ? visibleJob.manifest.audio.frames / visibleJob.manifest.audio.sample_rate : undefined;
+-  const primaryLabel = workflow.stage === 'reserving' ? 'Preparing upload…' : workflow.stage === 'uploading' ? 'Uploading recording…' : workflow.stage === 'submitting' ? 'Starting cleanup…' : mode === 'auto' ? 'Analyze & Auto Clean' : 'Clean recording';
++  const primaryLabel = workflow.stage === 'reserving' ? 'Preparing upload…' : workflow.stage === 'uploading' ? 'Uploading recording…' : workflow.stage === 'submitting' ? 'Starting your request…' : mode === 'auto' ? 'Analyze & Auto Clean' : clarification ? 'Continue' : 'Apply request';
+ 
+   return <div className="audio-cleaner">
+     <header className="audio-heading">
+       <h1>HawaVoClean</h1>
+-      <p className="audio-subtitle">Make your recording clearer.</p>
++      <p className="audio-subtitle">Clean up a recording or separate a sound.</p>
+       <p className="audio-privacy">Private processor <span aria-hidden="true">·</span> Cloud AI off</p>
+     </header>
+     {!enabled ? <p role="status" className="audio-notice">The audio prototype is being prepared. Processing will open after the project limits are verified.</p> : <>
+@@ -108,10 +138,10 @@ function AudioCleanerWorkspace() {
+         {hasRecording ? <>
+           <div className="audio-file-row">
+             <AudioLines className="audio-file-icon" aria-hidden="true" />
+-            <div className="audio-file-details"><strong title={shownDraft?.file.name}>{shownDraft?.file.name || visibleJob?.options?.original_name || 'Your recording'}</strong><span>{shownDraft ? `${shownDraft.info.duration === null ? 'Length checked by processor' : formatTime(shownDraft.info.duration)} · ${recordingFormat(shownDraft.file)} · ${(shownDraft.file.size / 1024 / 1024).toFixed(1)} MiB` : 'WAV · Restored from your latest job'}</span></div>
++            <div className="audio-file-details"><strong title={shownDraft?.file.name}>{shownDraft?.file.name || visibleJob?.options?.original_name || 'Your recording'}</strong><span>{shownDraft ? `${shownDraft.info.duration === null ? 'Length checked by processor' : formatTime(shownDraft.info.duration)} · ${recordingFormat(shownDraft.file)} · ${(shownDraft.file.size / 1024 / 1024).toFixed(1)} MiB` : 'Restored from your latest job'}</span></div>
+             <button type="button" className="audio-text-button" disabled={locked || checking} onClick={() => input.current?.click()}>{checking ? 'Checking…' : 'Replace'}</button>
+           </div>
+-          {loaded ? <RecordingPlayer key={loaded.jobId} original={loaded.original} cleaned={loaded.cleaned} duration={resultDuration} resultLabel={preserved ? 'Preserved' : 'Result'} listenMatch={summary?.listen_match} /> : shownDraft && isCompressedRecording(shownDraft.file) ? <div className="audio-local-preview"><audio controls preload="metadata" src={shownDraft.url} aria-label="Original recording preview" /><p>The processor checks actual length and format before cleaning. Aligned comparisons appear with your result.</p></div> : <RecordingPlayer key={shownDraft!.url} original={shownDraft!.url} duration={shownDraft!.info.duration ?? undefined} />}
++          {loaded ? <RecordingPlayer key={loaded.jobId} original={loaded.original} cleaned={loaded.cleaned} duration={resultDuration} resultLabel={preserved ? 'Preserved' : resultLabel(visibleJob)} listenMatch={summary?.listen_match} /> : shownDraft && isCompressedRecording(shownDraft.file) ? <div className="audio-local-preview"><audio controls preload="metadata" src={shownDraft.url} aria-label="Original recording preview" /><p>The processor checks actual length and format before processing. Aligned comparisons appear with your result.</p></div> : <RecordingPlayer key={shownDraft!.url} original={shownDraft!.url} duration={shownDraft!.info.duration ?? undefined} />}
+         </> : visibleJob ? <div className="audio-restored-recording"><AudioLines aria-hidden="true" /><div><strong>Your latest recording</strong><p>{ready ? 'Load the result below to listen and compare.' : 'Your recording is saved with this job.'}</p></div><button type="button" className="audio-text-button" disabled={locked || checking} onClick={() => input.current?.click()}>Choose another</button></div> : <button type="button" className={`audio-dropzone ${dragging ? 'is-dragging' : ''}`} disabled={locked || checking} onClick={() => input.current?.click()} aria-describedby="audio-limits">
+           <Upload aria-hidden="true" />
+           <strong>{checking ? 'Checking your recording…' : 'Choose a recording'}</strong>
+@@ -122,24 +152,30 @@ function AudioCleanerWorkspace() {
+         {validation && <p role="alert" className="audio-inline-error">{validation}</p>}
+       </section>
+       <form className="audio-instruction" onSubmit={event => { event.preventDefault(); void submit(); }}>
+-        <div className="audio-mode" role="group" aria-label="Cleanup mode"><button type="button" aria-pressed={mode === 'auto'} disabled={locked} onClick={() => setMode('auto')}>Automatic</button><button type="button" aria-pressed={mode === 'manual'} disabled={locked} onClick={() => setMode('manual')}>Manual instruction</button></div>
+-        {mode === 'auto' ? <div className="audio-auto-description"><h2>Let the recording guide the cleanup.</h2><p>Automatic speech cleanup · preview before exporting. Music and background are preserved when the processor is uncertain.</p></div> : <><label htmlFor="audio-instruction">What would you like to change?</label><textarea id="audio-instruction" value={instruction} maxLength={2000} rows={3} disabled={locked} dir="auto" aria-describedby="audio-instruction-help" onChange={event => setInstruction(event.target.value)} /><p id="audio-instruction-help" className="audio-manual-help">Try: <button type="button" className="audio-example" disabled={locked} onClick={() => setInstruction('Clean noise gently')}>Clean noise gently</button>. Sound separation is not available yet.</p></>}
+-        <div className="audio-options"><label className="audio-delivery">Output purpose<select aria-label="Output purpose" value={delivery} disabled={locked} onChange={event => setDelivery(event.target.value as 'natural' | 'podcast')}><option value="natural">Natural speech</option><option value="podcast">Podcast</option></select></label>
+-          {mode === 'auto' && <div className="audio-reconstruction"><label><input type="checkbox" checked={reconstruction} disabled={locked || !reconstructionAvailable} onChange={event => setReconstruction(event.target.checked)} />Allow voice reconstruction <span>Optional · experimental</span></label><p>{reconstructionAvailable ? 'May generate missing voice detail. Applied only when the recording is eligible; original stays available.' : workflow.capabilities?.reconstruction.reason || 'Reconstruction is unavailable on the private processor.'}</p></div>}
+-        </div>
+-        <div className="audio-action-row"><div className="audio-action-help">{mode === 'auto' && !autoAvailable ? <p role="status">{workflow.capabilities?.auto.reason || 'Automatic cleanup is connecting to the private processor.'}<button type="button" className="audio-text-button" onClick={() => void workflow.refresh()}>Reconnect</button></p> : <p>Your original is preserved. One recording at a time.</p>}</div><button className="audio-primary" type="submit" disabled={!shownDraft || (mode === 'manual' && !instruction.trim()) || (mode === 'auto' && !autoAvailable) || locked || checking || !!validation}>{uploading && <RefreshCw className="audio-spinner" aria-hidden="true" />}{primaryLabel}</button></div>
++        <div className="audio-mode" role="group" aria-label="Cleanup mode"><button type="button" aria-pressed={mode === 'auto'} disabled={locked} onClick={() => setMode('auto')}>Automatic</button><button type="button" aria-pressed={mode === 'edit'} disabled={locked} onClick={() => setMode('edit')}>Ask for a change</button></div>
++        {mode === 'auto' ? <div className="audio-auto-description"><h2>Let the recording guide the cleanup.</h2><p>Automatic speech cleanup · preview before exporting. Music and background are preserved when the processor is uncertain.</p></div> : <>
++          {clarification && <div className="audio-assistant-question" role="status"><h2>One detail before I continue</h2><p>{clarificationQuestion}</p>{!shownDraft && <p>Choose the recording again and restate your request to continue.</p>}</div>}
++          <label htmlFor="audio-instruction">{clarification && shownDraft ? 'Your reply' : 'What would you like to change?'}</label><textarea id="audio-instruction" value={instruction} maxLength={2000} rows={3} disabled={locked} dir="auto" placeholder="Describe the sound you want to keep, remove or clean." aria-describedby="audio-instruction-help audio-edit-scope" onChange={event => setInstruction(event.target.value)} />
++          <div id="audio-instruction-help" className="audio-prompt-examples" aria-label="Example requests">{['Keep only the flute', 'Remove the voices', 'Clean noise gently'].map(example => <button key={example} type="button" className="audio-example" disabled={locked || !editAvailable} onClick={() => setInstruction(example)}>{example}</button>)}</div>
++          <p id="audio-edit-scope" className="audio-manual-help">Each request starts from your original. Sound separation is experimental; listen before exporting.</p>
++        </>}
++        {mode === 'auto' && <div className="audio-options"><label className="audio-delivery">Output purpose<select aria-label="Output purpose" value={delivery} disabled={locked} onChange={event => setDelivery(event.target.value as 'natural' | 'podcast')}><option value="natural">Natural speech</option><option value="podcast">Podcast</option></select></label>
++          <div className="audio-reconstruction"><label><input type="checkbox" checked={reconstruction} disabled={locked || !reconstructionAvailable} onChange={event => setReconstruction(event.target.checked)} />Allow voice reconstruction <span>Optional · experimental</span></label><p>{reconstructionAvailable ? 'May generate missing voice detail. Applied only when the recording is eligible; original stays available.' : workflow.capabilities?.reconstruction.reason || 'Reconstruction is unavailable on the private processor.'}</p></div>
++        </div>}
++        <div className="audio-action-row"><div className="audio-action-help">{mode === 'auto' && !autoAvailable ? <p role="status">{workflow.capabilities?.auto.reason || 'Automatic cleanup is connecting to the private processor.'}<button type="button" className="audio-text-button" onClick={() => void workflow.refresh()}>Reconnect</button></p> : mode === 'edit' && !editAvailable ? <p role="status">{chatAvailable ? workflow.editCapabilities?.separation.reason?.slice(0, 500) || 'Sound separation is temporarily unavailable. Reconnect and try again.' : workflow.editCapabilities?.chat.reason?.slice(0, 500) || 'The private audio assistant is connecting.'}<button type="button" className="audio-text-button" onClick={() => void workflow.refresh()}>Reconnect</button></p> : <p>Your original is preserved. One recording at a time.</p>}</div><button className="audio-primary" type="submit" disabled={!shownDraft || (mode === 'edit' && (!instruction.trim() || !editAvailable)) || (mode === 'auto' && !autoAvailable) || locked || checking || !!validation}>{uploading && <RefreshCw className="audio-spinner" aria-hidden="true" />}{primaryLabel}</button></div>
+       </form>
+-      {visibleJob && <section className={`audio-job audio-job-${visibleJob.state}`} aria-label="Cleaning status">
++      {visibleJob && !clarification && <section className={`audio-job audio-job-${visibleJob.state}`} aria-label="Cleaning status">
+         <div role="status" aria-live="polite" aria-atomic="true" className="audio-job-copy">
+           {ready ? <Check aria-hidden="true" /> : active ? <RefreshCw className="audio-spinner" aria-hidden="true" /> : <AudioLines aria-hidden="true" />}
+-          <div><h2>{visibleJob.cancel_requested && active ? 'Stopping cleanup…' : preserved && ready ? 'Original preserved' : visibleJob.state === 'running' && visibleJob.phase ? phaseLabels[visibleJob.phase] || 'Processing your recording' : statusLabels[visibleJob.state]}</h2><p>{visibleJob.message}</p>{visibleJob.state === 'queued' && <p className="audio-job-note">If the private processor is offline, your recording waits here. You can return to this page.</p>}{ready && <p className="audio-job-note">{preserved ? 'No safe automatic improvement was established. Your download contains the unchanged original.' : 'Listen and compare before downloading.'} Available for 24 hours after upload.</p>}</div>
++          <div><h2>{visibleJob.cancel_requested && active ? 'Stopping your request…' : preserved && ready ? 'Original preserved' : visibleJob.state === 'running' && visibleJob.phase ? phaseLabels[visibleJob.phase] || 'Processing your recording' : visibleJob.request_version === 3 && visibleJob.state === 'failed' ? 'Request could not be completed' : statusLabels[visibleJob.state]}</h2><p>{visibleJob.message.slice(0, 700)}</p>{visibleJob.state === 'queued' && <p className="audio-job-note">If the private processor is offline, your recording waits here. You can return to this page.</p>}{ready && <p className="audio-job-note">{preserved ? 'No safe improvement was established. Your download contains the unchanged original.' : 'Listen and compare before downloading.'} Available for 24 hours after upload.</p>}</div>
+         </div>
+         {active && <button type="button" className="audio-text-button" disabled={workflow.cancelling || visibleJob.cancel_requested} onClick={() => void workflow.cancel()}><X aria-hidden="true" />{workflow.cancelling || visibleJob.cancel_requested ? 'Cancelling…' : 'Cancel job'}</button>}
+         {ready && !loaded && <button type="button" className="audio-secondary" disabled={workflow.loadingResult} onClick={() => { focusResult.current = true; void workflow.loadResult(); }}>{workflow.loadingResult && <RefreshCw className="audio-spinner" aria-hidden="true" />}{workflow.loadingResult ? 'Loading previews…' : 'Listen to result'}</button>}
+-        {loaded && <a className="audio-primary" href={loaded.download} download={loaded.downloadName}><Download aria-hidden="true" />{loaded.preserved ? 'Download original' : 'Download cleaned WAV'}</a>}
++        {loaded && <a className="audio-primary" href={loaded.download} download={loaded.downloadName}><Download aria-hidden="true" />{downloadLabel}</a>}
+         {loaded && !loaded.preserved && <a className="audio-text-button" href={loaded.originalDownload} download={loaded.originalName}>Download original</a>}
++        {loaded?.complementPath && <button type="button" className="audio-text-button" disabled={workflow.loadingComplement} onClick={() => void downloadComplement()}>{workflow.loadingComplement ? 'Preparing download…' : complementLabel}</button>}
+       </section>}
+-      {ready && summary && <section className="audio-result-summary" aria-label="What changed"><ul>{summary.treatments?.filter(treatment => treatment.status === 'applied').slice(0, 3).map((treatment, index) => <li key={index}><Check aria-hidden="true" />{treatment.summary || treatment.reason || treatment.name || treatment.kind}</li>)}</ul><details><summary>What happened and what was skipped</summary>{summary.findings?.map((finding, index) => finding.summary && <p key={`finding-${index}`}>{finding.summary}</p>)}{summary.treatments?.map((treatment, index) => <p key={`treatment-${index}`}><strong>{treatment.name || treatment.kind}: {treatment.status}.</strong> {treatment.reason || treatment.summary}</p>)}{summary.reconstruction && <p>Reconstruction {summary.reconstruction.applied ? 'applied' : 'not applied'}. {summary.reconstruction.reason}</p>}<p>Automatic selection is experimental. Technical checks do not prove that every word or voice detail is preserved.</p>{summary.limitations?.map((limitation, index) => <p key={`limit-${index}`}>{limitation}</p>)}</details></section>}
++      {ready && summary && <section className="audio-result-summary" aria-label="What changed">{visibleJob.request_version === 3 && summary.target && <p>Requested sound: {summary.target.slice(0, 160)}</p>}{quietSelection?.summary && <div className="audio-notice" role="status">{quietSelection.summary.slice(0, 700)}</div>}<ul>{summary.treatments?.filter(treatment => treatment.status === 'applied').slice(0, 3).map((treatment, index) => <li key={index}><Check aria-hidden="true" />{treatment.summary || treatment.reason || treatment.name || treatment.kind}</li>)}</ul><details><summary>What happened and what was skipped</summary>{summary.findings?.filter(finding => finding.kind !== 'quiet_selection').map((finding, index) => finding.summary && <p key={`finding-${index}`}>{finding.summary}</p>)}{summary.treatments?.map((treatment, index) => <p key={`treatment-${index}`}><strong>{treatment.name || treatment.kind}: {treatment.status}.</strong> {treatment.reason || treatment.summary}</p>)}{summary.reconstruction && <p>Reconstruction {summary.reconstruction.applied ? 'applied' : 'not applied'}. {summary.reconstruction.reason}</p>}<p>{visibleJob.request_version === 3 ? 'Sound separation is experimental. A requested sound may be incomplete or include other sounds.' : 'Automatic selection is experimental. Technical checks do not prove that every word or voice detail is preserved.'}</p>{summary.limitations?.map((limitation, index) => <p key={`limit-${index}`}>{limitation}</p>)}</details></section>}
+       {workflow.refreshError && <div className="audio-notice" role="status"><span>{workflow.refreshError}</span><button type="button" className="audio-text-button" onClick={() => void workflow.refresh()}>Reconnect</button></div>}
+       {workflow.error && <div className="audio-error" role="alert"><span>{workflow.error}</span><button type="button" className="audio-icon-button" aria-label="Dismiss message" onClick={workflow.clearError}><X /></button></div>}
+       <footer className="audio-footer"><span>Your original stays unchanged.</span><span id="audio-limits">WAV, M4A, audio MP4 · Up to 20 MiB · 2 minutes <span className="audio-footer-extra">· One recording at a time</span></span></footer>
+diff --git a/src/test/audio-cleaner/prototype.test.tsx b/src/test/audio-cleaner/prototype.test.tsx
+index 458e5015..9b9d3a1c 100644
+--- a/src/test/audio-cleaner/prototype.test.tsx
++++ b/src/test/audio-cleaner/prototype.test.tsx
+@@ -1,12 +1,14 @@
+-import { render, screen, fireEvent, waitFor, cleanup, act } from '@testing-library/react';
++import { render, renderHook, screen, fireEvent, waitFor, cleanup, act } from '@testing-library/react';
+ import { vi, describe, it, expect, afterEach, beforeEach } from 'vitest';
++import { axe } from 'jest-axe';
+ import AudioCleaner from '@/pages/AudioCleaner';
+ import { inspectRecording } from '@/features/audio-cleaner/audio';
++import { useAudioJob } from '@/features/audio-cleaner/useAudioJob';
+ const mocks = vi.hoisted(() => ({ rpc: vi.fn(), upload: vi.fn(), download: vi.fn(), client: vi.fn(), query: vi.fn(), current: true,
+   auth: { user: { id: 'owner-a' } as { id: string } | null, principalRevision: 1 } }));
+ vi.mock('@/hooks/useAuth', () => ({ useAuth: () => mocks.auth,
+   captureAuthRequestOwner: () => mocks.auth.user ? ({ token: 'test-only', principalRevision: mocks.auth.principalRevision, signal: new AbortController().signal, isCurrent: () => mocks.current }) : null }));
+-vi.mock('@/features/audio-cleaner/RecordingPlayer', () => ({ RecordingPlayer: (props: { original: string; cleaned?: string }) => <div aria-label="Recording preview">{props.cleaned ? 'Original and cleaned previews' : 'Original preview'}</div> }));
++vi.mock('@/features/audio-cleaner/RecordingPlayer', () => ({ RecordingPlayer: (props: { original: string; cleaned?: string; resultLabel?: string }) => <div role="region" aria-label="Recording preview">{props.cleaned ? 'Original and cleaned previews' : 'Original preview'}{props.cleaned && <span>{props.resultLabel}</span>}</div> }));
+ vi.mock('@supabase/supabase-js', () => ({ createClient: (...args: unknown[]) => {
+   mocks.client(...args);
+   return { rpc: mocks.rpc, storage: { from: () => ({ upload: mocks.upload, download: mocks.download }) },
+@@ -23,8 +25,14 @@ function wav(seconds = 1, name = 'Interview.wav') {
+   return file;
+ }
+ const capabilities = (available = true, reconstruction = false) => ({ version: 1, policy: 'speech-preserve-v1', auto: { available }, reconstruction: { available: reconstruction, reason: 'Reconstruction unavailable' }, cloud_ai: false, updated_at: new Date().toISOString(), expires_at: new Date(Date.now() + 90000).toISOString() });
+-const responseFor = (name: string) => name === 'audio_auto_capabilities' ? { data: capabilities(), error: null } : { error: null };
++const editCapabilities = (available = true, separation = true) => ({ version: 1, policy: 'local-audio-edit-v1', chat: { available, reason: 'Private audio assistant unavailable' }, separation: { available: separation, reason: 'Sound separation is temporarily unavailable. Reconnect and try again.' }, cloud_ai: false, updated_at: new Date().toISOString(), expires_at: new Date(Date.now() + 90000).toISOString() });
++const responseFor = (name: string) => name === 'audio_auto_capabilities' ? { data: capabilities(), error: null } : name === 'audio_edit_capabilities' ? { data: editCapabilities(), error: null } : { error: null };
+ const job = (state: string) => ({ id: 'job-a', state, instruction: 'Clean noise gently', message: state === 'completed' ? 'Cleaned at 60% strength.' : 'Waiting for the private audio processor.', expires_at: new Date(Date.now() + 3600000).toISOString(), cancel_requested: false });
++const editJob = (operation: 'extract' | 'remove' = 'extract') => ({
++  ...job('completed'), request_version: 3, options: { version: 1, mode: 'edit', instruction: 'Keep only the flute', original_name: 'Flute 09.m4a.mp4', content_type: 'video/mp4' },
++  summary: { version: 1, operation, target: 'flute', complement_role: operation === 'remove' ? 'target' : 'residual', listen_match: { original_gain_db: -2, result_gain_db: 0 } },
++  manifest: { version: 1, outcome: 'processed', operation, reference: { path: 'owner-a/job-a/attempt-a/reference.wav' }, result: { path: 'owner-a/job-a/attempt-a/result.wav' }, complement: { path: 'owner-a/job-a/attempt-a/complement.wav' }, audio: { frames: 48000, sample_rate: 48000, channels: 2 } },
++});
+ const pick = (file = wav()) => fireEvent.change(screen.getByLabelText('Recording'), { target: { files: [file] } });
+ beforeEach(() => {
+   mocks.auth = { user: { id: 'owner-a' }, principalRevision: 1 }; mocks.current = true;
+@@ -176,14 +184,244 @@ describe('HawaVoClean complete workflow', () => {
+     fireEvent.click(screen.getByRole('button', { name: 'Analyze & Auto Clean' }));
+     await waitFor(() => expect(mocks.upload).toHaveBeenCalledWith(expect.any(String), file, { contentType: 'video/mp4', upsert: false }));
+   });
+-  it('does not enable auto from a stale capability snapshot, but keeps manual cleanup available', async () => {
+-    mocks.rpc.mockImplementation(async name => name === 'audio_auto_capabilities' ? { data: { ...capabilities(), expires_at: new Date(Date.now() - 1000).toISOString() }, error: null } : { error: null });
++  it('keeps the local assistant available when only the automatic snapshot is stale', async () => {
++    mocks.rpc.mockImplementation(async name => name === 'audio_auto_capabilities' ? { data: { ...capabilities(), expires_at: new Date(Date.now() - 1000).toISOString() }, error: null } : responseFor(name));
+     render(<AudioCleaner />); pick();
+     await screen.findByText('Interview.wav'); expect(screen.getByRole('button', { name: 'Analyze & Auto Clean' })).toBeDisabled();
+-    fireEvent.click(screen.getByRole('button', { name: 'Manual instruction' }));
+-    fireEvent.change(screen.getByRole('combobox', { name: 'Output purpose' }), { target: { value: 'podcast' } });
+-    fireEvent.click(screen.getByRole('button', { name: 'Clean recording' }));
+-    await waitFor(() => expect(mocks.rpc).toHaveBeenCalledWith('audio_auto_reserve', expect.objectContaining({ options: expect.objectContaining({ mode: 'manual', instruction: 'Clean noise gently', delivery: 'podcast', reconstruction: { allow: false, consent_version: null } }) })));
++    fireEvent.click(screen.getByRole('button', { name: 'Ask for a change' }));
++    fireEvent.click(screen.getByRole('button', { name: 'Clean noise gently' }));
++    fireEvent.click(screen.getByRole('button', { name: 'Apply request' }));
++    await waitFor(() => expect(mocks.rpc).toHaveBeenCalledWith('audio_edit_reserve', expect.objectContaining({ options: { version: 1, mode: 'edit', instruction: 'Clean noise gently', original_name: 'Interview.wav', content_type: 'audio/wav' } })));
++    expect(screen.queryByRole('combobox', { name: 'Output purpose' })).not.toBeInTheDocument();
++  });
++  it('sends the user’s full request to the local planner without guessing an operation', async () => {
++    render(<AudioCleaner />); pick();
++    await screen.findByText('Interview.wav');
++    fireEvent.click(screen.getByRole('button', { name: 'Ask for a change' }));
++    const instruction = 'Keep the flute and remove voices only if it will preserve the performance.';
++    fireEvent.change(screen.getByLabelText('What would you like to change?'), { target: { value: instruction } });
++    await waitFor(() => expect(screen.getByRole('button', { name: 'Apply request' })).toBeEnabled());
++    fireEvent.click(screen.getByRole('button', { name: 'Apply request' }));
++    await waitFor(() => expect(mocks.rpc).toHaveBeenCalledWith('audio_prototype_submit', expect.anything()));
++    expect(mocks.rpc).toHaveBeenCalledWith('audio_edit_reserve', { job_id: expect.any(String), options: { version: 1, mode: 'edit', instruction, original_name: 'Interview.wav', content_type: 'audio/wav' } });
++    expect(mocks.rpc).not.toHaveBeenCalledWith('audio_auto_reserve', expect.anything());
++    expect(screen.queryByRole('checkbox', { name: /Allow voice reconstruction/ })).not.toBeInTheDocument();
++  });
++  it.each(['expired', 'cloud enabled', 'chat offline'])('blocks Ask for a change when its local capability is %s, keeping Auto independent', async condition => {
++    const snapshot = { ...editCapabilities(condition !== 'chat offline'), ...(condition === 'cloud enabled' ? { cloud_ai: true } : {}), ...(condition === 'expired' ? { expires_at: new Date(Date.now() - 1).toISOString() } : {}) };
++    mocks.rpc.mockImplementation(async name => name === 'audio_edit_capabilities' ? { data: snapshot, error: null } : responseFor(name));
++    render(<AudioCleaner />); pick();
++    await waitFor(() => expect(screen.getByRole('button', { name: 'Analyze & Auto Clean' })).toBeEnabled());
++    fireEvent.click(screen.getByRole('button', { name: 'Ask for a change' }));
++    fireEvent.change(screen.getByLabelText('What would you like to change?'), { target: { value: 'Clean the voice' } });
++    expect(screen.getByRole('button', { name: 'Apply request' })).toBeDisabled();
++    expect(mocks.rpc).not.toHaveBeenCalledWith('audio_edit_reserve', expect.anything());
++  });
++  it('requires separation readiness for all typed requests while keeping Automatic independent', async () => {
++    mocks.rpc.mockImplementation(async name => name === 'audio_edit_capabilities' ? { data: editCapabilities(true, false), error: null } : responseFor(name));
++    render(<AudioCleaner />); pick();
++    await waitFor(() => expect(screen.getByRole('button', { name: 'Analyze & Auto Clean' })).toBeEnabled());
++    fireEvent.click(screen.getByRole('button', { name: 'Ask for a change' }));
++    expect(screen.getByRole('button', { name: 'Clean noise gently' })).toBeDisabled();
++    expect(screen.getByRole('button', { name: 'Keep only the flute' })).toBeDisabled();
++    expect(screen.getByRole('button', { name: 'Remove the voices' })).toBeDisabled();
++    expect(screen.getByText('Sound separation is temporarily unavailable. Reconnect and try again.')).toBeVisible();
++    fireEvent.change(screen.getByLabelText('What would you like to change?'), { target: { value: 'Clean noise gently' } });
++    expect(screen.getByRole('button', { name: 'Apply request' })).toBeDisabled();
++    fireEvent.click(screen.getByRole('button', { name: 'Apply request' }));
++    expect(mocks.rpc).not.toHaveBeenCalledWith('audio_edit_reserve', expect.anything());
++    fireEvent.click(screen.getByRole('button', { name: 'Automatic' }));
++    expect(screen.getByRole('button', { name: 'Analyze & Auto Clean' })).toBeEnabled();
++  });
++  it('blocks programmatic edit admission when only chat is ready and bounds the actual reason', async () => {
++    const reason = 'Sound separation is not ready. ' + 'x'.repeat(600);
++    mocks.rpc.mockImplementation(async name => name === 'audio_edit_capabilities' ? { data: { ...editCapabilities(true, false), separation: { available: false, reason } }, error: null } : responseFor(name));
++    const { result } = renderHook(() => useAudioJob(true));
++    await waitFor(() => expect(result.current.editCapabilities?.chat.available).toBe(true));
++    await act(async () => { expect(await result.current.start(wav(), { mode: 'edit', instruction: 'Clean noise gently' })).toBe(false); });
++    expect(result.current.error).toBe(reason.slice(0, 500));
++    expect(mocks.rpc).not.toHaveBeenCalledWith('audio_edit_reserve', expect.anything());
++    expect(mocks.upload).not.toHaveBeenCalled();
++  });
++  it.each(['extract', 'remove'] as const)('loads aligned %s results with role-correct labels and fetches the other sound only on request', async operation => {
++    mocks.query.mockResolvedValue({ data: [editJob(operation)], error: null });
++    mocks.download.mockResolvedValue({ data: wav(), error: null });
++    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
++    try {
++      render(<AudioCleaner />); fireEvent.click(await screen.findByRole('button', { name: 'Listen to result' }));
++      const label = operation === 'extract' ? 'Download kept sound' : 'Download remaining audio';
++      const suffix = operation === 'extract' ? 'kept-sound' : 'remaining-audio';
++      expect(await screen.findByRole('link', { name: label })).toHaveAttribute('download', `Flute 09-${suffix}.wav`);
++      expect(screen.getByText('Restored from your latest job')).toBeVisible();
++      expect(screen.queryByText('WAV · Restored from your latest job')).not.toBeInTheDocument();
++      expect(screen.getByText(operation === 'extract' ? 'Kept sound' : 'Remaining audio')).toBeVisible();
++      expect(screen.getByText('Requested sound: flute')).toBeVisible();
++      expect(screen.queryByText(/^(Kept|Removed) sound: flute$/)).not.toBeInTheDocument();
++      expect(screen.getByRole('link', { name: 'Download original' })).toHaveAttribute('download', 'Flute 09.m4a.mp4');
++      expect(mocks.download.mock.calls.map(call => call[0])).toEqual(['owner-a/job-a/attempt-a/reference.wav', 'owner-a/job-a/attempt-a/result.wav', 'owner-a/job-a/input.wav']);
++      const complementButton = screen.getByRole('button', { name: operation === 'extract' ? 'Download other sounds' : 'Download removed sound' });
++      fireEvent.click(complementButton);
++      await waitFor(() => expect(click).toHaveBeenCalledTimes(1));
++      expect(mocks.download).toHaveBeenLastCalledWith('owner-a/job-a/attempt-a/complement.wav');
++      expect(click.mock.instances[0]).toHaveAttribute('download', `Flute 09-${operation === 'extract' ? 'other-sounds' : 'removed-sound'}.wav`);
++      fireEvent.click(complementButton); await waitFor(() => expect(click).toHaveBeenCalledTimes(2));
++      expect(mocks.download).toHaveBeenCalledTimes(4);
++    } finally { click.mockRestore(); }
++  });
++  it('shows a quiet extraction advisory visibly while leaving result downloads available', async () => {
++    const completed = editJob();
++    const advisory = 'The selected sound is very quiet. The target may be absent or was not isolated reliably. Listen before downloading.';
++    mocks.query.mockResolvedValue({ data: [{ ...completed, summary: { ...completed.summary, findings: [{ kind: 'quiet_selection', severity: 'warning', summary: advisory }] } }], error: null });
++    mocks.download.mockResolvedValue({ data: wav(), error: null });
++    render(<AudioCleaner />);
++    const notice = await screen.findByText(advisory);
++    expect(notice).toBeVisible(); expect(notice).toHaveAttribute('role', 'status');
++    expect(notice.closest('details')).toBeNull(); expect(screen.queryByRole('alert')).not.toBeInTheDocument();
++    expect(screen.getByText('Requested sound: flute')).toBeVisible();
++    fireEvent.click(screen.getByRole('button', { name: 'Listen to result' }));
++    expect(await screen.findByRole('link', { name: 'Download kept sound' })).toBeVisible();
++    expect(screen.getByRole('link', { name: 'Download original' })).toBeVisible();
++  });
++  it('does not warn about a quiet removal result', async () => {
++    const completed = editJob('remove');
++    const advisory = 'The selected sound is very quiet.';
++    mocks.query.mockResolvedValue({ data: [{ ...completed, summary: { ...completed.summary, findings: [{ kind: 'quiet_selection', severity: 'warning', summary: advisory }] } }], error: null });
++    render(<AudioCleaner />);
++    expect(await screen.findByText('Requested sound: flute')).toBeVisible();
++    expect(screen.queryByText(advisory)).not.toBeInTheDocument();
++  });
++  it('does not invent an extraction warning when the processor reports no quiet selection', async () => {
++    mocks.query.mockResolvedValue({ data: [editJob()], error: null });
++    render(<AudioCleaner />);
++    expect(await screen.findByText('Requested sound: flute')).toBeVisible();
++    expect(screen.queryByText(/The selected sound is very quiet/)).not.toBeInTheDocument();
++  });
++  it('drops an in-flight optional download when the account changes', async () => {
++    mocks.query.mockResolvedValue({ data: [editJob()], error: null });
++    let finish: ((value: { data: File; error: null }) => void) | undefined;
++    mocks.download.mockImplementation(async path => path.endsWith('/complement.wav') ? new Promise(resolve => { finish = resolve; }) : { data: wav(), error: null });
++    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
++    try {
++      const { rerender } = render(<AudioCleaner />); fireEvent.click(await screen.findByRole('button', { name: 'Listen to result' }));
++      fireEvent.click(await screen.findByRole('button', { name: 'Download other sounds' }));
++      await waitFor(() => expect(finish).toBeTypeOf('function'));
++      const urlsBefore = vi.mocked(URL.createObjectURL).mock.calls.length;
++      mocks.query.mockResolvedValue({ data: [], error: null }); mocks.auth = { user: { id: 'owner-b' }, principalRevision: 2 }; rerender(<AudioCleaner />);
++      await act(async () => { finish?.({ data: wav(), error: null }); });
++      expect(URL.createObjectURL).toHaveBeenCalledTimes(urlsBefore); expect(click).not.toHaveBeenCalled();
++      expect(screen.queryByRole('button', { name: 'Download other sounds' })).not.toBeInTheDocument();
++    } finally { click.mockRestore(); }
++  });
++  it.each(['cross-account', 'oversized'])('rejects an unsafe %s optional artifact without starting a download', async kind => {
++    const completed = editJob();
++    if (kind === 'cross-account') completed.manifest.complement.path = 'owner-b/job-a/attempt-a/complement.wav';
++    mocks.query.mockResolvedValue({ data: [completed], error: null });
++    mocks.download.mockImplementation(async path => ({ data: kind === 'oversized' && path.endsWith('/complement.wav') ? { size: 64 * 1024 * 1024 + 1 } : wav(), error: null }));
++    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
++    try {
++      render(<AudioCleaner />); fireEvent.click(await screen.findByRole('button', { name: 'Listen to result' }));
++      fireEvent.click(await screen.findByRole('button', { name: 'Download other sounds' }));
++      expect(await screen.findByRole('alert')).toHaveTextContent('Could not prepare the other sound');
++      expect(click).not.toHaveBeenCalled();
++      if (kind === 'cross-account') expect(mocks.download).toHaveBeenCalledTimes(3);
++    } finally { click.mockRestore(); }
++  });
++  it('asks a clarification safely and includes the bounded exchange in the next raw request', async () => {
++    const question = 'Should I keep the flute or remove it?';
++    let first = true;
++    mocks.rpc.mockImplementation(async (name, args) => {
++      if (name === 'audio_prototype_submit') {
++        mocks.query.mockResolvedValue({ data: [{ ...job(first ? 'failed' : 'queued'), id: args.job_id, request_version: 3, message: question, summary: first ? { outcome: 'needs_clarification', needs_clarification: true, question, cloud_ai: false } : null }], error: null });
++        first = false;
++      }
++      return responseFor(name);
++    });
++    render(<AudioCleaner />); pick(); await screen.findByText('Interview.wav');
++    fireEvent.click(screen.getByRole('button', { name: 'Ask for a change' }));
++    fireEvent.change(screen.getByLabelText('What would you like to change?'), { target: { value: 'The flute please' } });
++    fireEvent.click(screen.getByRole('button', { name: 'Apply request' }));
++    expect(await screen.findByRole('heading', { name: 'One detail before I continue' })).toBeVisible();
++    expect(screen.getByText(question)).toBeVisible(); expect(screen.queryByRole('alert')).not.toBeInTheDocument();
++    await waitFor(() => expect(screen.getByLabelText('Your reply')).toHaveValue(''));
++    fireEvent.change(screen.getByLabelText('Your reply'), { target: { value: 'Keep only the flute' } });
++    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
++    await waitFor(() => expect(mocks.rpc.mock.calls.filter(call => call[0] === 'audio_edit_reserve')).toHaveLength(2));
++    expect(mocks.rpc.mock.calls.filter(call => call[0] === 'audio_edit_reserve')[1][1].options).toMatchObject({ instruction: 'Keep only the flute', history: [{ role: 'user', content: 'The flute please' }, { role: 'assistant', content: question }] });
++  });
++  it('clears clarification context when another recording is chosen', async () => {
++    mocks.rpc.mockImplementation(async (name, args) => {
++      if (name === 'audio_prototype_submit') mocks.query.mockResolvedValue({ data: [{ ...job('failed'), id: args.job_id, request_version: 3, summary: { outcome: 'needs_clarification', needs_clarification: true, question: 'Which sound should I keep?' } }], error: null });
++      return responseFor(name);
++    });
++    render(<AudioCleaner />); pick(); await screen.findByText('Interview.wav');
++    fireEvent.click(screen.getByRole('button', { name: 'Ask for a change' })); fireEvent.click(screen.getByRole('button', { name: 'Keep only the flute' }));
++    fireEvent.click(screen.getByRole('button', { name: 'Apply request' }));
++    await screen.findByRole('heading', { name: 'One detail before I continue' });
++    pick(wav(1, 'New.wav')); await screen.findByText('New.wav');
++    expect(screen.getByLabelText('What would you like to change?')).toHaveValue('');
++    fireEvent.click(screen.getByRole('button', { name: 'Remove the voices' })); fireEvent.click(screen.getByRole('button', { name: 'Apply request' }));
++    await waitFor(() => expect(mocks.rpc.mock.calls.filter(call => call[0] === 'audio_edit_reserve')).toHaveLength(2));
++    expect(mocks.rpc.mock.calls.filter(call => call[0] === 'audio_edit_reserve')[1][1].options).not.toHaveProperty('history');
++  });
++  it('restores a clarification as a question and asks for the original file again', async () => {
++    mocks.query.mockResolvedValue({ data: [{ ...job('failed'), request_version: 3, summary: { outcome: 'needs_clarification', needs_clarification: true, question: 'Which sound should I keep?' } }], error: null });
++    render(<AudioCleaner />);
++    expect(await screen.findByRole('heading', { name: 'One detail before I continue' })).toBeVisible();
++    expect(screen.getByText('Choose the recording again and restate your request to continue.')).toBeVisible();
++    expect(screen.queryByRole('heading', { name: 'Request could not be completed' })).not.toBeInTheDocument();
++    expect(screen.getByRole('button', { name: 'Continue' })).toBeDisabled();
++  });
++  it('drops complete old exchanges to fit the byte budget while preserving the current request', async () => {
++    const earlier = '音'.repeat(1000), question = '声'.repeat(700), current = '笛'.repeat(1000);
++    mocks.rpc.mockImplementation(async (name, args) => {
++      if (name === 'audio_prototype_submit') mocks.query.mockResolvedValue({ data: [{ ...job('failed'), id: args.job_id, request_version: 3, summary: { outcome: 'needs_clarification', needs_clarification: true, question } }], error: null });
++      return responseFor(name);
++    });
++    render(<AudioCleaner />); pick(); await screen.findByText('Interview.wav'); fireEvent.click(screen.getByRole('button', { name: 'Ask for a change' }));
++    fireEvent.change(screen.getByLabelText('What would you like to change?'), { target: { value: earlier } }); fireEvent.click(screen.getByRole('button', { name: 'Apply request' }));
++    await screen.findByRole('heading', { name: 'One detail before I continue' });
++    await waitFor(() => expect(screen.getByLabelText('Your reply')).toHaveValue(''));
++    fireEvent.change(screen.getByLabelText('Your reply'), { target: { value: current } }); fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
++    await waitFor(() => expect(mocks.rpc.mock.calls.filter(call => call[0] === 'audio_edit_reserve')).toHaveLength(2));
++    const options = mocks.rpc.mock.calls.filter(call => call[0] === 'audio_edit_reserve')[1][1].options;
++    expect(options.instruction).toBe(current); expect(options).not.toHaveProperty('history');
++    expect(new TextEncoder().encode(JSON.stringify(options)).length).toBeLessThanOrEqual(8192);
++  });
++  it('does not truncate an oversized current request or reserve it', async () => {
++    render(<AudioCleaner />); pick(); await screen.findByText('Interview.wav'); fireEvent.click(screen.getByRole('button', { name: 'Ask for a change' }));
++    const instruction = 'a'.repeat(2001);
++    fireEvent.change(screen.getByLabelText('What would you like to change?'), { target: { value: instruction } }); fireEvent.click(screen.getByRole('button', { name: 'Apply request' }));
++    expect(await screen.findByRole('alert')).toHaveTextContent('2,000 characters or fewer');
++    expect(screen.getByLabelText('What would you like to change?')).toHaveValue(instruction);
++    expect(mocks.rpc).not.toHaveBeenCalledWith('audio_edit_reserve', expect.anything());
++  });
++  it('rejects a current request exceeding the encoded byte budget without truncating its meaning', async () => {
++    render(<AudioCleaner />); pick(); await screen.findByText('Interview.wav'); fireEvent.click(screen.getByRole('button', { name: 'Ask for a change' }));
++    const instruction = '\u0001'.repeat(1500);
++    fireEvent.change(screen.getByLabelText('What would you like to change?'), { target: { value: instruction } }); fireEvent.click(screen.getByRole('button', { name: 'Apply request' }));
++    expect(await screen.findByRole('alert')).toHaveTextContent('Please shorten your request');
++    expect(screen.getByLabelText('What would you like to change?')).toHaveValue(instruction);
++    expect(mocks.rpc).not.toHaveBeenCalledWith('audio_edit_reserve', expect.anything());
++  });
++  it('shows the actual local separation phase while keeping the single job cancellable', async () => {
++    mocks.query.mockResolvedValue({ data: [{ ...job('running'), request_version: 3, phase: 'separating', message: 'Working through the recording locally.' }], error: null });
++    render(<AudioCleaner />); expect(await screen.findByRole('heading', { name: 'Separating the requested sound' })).toBeVisible();
++    fireEvent.click(screen.getByRole('button', { name: 'Cancel job' }));
++    await waitFor(() => expect(mocks.rpc).toHaveBeenCalledWith('audio_prototype_cancel', { job_id: 'job-a' }));
++  });
++  it('preserves playback of older manual v2 results', async () => {
++    const referencePath = 'owner-a/job-a/attempt-a/reference.wav', resultPath = 'owner-a/job-a/attempt-a/result.wav';
++    mocks.query.mockResolvedValue({ data: [{ ...job('completed'), request_version: 2, options: { version: 1, mode: 'manual', instruction: 'Clean noise gently', original_name: 'Old.wav' }, manifest: { version: 1, outcome: 'processed', reference: { path: referencePath }, result: { path: resultPath }, audio: { frames: 8000, sample_rate: 8000, channels: 1 } } }], error: null });
++    mocks.download.mockResolvedValue({ data: wav(), error: null });
++    render(<AudioCleaner />); fireEvent.click(await screen.findByRole('button', { name: 'Listen to result' }));
++    expect(await screen.findByRole('link', { name: 'Download cleaned WAV' })).toHaveAttribute('download', 'Old-cleaned.wav');
++    expect(mocks.download).toHaveBeenCalledTimes(3);
++  });
++  it('keeps both cleanup and natural-language request controls accessible', async () => {
++    const { container } = render(<main><AudioCleaner /></main>); pick(); await screen.findByText('Interview.wav');
++    expect((await axe(container)).violations).toEqual([]);
++    fireEvent.click(screen.getByRole('button', { name: 'Ask for a change' }));
++    expect((await axe(container)).violations).toEqual([]);
+   });
+   it('requires available reconstruction and resets its consent when another file is chosen', async () => {
+     mocks.rpc.mockImplementation(async name => name === 'audio_auto_capabilities' ? { data: capabilities(true, true), error: null } : { error: null });

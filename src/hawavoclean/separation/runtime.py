@@ -33,7 +33,7 @@ import soundfile as sf
 
 from hawavoclean.process_supervisor import ProcessSupervisor
 
-AUDIOGHOST_COMMIT = "79653d1a789f4fc73893d10733e2324ed088cecf"
+AUDIOGHOST_COMMIT = "e1691a32dc595871079894efb296d42bfb985400"
 MAX_DURATION_S = 3600.0
 MAX_FILE_SIZE_BYTES = 4 * 1024**3
 WORKER_MAX_DURATION_S = 120.0
@@ -43,7 +43,8 @@ ROOT_ENV = "HAWAVOCLEAN_AUDIOGHOST_ROOT"
 _ENGINE_BLOBS = {
     "backend/workers/__init__.py": "e7e331b43ce901e5f2e7a5e3638930cfa8eefa8a",
     "backend/workers/compat.py": "98b2a5f82d303a45a9a5b0e2eac9ac076565f279",
-    "backend/workers/sam_lite.py": "bea1e4a1e18a6a1735fb7f29eb100392b4d3549d",
+    "backend/workers/sam_lite.py": "1ef69d2287ca569c16f4f9e117cd42928c65749c",
+    "backend/workers/model_files.py": "47413e6ab6caa743750d8755aa373a2d6f22194a",
 }
 _SENTINEL = "HAWAVOCLEAN_SEPARATION_V1="
 _WORKER_OUTPUT_LIMIT = 256 * 1024
@@ -71,6 +72,88 @@ class RuntimeStatus:
     reason: str
     providers: tuple[str, ...] = ()
     upstream_commit: str = AUDIOGHOST_COMMIT
+
+
+def offline_runtime_ready(model_size: str, device: str) -> RuntimeStatus:
+    """Check the operator's verified installation without importing model code.
+
+    Full digests are verified during installation and again by inference. The
+    heartbeat compares file identity/stat with that receipt, rather than reading
+    thirteen gigabytes every few seconds. This only describes installation; the
+    measured provider profile is selected separately by the operator.
+    """
+    try:
+        if model_size not in {"small", "base", "large"} or device not in {"cpu", "mps"}:
+            raise ValueError("unsupported profile")
+        _runtime_paths()
+        values = _manifest_values()
+        if not values["models_downloaded"]:
+            raise ValueError("models not installed")
+        ack_path = _LOCAL_ROOT / "sam-license-acceptance.json"
+        receipt_path = _LOCAL_ROOT / f"audioghost-models-{model_size}.json"
+        if ack_path.is_symlink() or receipt_path.is_symlink():
+            raise ValueError("linked receipt")
+
+        def bounded_json(path: Path, limit: int) -> dict[str, Any]:
+            with path.open("rb") as stream:
+                raw = stream.read(limit + 1)
+            if len(raw) > limit:
+                raise ValueError("oversized installation receipt")
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                raise ValueError("invalid installation receipt")
+            return parsed
+
+        ack = bounded_json(ack_path, 8192)
+        receipt = bounded_json(receipt_path, 32768)
+        if (
+            ack.get("accepted") is not True
+            or ack.get("version") != "2025-11-19"
+            or ack.get("license_sha256")
+            != "4dea99bfaa016e21bc860d73f344236bd1e5c4977d1a9a8fd32f822b500ae1be"
+            or receipt.get("version") != 1
+            or receipt.get("model_size") != model_size
+            or receipt.get("precision") != "fp32"
+            or receipt.get("upstream_commit") != AUDIOGHOST_COMMIT
+            or receipt.get("model_directory") != values.get("model_directory")
+            or receipt.get("hf_cache") != values.get("hf_cache")
+        ):
+            raise ValueError("invalid installation receipt")
+        required = {
+            (f"audioghostai/sam-audio-{model_size}", "config.json"),
+            (f"audioghostai/sam-audio-{model_size}", "model.fp32.safetensors"),
+            ("audioghostai/sam-audio-shared", "audio_codec.safetensors"),
+            ("t5-base", "config.json"),
+            ("t5-base", "spiece.model"),
+            ("t5-base", "tokenizer.json"),
+            ("t5-base", "model.safetensors"),
+        }
+        records = receipt.get("assets")
+        if not isinstance(records, list) or len(records) > 12:
+            raise ValueError("invalid asset receipt")
+        seen: set[tuple[str, str]] = set()
+        roots = (Path(values["model_directory"]).resolve(), Path(values["hf_cache"]).resolve())
+        for record in records:
+            path = Path(record["path"])
+            stat = path.stat()
+            if (
+                not path.is_absolute()
+                or not path.is_file()
+                or not any(path.resolve().is_relative_to(root) for root in roots)
+                or stat.st_size != record["bytes"]
+                or stat.st_mtime_ns != record["verified_mtime_ns"]
+                or len(record["sha256"]) != 64
+            ):
+                raise ValueError("installed asset changed")
+            seen.add((record["repo"], record["filename"]))
+        if not required.issubset(seen):
+            raise ValueError("missing asset receipt")
+        refs = roots[1] / "models--t5-base/refs/main"
+        if refs.read_text().strip() != "a9723ea7f1b39c1eae772870f3b547bf6ef7e6c1":
+            raise ValueError("text encoder revision changed")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, SeparationError):
+        return RuntimeStatus(False, "The verified local sound-separation models are unavailable.")
+    return RuntimeStatus(True, "Local sound separation is ready.", (device,))
 
 
 def resolve_separation_device(device: str = "auto") -> Literal["cpu", "cuda", "mps"]:
@@ -157,7 +240,9 @@ def _manifest_values() -> dict[str, Any]:
         if (
             not isinstance(value, dict)
             or not expected_keys.issubset(value)
-            or set(value).difference(expected_keys | {"ffmpeg_library_path"})
+            or set(value).difference(
+                expected_keys | {"ffmpeg_library_path", "model_directory", "hf_cache"}
+            )
             or value["commit"] != AUDIOGHOST_COMMIT
             or not isinstance(value["models_downloaded"], bool)
             or not isinstance(value[PYTHON_ENV], str)
@@ -178,6 +263,16 @@ def _manifest_values() -> dict[str, Any]:
                 or not Path(library).is_dir()
             ):
                 raise ValueError("invalid shared-library directory")
+        for key, expected in (
+            ("model_directory", _LOCAL_ROOT / "audioghost-models"),
+            ("hf_cache", _LOCAL_ROOT / "audioghost-hf/hub"),
+        ):
+            if key in value and (
+                not isinstance(value[key], str)
+                or Path(value[key]) != expected
+                or not expected.is_dir()
+            ):
+                raise ValueError("unexpected model cache location")
     except (OSError, ValueError, TypeError) as exc:
         raise SeparationError("The local AudioGhost installation manifest is invalid.") from exc
     return value
@@ -199,6 +294,9 @@ def _worker_environment() -> dict[str, str]:
     # Environment-based auth is not needed for cached, offline inference.
     for key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HUGGINGFACEHUB_API_TOKEN"):
         environment.pop(key, None)
+    # The typed request selects the provider; an upstream environment override
+    # must not silently run a different device and mislabel its provenance.
+    environment.pop("AUDIOGHOST_DEVICE", None)
     library = environment.get("HAWAVOCLEAN_AUDIOGHOST_FFMPEG_LIB")
     if (
         library is None
@@ -214,6 +312,28 @@ def _worker_environment() -> dict[str, str]:
         if os.name == "nt":
             key = "PATH"
         environment[key] = library + (os.pathsep + environment[key] if environment.get(key) else "")
+    if (
+        PYTHON_ENV not in environment
+        and ROOT_ENV not in environment
+        and (_LOCAL_ROOT / "audioghost-runtime.json").exists()
+    ):
+        values = _manifest_values()
+        if "model_directory" in values:
+            environment["AUDIOGHOST_MODEL_DIR"] = str(values["model_directory"])
+        if "hf_cache" in values:
+            environment["HF_HUB_CACHE"] = str(values["hf_cache"])
+            environment["HUGGINGFACE_HUB_CACHE"] = str(values["hf_cache"])
+            environment["HF_HOME"] = str(Path(values["hf_cache"]).parent)
+            # A parent application's legacy Transformers cache can override the
+            # Hub location even in offline mode. The isolated installation owns
+            # its cache; inherited aliases must not redirect the text encoder.
+            for key in (
+                "TRANSFORMERS_CACHE",
+                "PYTORCH_TRANSFORMERS_CACHE",
+                "PYTORCH_PRETRAINED_BERT_CACHE",
+            ):
+                environment.pop(key, None)
+        environment["AUDIOGHOST_MODEL_ORG"] = "audioghostai"
     return environment
 
 
@@ -477,6 +597,26 @@ probe_any_separation_runtime = probe_separation_capabilities
 
 def _cached_model_present(model_size: str) -> bool:
     """Fast absence-only check; a positive result is still verified by the child."""
+    local_models = os.environ.get("AUDIOGHOST_MODEL_DIR")
+    if (
+        local_models is None
+        and (_LOCAL_ROOT / "audioghost-runtime.json").exists()
+        and PYTHON_ENV not in os.environ
+        and ROOT_ENV not in os.environ
+    ):
+        values = _manifest_values()
+        local_models = values.get("model_directory")
+    if local_models:
+        root = Path(local_models)
+        if all(
+            path.is_file() and not path.is_symlink()
+            for path in (
+                root / f"sam-audio-{model_size}/config.json",
+                root / f"sam-audio-{model_size}/model.fp32.safetensors",
+                root / "sam-audio-shared/audio_codec.safetensors",
+            )
+        ):
+            return True
     configured = os.environ.get("HF_HUB_CACHE") or os.environ.get("HUGGINGFACE_HUB_CACHE")
     if configured:
         cache = Path(configured)
@@ -523,6 +663,8 @@ def _validate_output_stem(
     candidate: Path, expected: tuple[int, int, int], *, max_duration_s: float
 ) -> None:
     """Independently verify exact timeline, channel count, finiteness, and peak <= 10."""
+    if candidate.is_symlink() or not candidate.is_file():
+        raise SeparationError("The separated stem is not a regular audio artifact.")
     with validate_audio_file(candidate, max_duration_s=max_duration_s) as audio:
         if (audio.samplerate, audio.channels, audio.frames) != expected:
             raise SeparationError(
@@ -546,6 +688,8 @@ def separate_audio(
     progress: Callable[[float, str], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
     timeout_s: float = 1800.0,
+    companion_output_path: Path | str | None = None,
+    engine: Literal["auto", "sam"] = "auto",
 ) -> dict[str, Any]:
     """Write one validated selected stem; refuse overwrite and silent fallback.
 
@@ -557,16 +701,33 @@ def separate_audio(
     from hawavoclean.separation import roformer
 
     _validate_options(prompt, operation, model_size, quality, seed, device)
+    if engine not in {"auto", "sam"}:
+        raise SeparationError("Choose a supported separation engine.")
     source, target = Path(input_path).resolve(), Path(output_path).absolute()
-    if source == target.resolve() or target.exists():
+    companion = (
+        Path(companion_output_path).absolute() if companion_output_path is not None else None
+    )
+    if source == target.resolve() or target.exists() or target.is_symlink():
         raise SeparationError(
             "Choose a new output file; sound separation never replaces an existing file."
         )
+    if companion is not None and (
+        companion.resolve() in (source, target.resolve())
+        or companion.exists()
+        or companion.is_symlink()
+    ):
+        raise SeparationError("Choose distinct new files for the separated sounds.")
     with validate_audio_file(source, max_duration_s=WORKER_MAX_DURATION_S) as audio:
         expected = (audio.samplerate, audio.channels, audio.frames)
 
     target_stem = roformer.classify_vocal_music_prompt(prompt, operation)
-    if target_stem is not None and device != "cuda" and roformer.probe_roformer_runtime().available:
+    if (
+        engine == "auto"
+        and companion is None
+        and target_stem is not None
+        and device != "cuda"
+        and roformer.probe_roformer_runtime().available
+    ):
         return roformer.separate_roformer(
             source,
             target,
@@ -584,6 +745,7 @@ def separate_audio(
         prefix=".hawavoclean-separation-", dir=target.parent
     ) as temporary:
         candidate = Path(temporary) / "selected.wav"
+        other_candidate = Path(temporary) / "complement.wav"
         metadata = _run_worker(
             {
                 "action": "separate",
@@ -595,17 +757,35 @@ def separate_audio(
                 "quality": quality,
                 "seed": seed,
                 "device": device,
+                **({"complement_output": str(other_candidate)} if companion is not None else {}),
             },
             timeout_s=timeout_s,
             progress=progress,
             should_cancel=should_cancel,
         )
         _validate_output_stem(candidate, expected, max_duration_s=WORKER_MAX_DURATION_S)
+        if companion is not None:
+            _validate_output_stem(other_candidate, expected, max_duration_s=WORKER_MAX_DURATION_S)
         if should_cancel and should_cancel():
             raise SeparationCancelledError("Sound separation was cancelled.")
         # Exclusive linking prevents a concurrent writer from being overwritten.
         try:
             os.link(candidate, target)
+            if companion is not None:
+                companion.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.link(other_candidate, companion)
+                except OSError:
+                    # Best-effort pair rollback, checking identity first. Callers
+                    # needing a publication boundary use a private output folder
+                    # and publish its manifest only after both links succeed.
+                    if (
+                        target.is_file()
+                        and not target.is_symlink()
+                        and target.stat().st_ino == candidate.stat().st_ino
+                    ):
+                        target.unlink()
+                    raise
         except FileExistsError as exc:
             raise SeparationError("The separation output already exists.") from exc
     resolved_provider = str(metadata.get("device") or resolve_separation_device(device))

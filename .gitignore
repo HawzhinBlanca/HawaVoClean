@@ -52,3 +52,5 @@ models/*-candidate/
 
 # Isolated website prototype checkout
 .integration/
+# CocoIndex Code (ccc)
+/.cocoindex_code/

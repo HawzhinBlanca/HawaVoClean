@@ -1,4 +1,14 @@
-# Current automatic website integration
+# Current local sound-editing integration
+
+**Ask for a change and Analyze & Auto Clean are live at
+https://hawzhin.app/audio-cleaner.** Local chat, real AudioGhost/SAM target and
+residual rendering, private downloads and real Lamo cases are verified.
+Cloud AI is disabled; reconstruction remains optional/off in Automatic and is
+not applied to sound separation. See [the current scope, checks and limits](AUDIO-EDIT-STATUS.md).
+
+The dated rollout sections below are retained as history.
+
+# Automatic website integration
 
 **Analyze & Auto Clean is live at https://hawzhin.app/audio-cleaner**, verified
 24 November 2026, final release `b456408e`. Speech-first local processing,

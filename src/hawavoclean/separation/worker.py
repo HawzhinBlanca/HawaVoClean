@@ -25,6 +25,21 @@ SAM_AUDIO_COMMIT = "bb4c6999d2677c7402360e426afc01ddfad6dce0"
 WORKER_MAX_DURATION_S = 120.0
 ROFORMER_SAMPLE_RATE = 44100
 _ROFORMER_OVERLAP = {"fast": 2, "balanced": 4, "high": 8}
+_PUBLIC_WEIGHT_SHA256 = {
+    "small": "7f099bfbd9ddd8dcdc45e15c3d881fc3990a663212600f0370b05b934a34c951",
+    "base": "8d1b035f8463d5a7d1755d8137aba3475244788ab5d515861b77fbb5e232f70e",
+    "large": "839c3ab9b9bdaa0b5403d8e87072748c7fce17774f1b0e3c8cf58503ccb8d914",
+}
+_PUBLIC_CONFIG_SHA256 = {
+    "small": "50a67c841676043afdd3af6484ef6a1b47e300e36ee24eb3e07c31da8216f47b",
+    "base": "b99a0ee6296edaeb8d355d41d365b33faa94b40af00b2c34d643a43617b10fb2",
+    "large": "b768c3b04e107a7afb3865d9126c6159d4b604b4d3279f99446f4f50b9f2c26d",
+}
+_TEXT_ASSET_SHA256 = {
+    "config.json": "46dd7cb62d29c81fb551e0ef1ea274c24a46ba441eeb948897706252933df033",
+    "spiece.model": "d60acb128cf7b7f2536e8f38a5b18a05535c9e14c7a355904270e15b0945ea86",
+    "tokenizer.json": "d2acde0d8d71dd30a711834b07781b9c89feaac33fd332f60507699282740066",
+}
 
 
 def emit(value: dict[str, Any]) -> None:
@@ -38,7 +53,17 @@ def cached_assets(repo_id: str) -> tuple[Path, Path, Path]:
         path = try_to_load_from_cache(repo, filename)
         return Path(path) if isinstance(path, str) and Path(path).is_file() else None
 
-    config, checkpoint = cached(repo_id, "config.json"), cached(repo_id, "checkpoint.pt")
+    config: Path | None
+    checkpoint: Path | None
+    if repo_id.startswith("audioghostai/"):
+        model_files = importlib.import_module("workers.model_files")
+        files = model_files.weight_files(repo_id, "fp32")
+        paths = [model_files.cached(repo, filename) for repo, filename in files]
+        if not all(path and Path(path).is_file() for path in paths):
+            raise FileNotFoundError("missing_assets")
+        config, checkpoint = Path(paths[0]), Path(paths[1])
+    else:
+        config, checkpoint = cached(repo_id, "config.json"), cached(repo_id, "checkpoint.pt")
     if not config or not checkpoint:
         raise FileNotFoundError("missing_assets")
     raw = json.loads(config.read_text())
@@ -104,6 +129,47 @@ def run(request: dict[str, Any]) -> dict[str, Any]:
     if request["action"] == "probe":
         return {"ready": True, "model": repo_id, "device": device}
 
+    # Bound this isolated process's GPU allocator as well as the parent-owned
+    # RSS budget. PyTorch's default MPS high-water allowance can exceed the
+    # physical memory of the website's shared Mac.
+    mps_allocator_limit: int | None = None
+    if device == "mps":
+        recommended = int(torch.mps.recommended_max_memory())
+        if recommended <= 0:
+            raise RuntimeError("provider_unavailable")
+        mps_allocator_limit = min(24 * 1024**3, int(recommended * 0.75))
+        torch.mps.set_per_process_memory_fraction(float(mps_allocator_limit / recommended))
+
+    # Validate public weights before deserializing or running them, and reuse the
+    # actual digests in output provenance. A readiness heartbeat alone is not a
+    # substitute for this check at inference time.
+    asset_digests = {
+        "model_sha256": sha256(checkpoint),
+        "model_config_sha256": sha256(config),
+        "text_encoder_sha256": sha256(text_weights),
+    }
+    codec_metadata: dict[str, Any] = {}
+    if repo_id.startswith("audioghostai/"):
+        model_files = importlib.import_module("workers.model_files")
+        codec_path = model_files.cached(model_files.SHARED_REPO, "audio_codec.safetensors")
+        if not codec_path:
+            raise FileNotFoundError("missing_assets")
+        codec_hash = sha256(Path(codec_path))
+        if (
+            asset_digests["model_sha256"] != _PUBLIC_WEIGHT_SHA256[request["model_size"]]
+            or asset_digests["model_config_sha256"] != _PUBLIC_CONFIG_SHA256[request["model_size"]]
+            or asset_digests["text_encoder_sha256"]
+            != "a90903540cc02cbeb7ff9f823f1a80eb778c7e22426a0e620b01c77a5ec8f5b4"
+            or codec_hash != "93929d357aadba28365a643cf5513dbb49e059a3045d7e8c0729108efd964a49"
+        ):
+            raise RuntimeError("runtime_incompatible")
+        cache_lookup = importlib.import_module("huggingface_hub").try_to_load_from_cache
+        for name, expected_hash in _TEXT_ASSET_SHA256.items():
+            asset = cache_lookup("t5-base", name)
+            if not isinstance(asset, str) or sha256(Path(asset)) != expected_hash:
+                raise RuntimeError("runtime_incompatible")
+        codec_metadata = {"audio_codec_sha256": codec_hash, "model_format": "safetensors"}
+
     with sf.SoundFile(request["input"]) as source:
         if (
             source.channels not in (1, 2)
@@ -124,6 +190,21 @@ def run(request: dict[str, Any]) -> dict[str, Any]:
     lite = sam_lite.load_lite_model(
         repo_id, device=device, precision="fp32" if device in ("cpu", "mps") else "fp16"
     )
+    if str(lite.device).split(":", 1)[0] != device:
+        raise RuntimeError("provider_unavailable")
+    memory: dict[str, int | float] = {"load_seconds": round(lite.load_seconds, 3)}
+    if mps_allocator_limit is not None:
+        memory["mps_allocator_limit_bytes"] = mps_allocator_limit
+
+    def sample_memory() -> None:
+        if device == "mps":
+            allocated = int(torch.mps.driver_allocated_memory())
+            memory["sampled_peak_mps_driver_bytes"] = max(
+                int(memory.get("sampled_peak_mps_driver_bytes", 0)), allocated
+            )
+            memory["mps_recommended_max_bytes"] = int(torch.mps.recommended_max_memory())
+
+    sample_memory()
     if source_sr != lite.sample_rate:
         divisor = math.gcd(source_sr, lite.sample_rate)
         audio = resample_poly(audio, lite.sample_rate // divisor, source_sr // divisor, axis=-1)
@@ -134,6 +215,7 @@ def run(request: dict[str, Any]) -> dict[str, Any]:
     last_progress = [0.0]
 
     def progress(fraction: float, _message: str) -> None:
+        sample_memory()
         now = time.monotonic()
         if now - last_progress[0] >= 0.25 or fraction >= 1:
             emit(
@@ -146,6 +228,7 @@ def run(request: dict[str, Any]) -> dict[str, Any]:
             last_progress[0] = now
 
     extracting = request["operation"] == "extract"
+    companion_output = request.get("complement_output")
     result = sam_lite.separate(
         lite,
         torch.from_numpy(audio),
@@ -154,26 +237,41 @@ def run(request: dict[str, Any]) -> dict[str, Any]:
         steps=sam_lite.QUALITY_STEPS[request["quality"]],
         seed=request["seed"],
         progress=progress,
-        decode_target=extracting,
-        decode_residual=not extracting,
+        decode_target=extracting or companion_output is not None,
+        decode_residual=not extracting or companion_output is not None,
     )
+    sample_memory()
+    if sys.platform != "win32":
+        resource = importlib.import_module("resource")
+        high_water = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        memory["process_peak_rss_bytes"] = (
+            high_water if sys.platform == "darwin" else high_water * 1024
+        )
     tensor = result.target if extracting else result.residual
     if tensor is None:
         raise RuntimeError("invalid_audio")
-    selected = tensor.detach().float().cpu().numpy()
-    if selected.ndim != 2 or selected.shape != (source_channels, expected_model_frames):
-        raise RuntimeError("invalid_audio")
-    if lite.sample_rate != source_sr:
-        divisor = math.gcd(source_sr, lite.sample_rate)
-        selected = resample_poly(
-            selected, source_sr // divisor, lite.sample_rate // divisor, axis=-1
-        )
-    selected = selected[..., :source_frames]
-    if selected.shape[-1] < source_frames:
-        selected = np.pad(selected, ((0, 0), (0, source_frames - selected.shape[-1])))
-    if not np.isfinite(selected).all() or np.max(np.abs(selected)) > 10:
-        raise RuntimeError("invalid_audio")
+
+    def native_stem(value: Any) -> Any:
+        if value is None:
+            raise RuntimeError("invalid_audio")
+        stem = value.detach().float().cpu().numpy()
+        if stem.ndim != 2 or stem.shape != (source_channels, expected_model_frames):
+            raise RuntimeError("invalid_audio")
+        if lite.sample_rate != source_sr:
+            divisor = math.gcd(source_sr, lite.sample_rate)
+            stem = resample_poly(stem, source_sr // divisor, lite.sample_rate // divisor, axis=-1)
+        stem = stem[..., :source_frames]
+        if stem.shape[-1] < source_frames:
+            stem = np.pad(stem, ((0, 0), (0, source_frames - stem.shape[-1])))
+        if not np.isfinite(stem).all() or np.max(np.abs(stem)) > 10:
+            raise RuntimeError("invalid_audio")
+        return stem
+
+    selected = native_stem(tensor)
     sf.write(request["output"], selected.T, source_sr, subtype="FLOAT")
+    if companion_output is not None:
+        companion = native_stem(result.residual if extracting else result.target)
+        sf.write(companion_output, companion.T, source_sr, subtype="FLOAT")
     return {
         "model": repo_id,
         "device": device,
@@ -190,12 +288,17 @@ def run(request: dict[str, Any]) -> dict[str, Any]:
             )
         },
         "model_sample_rate": lite.sample_rate,
-        "model_sha256": sha256(checkpoint),
-        "model_config_sha256": sha256(config),
-        "text_encoder_sha256": sha256(text_weights),
+        **asset_digests,
         "selected_stem": "target" if extracting else "residual",
+        **(
+            {"complement_stem": "residual" if extracting else "target"}
+            if companion_output is not None
+            else {}
+        ),
+        **codec_metadata,
         "precision": lite.precision,
         "runtime_ms": round((time.monotonic() - started) * 1000, 3),
+        "runtime_resources": memory,
         "steps": result.steps,
         "chunks": result.chunks,
     }

@@ -1,0 +1,150 @@
+[
+  {
+    "audio": {
+      "channels": 1,
+      "frames": 288004,
+      "sample_rate": 48000
+    },
+    "cloud_ai": false,
+    "complement": {
+      "bytes": 864056,
+      "sha256": "82d47a20c0ee1796fb065ca007063f2d356543992fa40b525db7041a1f5fa7de"
+    },
+    "created_at": "2026-11-24T20:08:50.924003+00:00",
+    "instruction": "Keep the speech",
+    "operation": "extract",
+    "planner": {
+      "fallback_reason": null,
+      "provider": "ollama"
+    },
+    "policy": "local-audio-edit-v1",
+    "provenance": {
+      "audio_codec_sha256": "93929d357aadba28365a643cf5513dbb49e059a3045d7e8c0729108efd964a49",
+      "chunks": 1,
+      "complement_stem": "residual",
+      "config_sha256": "b768c3b04e107a7afb3865d9126c6159d4b604b4d3279f99446f4f50b9f2c26d",
+      "device": "mps",
+      "engine": "audioghost-sam-audio-lite",
+      "model": "audioghostai/sam-audio-large",
+      "model_config_sha256": "b768c3b04e107a7afb3865d9126c6159d4b604b4d3279f99446f4f50b9f2c26d",
+      "model_format": "safetensors",
+      "model_sample_rate": 48000,
+      "model_sha256": "839c3ab9b9bdaa0b5403d8e87072748c7fce17774f1b0e3c8cf58503ccb8d914",
+      "model_size": "large",
+      "operation": "extract",
+      "precision": "fp32",
+      "provider": "mps",
+      "qualification": "experimental_unqualified",
+      "quality": "high",
+      "runtime_ms": 20615.311,
+      "runtime_resources": {
+        "load_seconds": 10.593,
+        "mps_allocator_limit_bytes": 25769803776,
+        "mps_recommended_max_bytes": 40200896512,
+        "process_peak_rss_bytes": 15211298816,
+        "sampled_peak_mps_driver_bytes": 16408625152
+      },
+      "runtime_versions": {
+        "huggingface_hub": "0.36.2",
+        "numpy": "1.26.4",
+        "scipy": "1.17.1",
+        "torch": "2.9.0",
+        "torchaudio": "2.9.0",
+        "transformers": "4.57.6"
+      },
+      "sam_audio_commit": "bb4c6999d2677c7402360e426afc01ddfad6dce0",
+      "seed": 0,
+      "selected_stem": "target",
+      "steps": 32,
+      "text_encoder_sha256": "a90903540cc02cbeb7ff9f823f1a80eb778c7e22426a0e620b01c77a5ec8f5b4",
+      "upstream_commit": "e1691a32dc595871079894efb296d42bfb985400"
+    },
+    "reconstruction_applied": false,
+    "reference": {
+      "bytes": 1152096,
+      "sha256": "8df35a231425f7929ca1a36fdaced922efe66f30be9cb640492fbf0c06e2a4d3"
+    },
+    "request_version": 3,
+    "result": {
+      "bytes": 864056,
+      "sha256": "ac06428ab3209d61ef1a358b8e8ea57f4991dc94fb3ca9747c97ddf7b683f350"
+    },
+    "source_sha256": "67efebe5ec91b7d0477b4fd261a1b7a8fade05bd7a221e30465a790f8bc94d01",
+    "state": "completed",
+    "target": "speech"
+  },
+  {
+    "audio": {
+      "channels": 1,
+      "frames": 4541440,
+      "sample_rate": 48000
+    },
+    "cloud_ai": false,
+    "complement": {
+      "bytes": 13624364,
+      "sha256": "76bdf324159277226190076159dc4b009c0d8f3f79a8e9af9973201459f7a888"
+    },
+    "created_at": "2026-11-24T20:13:31.659249+00:00",
+    "instruction": "Remove the voices",
+    "operation": "remove",
+    "planner": {
+      "fallback_reason": null,
+      "provider": "ollama"
+    },
+    "policy": "local-audio-edit-v1",
+    "provenance": {
+      "audio_codec_sha256": "93929d357aadba28365a643cf5513dbb49e059a3045d7e8c0729108efd964a49",
+      "chunks": 5,
+      "complement_stem": "target",
+      "config_sha256": "b768c3b04e107a7afb3865d9126c6159d4b604b4d3279f99446f4f50b9f2c26d",
+      "device": "mps",
+      "engine": "audioghost-sam-audio-lite",
+      "model": "audioghostai/sam-audio-large",
+      "model_config_sha256": "b768c3b04e107a7afb3865d9126c6159d4b604b4d3279f99446f4f50b9f2c26d",
+      "model_format": "safetensors",
+      "model_sample_rate": 48000,
+      "model_sha256": "839c3ab9b9bdaa0b5403d8e87072748c7fce17774f1b0e3c8cf58503ccb8d914",
+      "model_size": "large",
+      "operation": "remove",
+      "precision": "fp32",
+      "provider": "mps",
+      "qualification": "experimental_unqualified",
+      "quality": "high",
+      "runtime_ms": 134323.17,
+      "runtime_resources": {
+        "load_seconds": 10.953,
+        "mps_allocator_limit_bytes": 25769803776,
+        "mps_recommended_max_bytes": 40200896512,
+        "process_peak_rss_bytes": 14650490880,
+        "sampled_peak_mps_driver_bytes": 19733397504
+      },
+      "runtime_versions": {
+        "huggingface_hub": "0.36.2",
+        "numpy": "1.26.4",
+        "scipy": "1.17.1",
+        "torch": "2.9.0",
+        "torchaudio": "2.9.0",
+        "transformers": "4.57.6"
+      },
+      "sam_audio_commit": "bb4c6999d2677c7402360e426afc01ddfad6dce0",
+      "seed": 0,
+      "selected_stem": "residual",
+      "steps": 32,
+      "text_encoder_sha256": "a90903540cc02cbeb7ff9f823f1a80eb778c7e22426a0e620b01c77a5ec8f5b4",
+      "upstream_commit": "e1691a32dc595871079894efb296d42bfb985400"
+    },
+    "reconstruction_applied": false,
+    "reference": {
+      "bytes": 18165840,
+      "sha256": "9786aa5ab0fa0372dfb087a0a3c6e07582aa41e0a48d1b483d68f7b51a7b387c"
+    },
+    "request_version": 3,
+    "result": {
+      "bytes": 13624364,
+      "sha256": "5cedab9987962885094f400770f5c00bb60beb223e4ca1ee55ea3cf3d1abdf42"
+    },
+    "source_sha256": "73fdacaf824651107864dcdafeabee4770de065ab34a94eba66eed8ef1508c0f",
+    "state": "completed",
+    "target": "speech"
+  }
+]

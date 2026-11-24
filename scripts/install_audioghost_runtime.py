@@ -15,19 +15,31 @@ import subprocess
 import urllib.request
 from pathlib import Path
 
-COMMIT = "79653d1a789f4fc73893d10733e2324ed088cecf"
+COMMIT = "e1691a32dc595871079894efb296d42bfb985400"
+PREVIOUS_COMMIT = "79653d1a789f4fc73893d10733e2324ed088cecf"
 SAM_COMMIT = "bb4c6999d2677c7402360e426afc01ddfad6dce0"
 PERCEPTION_COMMIT = "e72b6810b1133e1c879f2cc965d276eb73803f1f"
 HELPERS = {
     "backend/workers/__init__.py": "e7e331b43ce901e5f2e7a5e3638930cfa8eefa8a",
     "backend/workers/compat.py": "98b2a5f82d303a45a9a5b0e2eac9ac076565f279",
-    "backend/workers/sam_lite.py": "bea1e4a1e18a6a1735fb7f29eb100392b4d3549d",
+    "backend/workers/sam_lite.py": "1ef69d2287ca569c16f4f9e117cd42928c65749c",
+    "backend/workers/model_files.py": "47413e6ab6caa743750d8755aa373a2d6f22194a",
 }
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--install", action="store_true")
+    parser.add_argument(
+        "--upgrade-reviewed",
+        action="store_true",
+        help="Back up and replace only exact files from the previous reviewed version",
+    )
+    parser.add_argument(
+        "--code-only",
+        action="store_true",
+        help="Update helpers in an existing isolated environment",
+    )
     parser.add_argument("--python", default="python3.11", help="Existing Python 3.11 executable")
     parser.add_argument(
         "--ffmpeg-lib", help="Existing compatible FFmpeg 4–8 shared-library directory"
@@ -113,6 +125,8 @@ def main() -> None:
     )
     if not arguments.install:
         return
+    if arguments.code_only and not (environment / "bin/python").is_file():
+        raise SystemExit("Code-only update requires the existing isolated runtime")
     if environment.exists():
         commands.pop(0)
     for relative in [
@@ -133,10 +147,22 @@ def main() -> None:
                 raise SystemExit("Downloaded helper does not match its reviewed identity")
         destination.parent.mkdir(parents=True, exist_ok=True)
         if destination.exists() and destination.read_bytes() != content:
-            raise SystemExit(f"Refusing to overwrite modified runtime file: {relative}")
+            if not arguments.upgrade_reviewed:
+                raise SystemExit(f"Refusing to overwrite modified runtime file: {relative}")
+            previous_url = f"https://raw.githubusercontent.com/0x0funky/audioghost-ai/{PREVIOUS_COMMIT}/{relative}"
+            with urllib.request.urlopen(previous_url, timeout=30) as response:
+                previous = response.read(1024 * 1024)
+            if destination.read_bytes() != previous:
+                raise SystemExit(f"Refusing to replace a locally changed runtime file: {relative}")
+            backup = local / ("audioghost-backup-" + PREVIOUS_COMMIT[:12]) / relative
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            if backup.exists() and backup.read_bytes() != previous:
+                raise SystemExit("The existing runtime backup differs from its source")
+            backup.write_bytes(previous)
         destination.write_bytes(content)
-    for command in commands:
-        subprocess.run(command, check=True)
+    if not arguments.code_only:
+        for command in commands:
+            subprocess.run(command, check=True)
     (local / "audioghost-runtime.json").write_text(
         json.dumps(
             {

@@ -20,8 +20,12 @@ current verdict in plain language.
 **Conversational editing (development):** open `Open HawaVoClean.command`, load
 a recording, and describe what to clean, keep or remove. Local chat proposes an
 edit for review before processing. Cloud chat is disabled. AudioGhost sound
-separation is integrated as an optional engine and remains unavailable until
-its gated SAM-Audio model pack is installed. See the
+separation supports pinned public model packs in an isolated local runtime;
+explicit license acceptance, verified setup and activation are required. The
+website now runs local instruction-driven cleanup and sound extraction/removal
+with private comparison tracks. Real Lamo website jobs and downloads are verified;
+perceptual quality remains experimental. See the
+[live integration evidence](integration/AUDIO-EDIT-STATUS.md) and
 [implementation and setup notes](docs/audio-assistant-implementation.md).
 
 **Three enhancement cores, honestly labelled.** The default production core

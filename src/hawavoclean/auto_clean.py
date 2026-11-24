@@ -573,6 +573,7 @@ def run_auto_clean(
     timeout_s: float = 300,
     check_cancel: Callable[[], None] | None = None,
     manual_instruction: str | None = None,
+    manual_plan: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if (
         delivery not in ("natural", "podcast")
@@ -580,7 +581,15 @@ def run_auto_clean(
         or not 0 < timeout_s <= 300
     ):
         raise ValueError("Invalid automatic cleanup options.")
-    manual = _manual_plan(manual_instruction) if manual_instruction is not None else None
+    if manual_instruction is not None and manual_plan is not None:
+        raise ValueError("Choose one manual cleanup plan source.")
+    manual = (
+        _validated_manual_plan(manual_plan)
+        if manual_plan is not None
+        else _manual_plan(manual_instruction)
+        if manual_instruction is not None
+        else None
+    )
     if manual is not None and allow_reconstruction:
         raise ValueError("Manual cleanup does not enable reconstruction.")
     if source.is_symlink() or not source.is_file():
@@ -1123,6 +1132,22 @@ def runtime_capabilities() -> dict[str, Any]:
         },
         "cloud_ai": False,
     }
+
+
+def _validated_manual_plan(value: dict[str, Any]) -> dict[str, Any]:
+    """Accept only the already-resolved website cleanup contract, without reparsing text."""
+    if (
+        not isinstance(value, dict)
+        or set(value) != {"profile", "strength"}
+        or value.get("profile") not in ("production", "studio")
+        or isinstance(value.get("strength"), bool)
+        or not isinstance(value.get("strength"), (int, float))
+        or not math.isfinite(value["strength"])
+        or not 0.1 <= value["strength"] <= 1.0
+        or (value["profile"] == "studio" and value["strength"] != 1)
+    ):
+        raise ValueError("Invalid resolved manual cleanup plan.")
+    return {"profile": value["profile"], "strength": float(value["strength"])}
 
 
 def _manual_plan(instruction: str) -> dict[str, Any]:

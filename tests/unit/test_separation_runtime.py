@@ -560,6 +560,8 @@ def test_separation_worker_module_paths(tmp_path: Path, monkeypatch: pytest.Monk
     class _FakeLite:
         sample_rate = 16000
         precision = "fp32"
+        load_seconds = 0.01
+        device = "cpu"
 
     def fake_separate(
         _lite: Any,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import signal
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import Any, cast
@@ -27,6 +29,24 @@ MAX_GENERATED_BYTES = 64 * 1024 * 1024
 MAX_JOB_BYTES = 160 * 1024 * 1024
 MAX_SCRATCH_BYTES = 512 * 1024 * 1024
 MAX_WORKER_RSS_KIB = 8 * 1024 * 1024
+MAX_EDIT_SECONDS = 3600
+MAX_EDIT_RSS_KIB = 30 * 1024 * 1024
+EDIT_POLICY = "local-audio-edit-v1"
+_SOURCE_ROOT = Path(__file__).resolve().parents[2]
+_LOCAL_AI = _SOURCE_ROOT / ".local-ai"
+_VALIDATION_PATH = _LOCAL_AI / "website-edit-validation.json"
+_IMPLEMENTATION_FILES = (
+    "src/hawavoclean/separation/runtime.py",
+    "src/hawavoclean/separation/worker.py",
+    "src/hawavoclean/website_edit.py",
+    ".local-ai/audioghost-ai/backend/workers/__init__.py",
+    ".local-ai/audioghost-ai/backend/workers/compat.py",
+    ".local-ai/audioghost-ai/backend/workers/sam_lite.py",
+    ".local-ai/audioghost-ai/backend/workers/model_files.py",
+)
+EDIT_PHASES = frozenset(
+    {"understanding", "loading", "separating", "cleaning", "checking", "publishing"}
+)
 AUTO_PHASES = frozenset(
     {"analyzing", "comparing", "processing", "balancing", "checking", "publishing"}
 )
@@ -229,12 +249,560 @@ def verify_generated_audio(path: Path) -> dict[str, int]:
     return {"sample_rate": info.samplerate, "frames": info.frames, "channels": info.channels}
 
 
+def edit_implementation_sha256() -> str:
+    """Bind sorted repository-relative names and their exact source SHA256s."""
+    entries: dict[str, str] = {}
+    for relative in sorted(_IMPLEMENTATION_FILES):
+        path = _SOURCE_ROOT / relative
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 1024 * 1024:
+            raise ValueError("The local separation implementation is unavailable.")
+        entries[relative] = file_digest(path)
+    return hashlib.sha256(
+        json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def edit_validation_fingerprint(profile: dict[str, Any]) -> dict[str, str]:
+    """Small-file identity checks only; model tensors are not read here."""
+    if profile.get("model_size") not in ("small", "base", "large") or profile.get("device") not in (
+        "cpu",
+        "mps",
+    ):
+        raise ValueError("Invalid private separation profile.")
+    paths = {
+        "profile_sha256": _LOCAL_AI / "website-edit-profile.json",
+        "model_receipt_sha256": _LOCAL_AI / f"audioghost-models-{profile['model_size']}.json",
+        "runtime_manifest_sha256": _LOCAL_AI / "audioghost-runtime.json",
+    }
+    for key, path in paths.items():
+        value = load_bounded_json(path, 32768)
+        if key == "profile_sha256" and value != profile:
+            raise ValueError("The private separation profile changed.")
+    return {
+        **{key: file_digest(path) for key, path in paths.items()},
+        "implementation_sha256": edit_implementation_sha256(),
+    }
+
+
+def read_validation_receipt(profile: dict[str, Any]) -> dict[str, Any]:
+    """A local functional self-test is required in addition to installed files."""
+    path = _VALIDATION_PATH
+    if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o777 != 0o600:
+        raise ValueError("The private separation self-test is unavailable.")
+    value = load_bounded_json(path, 8192)
+    bindings = edit_validation_fingerprint(profile)
+    required = {
+        "version",
+        "passed",
+        "cloud_ai",
+        "provider",
+        "sample_rate",
+        "frames",
+        "channels",
+        *bindings,
+    }
+    optional = {"elapsed_seconds"}
+    if (
+        set(value).difference(required | optional)
+        or not required.issubset(value)
+        or type(value.get("version")) is not int
+        or value.get("version") != 1
+        or value.get("passed") is not True
+        or value.get("cloud_ai") is not False
+        or value.get("provider") != profile["device"]
+        or any(value.get(key) != digest for key, digest in bindings.items())
+        or any(type(value.get(key)) is not int for key in ("sample_rate", "frames", "channels"))
+        or not 8000 <= value["sample_rate"] <= 48000
+        or value["channels"] not in (1, 2)
+        or not 0 < value["frames"] <= MAX_SECONDS * value["sample_rate"]
+        or (
+            "elapsed_seconds" in value
+            and (
+                type(value["elapsed_seconds"]) not in (float, int)
+                or not math.isfinite(value["elapsed_seconds"])
+                or not 0 < value["elapsed_seconds"] <= MAX_EDIT_SECONDS
+            )
+        )
+    ):
+        raise ValueError("The private separation self-test is missing or out of date.")
+    return value
+
+
+def _validation_probe_key(profile: dict[str, Any]) -> str:
+    receipt = read_validation_receipt(profile)
+    bindings = {
+        key: receipt[key]
+        for key in (
+            "profile_sha256",
+            "model_receipt_sha256",
+            "runtime_manifest_sha256",
+            "implementation_sha256",
+        )
+    }
+    return hashlib.sha256(
+        json.dumps(bindings, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def edit_runtime_capabilities() -> dict[str, Any]:
+    """Check local installation and loopback tags without loading either model."""
+    from hawavoclean.assistant import (
+        _chat_runtime_config,
+        _is_embedding_model,
+        _model_is_installed,
+        _pick_installed_chat_model,
+        _probe_ollama_tags,
+    )
+    from hawavoclean.separation.runtime import offline_runtime_ready
+    from hawavoclean.website_edit import _profile
+
+    snapshot: dict[str, Any] = {
+        "version": 1,
+        "cloud_ai": False,
+        "chat": {"available": False, "reason": "The local instruction assistant is unavailable."},
+        "separation": {"available": False, "reason": "The local sound model is unavailable."},
+    }
+    try:
+        configured, base = _chat_runtime_config()
+        reachable, installed = _probe_ollama_tags(base, timeout_s=0.8)
+        model = configured or _pick_installed_chat_model(installed)
+        if (
+            reachable
+            and model
+            and not _is_embedding_model(model)
+            and _model_is_installed(model, installed)
+        ):
+            snapshot["chat"] = {
+                "available": True,
+                "reason": "Installed local instruction AI is ready.",
+            }
+    except (OSError, ValueError, RuntimeError):
+        pass
+    try:
+        profile = _profile()
+        status = offline_runtime_ready(profile["model_size"], profile["device"])
+        if status.available:
+            read_validation_receipt(profile)
+        snapshot["separation"] = {
+            "available": status.available,
+            "reason": "Installed local sound separation is ready."
+            if status.available
+            else "The verified local sound model is not ready. Please contact the operator.",
+        }
+    except (OSError, ValueError):
+        pass
+    return snapshot
+
+
+def edit_request(options: object) -> dict[str, Any]:
+    """Take text and bounded conversation only; client execution settings never pass."""
+    if (
+        not isinstance(options, dict)
+        or type(options.get("version")) is not int
+        or options.get("version") != 1
+        or options.get("mode") != "edit"
+        or set(options).difference(
+            {"version", "mode", "instruction", "history", "original_name", "content_type"}
+        )
+        or len(json.dumps(options, allow_nan=False).encode()) > 8192
+    ):
+        raise ValueError("This local audio request is invalid.")
+    instruction = options.get("instruction")
+    if not isinstance(instruction, str) or not 1 <= len(instruction.strip()) <= 2000:
+        raise ValueError("Describe one sound change using 1–2000 characters.")
+    original, content_type = options.get("original_name"), options.get("content_type")
+    if (
+        not isinstance(original, str)
+        or not 1 <= len(original) <= 255
+        or "/" in original
+        or "\\" in original
+        or any(ord(char) < 32 or ord(char) == 127 for char in original)
+        or content_type
+        not in (
+            "audio/wav",
+            "audio/x-wav",
+            "audio/wave",
+            "audio/mp4",
+            "audio/x-m4a",
+            "video/mp4",
+            "application/octet-stream",
+        )
+    ):
+        raise ValueError("The original recording metadata is invalid.")
+    request: dict[str, Any] = {"instruction": instruction.strip()}
+    if "history" in options:
+        history = options["history"]
+        if not isinstance(history, list) or len(history) > 4:
+            raise ValueError("Use at most four recent instruction messages.")
+        for item in history:
+            if (
+                not isinstance(item, dict)
+                or set(item) != {"role", "content"}
+                or item.get("role") not in ("user", "assistant")
+                or not isinstance(item.get("content"), str)
+                or not 1 <= len(item["content"]) <= 1000
+            ):
+                raise ValueError("Recent instruction messages are invalid.")
+        request["history"] = history
+    return request
+
+
+def edit_clarification(summary: dict[str, Any], output: Path) -> dict[str, Any]:
+    required = {
+        "version",
+        "policy_revision",
+        "outcome",
+        "needs_clarification",
+        "question",
+        "cloud_ai",
+        "reconstruction_applied",
+    }
+    question = summary.get("question")
+    if (
+        set(summary) != required
+        or type(summary.get("version")) is not int
+        or summary.get("version") != 1
+        or summary.get("policy_revision") != EDIT_POLICY
+        or summary.get("outcome") != "needs_clarification"
+        or summary.get("needs_clarification") is not True
+        or summary.get("cloud_ai") is not False
+        or summary.get("reconstruction_applied") is not False
+        or not isinstance(question, str)
+        or not 1 <= len(question) <= 700
+        or not question.strip()
+        or any(
+            word in question for word in ("/Users/", "/private/", "/tmp/", "file://", "sk-proj-")
+        )
+        or any(
+            path.name not in {"phase.json", "summary.json"}
+            or path.is_symlink()
+            or not path.is_file()
+            for path in output.iterdir()
+        )
+    ):
+        raise ValueError("The local assistant could not safely clarify that request.")
+    return summary
+
+
+def verify_edit_reference(source: Path, reference: Path, check: Callable[[], None]) -> None:
+    """Independently compare canonical samples and the native source timeline."""
+    from hawavoclean.audio.decode import iter_decode_audio
+    from hawavoclean.audio.probe import probe_audio
+
+    probe = probe_audio(
+        source,
+        max_sample_rate=48000,
+        supported_sample_rates=[8000, 48000],
+        max_file_size_bytes=MAX_BYTES,
+        max_channels=2,
+    )
+    if probe.has_video or (
+        probe.codec_name not in {"aac", "alac"} and not probe.codec_name.startswith("pcm_")
+    ):
+        raise ValueError("Choose WAV or an AAC/ALAC audio recording.")
+    with sf.SoundFile(reference) as canonical:
+        if (canonical.samplerate, canonical.channels) != (probe.sample_rate, probe.channels):
+            raise ValueError("The canonical reference changed the source format.")
+        count = 0
+        for chunk in iter_decode_audio(
+            probe,
+            timeout_s=30,
+            no_progress_timeout_s=10,
+            max_decoded_samples=probe.sample_rate * MAX_SECONDS,
+        ):
+            check()
+            actual = canonical.read(chunk.samples, dtype="float32", always_2d=True).T
+            if not np.array_equal(actual, chunk.data):
+                raise ValueError("The canonical reference changed the source audio.")
+            count += chunk.samples
+        if count == 0 or canonical.tell() != canonical.frames:
+            raise ValueError("The canonical reference changed the source timeline.")
+
+
+def validate_edit_summary(
+    summary: dict[str, Any], manifest: dict[str, Any], profile: dict[str, Any]
+) -> dict[str, Any]:
+    operation, outcome = summary.get("operation"), summary.get("outcome")
+    target = summary.get("target")
+    if (
+        type(summary.get("version")) is not int
+        or summary.get("version") != 1
+        or summary.get("policy_revision") != EDIT_POLICY
+        or summary.get("cloud_ai") is not False
+        or summary.get("reconstruction_applied") is not False
+        or operation not in ("clean", "extract", "remove")
+        or operation != manifest.get("operation")
+        or outcome != manifest.get("outcome")
+        or (outcome == "preserved_original" and operation != "clean")
+        or (operation == "clean" and ("target" not in summary or target is not None))
+        or (
+            operation != "clean"
+            and (not isinstance(target, str) or not 1 <= len(target) <= 160 or not target.strip())
+        )
+    ):
+        raise ValueError("The local result does not match this audio request.")
+    if operation != "clean" and outcome == "processed":
+        provenance = summary.get("provenance")
+        if not isinstance(provenance, dict) or any(
+            not isinstance(provenance.get(key), str)
+            or re.fullmatch(r"[a-f0-9]{64}", provenance[key]) is None
+            for key in ("model_sha256", "config_sha256", "text_encoder_sha256")
+        ):
+            raise ValueError("Verified local model identity is missing from this result.")
+        if provenance.get("provider") not in ("cpu", "mps") or any(
+            provenance.get(key) != profile[profile_key]
+            for key, profile_key in (
+                ("provider", "device"),
+                ("model_size", "model_size"),
+                ("quality", "quality"),
+                ("seed", "seed"),
+            )
+        ):
+            raise ValueError("The result used different settings from the private sound profile.")
+        if provenance.get("operation") != operation:
+            raise ValueError("The sound model returned a different operation.")
+        expected = "target" if operation == "extract" else "residual"
+        other = "residual" if operation == "extract" else "target"
+        if (
+            provenance.get("selected_stem") != expected
+            or provenance.get("complement_stem") != other
+        ):
+            raise ValueError("The sound model returned different stem roles.")
+        if "complement" in manifest and summary.get("complement_role") != other:
+            raise ValueError("The other-sounds track has an inconsistent role.")
+    # Reuse the established recursive diagnostic scrubber without dropping the
+    # v3 operation/target/planner fields that the older summary allowlist lacks.
+    safe = sanitize_summary({"analysis": summary})["analysis"]
+    if not isinstance(safe, dict):
+        raise ValueError("Invalid local audio summary.")
+    safe_summary = cast(dict[str, Any], safe)
+    if any(
+        safe_summary.get(key) != summary.get(key)
+        for key in (
+            "version",
+            "policy_revision",
+            "outcome",
+            "operation",
+            "target",
+            "cloud_ai",
+            "reconstruction_applied",
+        )
+    ):
+        raise ValueError("The result contains unsafe public metadata.")
+    if len(json.dumps(safe_summary, allow_nan=False).encode()) > 65536:
+        raise ValueError("Result summary exceeds its limit.")
+    return safe_summary
+
+
+def collect_edit_artifacts(
+    directory: Path,
+    source: Path,
+    source_digest: str,
+    prefix: str,
+    profile: dict[str, Any],
+    check: Callable[[], None],
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, dict[str, Any]]]:
+    child = load_bounded_json(directory / "manifest.json", 8192)
+    summary = load_bounded_json(directory / "summary.json", 65536)
+    outcome, operation = child.get("outcome"), child.get("operation")
+    if (
+        type(child.get("version")) is not int
+        or child.get("version") != 1
+        or outcome not in ("processed", "preserved_original")
+        or operation not in ("clean", "extract", "remove")
+        or (outcome == "preserved_original" and operation != "clean")
+        or child.get("reference") != "reference.wav"
+        or child.get("summary") != "summary.json"
+        or child.get("reconstruction_applied") is not False
+        or set(child).difference(
+            {
+                "version",
+                "outcome",
+                "operation",
+                "reference",
+                "result",
+                "complement",
+                "summary",
+                "sample_rate",
+                "frames",
+                "channels",
+                "reconstruction_applied",
+            }
+        )
+    ):
+        raise ValueError("Invalid local sound result manifest.")
+    result_name = "reference.wav" if outcome == "preserved_original" else "result.wav"
+    if child.get("result") != result_name:
+        raise ValueError("The result outcome does not match its artifacts.")
+    if "complement" in child and (
+        operation == "clean" or outcome != "processed" or child["complement"] != "complement.wav"
+    ):
+        raise ValueError("Unexpected other-sounds artifact.")
+    names = list(
+        dict.fromkeys(
+            ["reference.wav", result_name] + (["complement.wav"] if "complement" in child else [])
+        )
+    )
+    allowed = {*names, "phase.json", "manifest.json", "summary.json"}
+    if any(
+        path.name not in allowed or path.is_symlink() or not path.is_file()
+        for path in directory.iterdir()
+    ):
+        raise ValueError("The sound engine returned unexpected artifacts.")
+    summary = validate_edit_summary(summary, child, profile)
+    audio: dict[str, int] | None = None
+    artifacts: dict[str, dict[str, Any]] = {}
+    total = source.stat().st_size + len(json.dumps(summary).encode())
+    for name in names:
+        check()
+        path = directory / name
+        info = verify_generated_audio(path)
+        if audio is not None and info != audio:
+            raise ValueError("The sound stems changed the native timeline.")
+        audio = info
+        total += path.stat().st_size
+        artifacts[name] = {
+            "path": f"{prefix}/{name}",
+            "bytes": path.stat().st_size,
+            "sha256": file_digest(path),
+        }
+        if outcome == "processed" and name != "reference.wav":
+            from hawavoclean.finishing.loudness import measure_loudness_and_peaks
+
+            delivered, rate = sf.read(path, dtype="float32", always_2d=True)
+            measured = measure_loudness_and_peaks(delivered.T, rate)
+            if measured.true_peak_dbtp > -1.0 + 0.000001:
+                raise ValueError("A sound stem exceeds its verified peak bound.")
+            del delivered
+    if (
+        total > MAX_JOB_BYTES
+        or any(type(child.get(key)) is not int for key in ("sample_rate", "frames", "channels"))
+        or audio != {key: child.get(key) for key in ("sample_rate", "frames", "channels")}
+        or file_digest(source) != source_digest
+    ):
+        raise ValueError("The final sound result failed its storage or source checks.")
+    verify_edit_reference(source, directory / "reference.wav", check)
+    manifest: dict[str, Any] = {
+        "version": 1,
+        "outcome": outcome,
+        "operation": operation,
+        "reference": artifacts["reference.wav"],
+        "result": artifacts[result_name],
+        "audio": audio,
+        "reconstruction_applied": False,
+        "source_sha256": source_digest,
+    }
+    if "complement.wav" in artifacts:
+        manifest["complement"] = artifacts["complement.wav"]
+    if (
+        len(json.dumps(manifest).encode()) > 8192
+        or total + len(json.dumps(manifest).encode()) > MAX_JOB_BYTES
+    ):
+        raise ValueError("The sound result exceeds its publication limit.")
+    return summary, manifest, artifacts
+
+
+def create_validation_receipt(
+    source: Path,
+    output_directory: Path,
+    *,
+    elapsed_seconds: float,
+    destination: Path | None = None,
+) -> dict[str, Any]:
+    """Operator-only: record a controlled real wrapper pilot, never an HTTP result.
+
+    This functional self-test does not qualify perceptual quality. The worker
+    never calls this builder automatically or accepts a receipt from a client.
+    """
+    from hawavoclean.separation.runtime import offline_runtime_ready
+    from hawavoclean.website_edit import _profile
+
+    if (
+        type(elapsed_seconds) not in (int, float)
+        or not math.isfinite(elapsed_seconds)
+        or not 0 < elapsed_seconds <= MAX_EDIT_SECONDS
+    ):
+        raise ValueError("Invalid measured self-test duration.")
+    if source.is_symlink() or not source.is_file() or not 0 < source.stat().st_size <= MAX_BYTES:
+        raise ValueError("Invalid self-test source recording.")
+    profile = _profile()
+    if not offline_runtime_ready(profile["model_size"], profile["device"]).available:
+        raise ValueError("The verified local model installation is unavailable.")
+    bindings = edit_validation_fingerprint(profile)
+    summary, manifest, _artifacts = collect_edit_artifacts(
+        output_directory, source, file_digest(source), "self-test", profile, lambda: None
+    )
+    if (
+        manifest["outcome"] != "processed"
+        or manifest["operation"] not in ("extract", "remove")
+        or "complement" not in manifest
+    ):
+        raise ValueError("A successful two-stem sound-separation pilot is required.")
+    installed = load_bounded_json(
+        _LOCAL_AI / f"audioghost-models-{profile['model_size']}.json", 32768
+    )
+    records = installed.get("assets")
+    if not isinstance(records, list):
+        raise ValueError("The model installation receipt is invalid.")
+    for key, repo, name in (
+        (
+            "model_sha256",
+            f"audioghostai/sam-audio-{profile['model_size']}",
+            "model.fp32.safetensors",
+        ),
+        ("config_sha256", f"audioghostai/sam-audio-{profile['model_size']}", "config.json"),
+        ("text_encoder_sha256", "t5-base", "model.safetensors"),
+    ):
+        matches = [
+            item
+            for item in records
+            if isinstance(item, dict) and item.get("repo") == repo and item.get("filename") == name
+        ]
+        if len(matches) != 1 or matches[0].get("sha256") != summary["provenance"].get(key):
+            raise ValueError("The pilot did not use the installed model identities.")
+    if edit_validation_fingerprint(profile) != bindings:
+        raise ValueError("The private implementation changed during validation.")
+    receipt: dict[str, Any] = {
+        "version": 1,
+        "passed": True,
+        "cloud_ai": False,
+        **bindings,
+        "provider": summary["provenance"]["provider"],
+        **manifest["audio"],
+        "elapsed_seconds": elapsed_seconds,
+    }
+    target = _VALIDATION_PATH if destination is None else destination
+    if target.is_symlink():
+        raise ValueError("The self-test receipt cannot be a link.")
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", prefix=".website-edit-validation-", dir=target.parent, delete=False
+        ) as stream:
+            temporary = Path(stream.name)
+            json.dump(receipt, stream, sort_keys=True, allow_nan=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+            temporary.chmod(0o600)
+        temporary.replace(target)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    return receipt
+
+
 class Worker:
     def __init__(self, url: str, key: str, worker_token: str) -> None:
         if not url.startswith("https://") or not url.endswith(".supabase.co"):
             raise ValueError("Use the exact HTTPS Supabase project origin.")
         self._capability_snapshot: dict[str, Any] | None = None
         self._capability_published_at = 0.0
+        self._edit_capability_snapshot: dict[str, Any] | None = None
+        self._edit_capability_published_at = 0.0
+        self._edit_probe_fingerprint: str | None = None
+        self._edit_probe_passed = False
+        self._edit_job_active = False
         self.client = httpx.Client(
             base_url=url,
             timeout=30,
@@ -243,6 +811,7 @@ class Worker:
                 "apikey": key,
                 "Authorization": f"Bearer {key}",
                 "x-hawa-audio-worker": worker_token,
+                "x-hawa-audio-version": "3",
             },
         )
 
@@ -256,7 +825,26 @@ class Worker:
         response.raise_for_status()
         return response.json() if response.content else None
 
+    def edit_rpc(self, name: str, payload: dict[str, Any]) -> object:
+        response = self.client.post("/rest/v1/rpc/audio_edit_" + name, json=payload, timeout=5)
+        response.raise_for_status()
+        return response.json() if response.content else None
+
     def active(self, job: dict[str, Any], phase: str = "analyzing") -> bool:
+        if job.get("request_version", 1) == 3:
+            if phase == "analyzing":
+                phase = "understanding"
+            if (
+                self._edit_capability_snapshot is not None
+                and time.monotonic() - self._edit_capability_published_at >= 30
+            ):
+                self.publish_edit_capabilities()
+            return (
+                self.edit_rpc(
+                    "heartbeat", {"job_id": job["id"], "attempt_id": job["attempt"], "phase": phase}
+                )
+                is True
+            )
         if job.get("request_version", 1) == 2:
             if (
                 self._capability_snapshot is not None
@@ -287,6 +875,37 @@ class Worker:
         self._capability_snapshot = snapshot
         self._capability_published_at = time.monotonic()
 
+    def publish_edit_capabilities(self) -> None:
+        # Refresh real readiness, rather than indefinitely extending a cached
+        # healthy snapshot while an installation or local daemon has changed.
+        snapshot = edit_runtime_capabilities()
+        if snapshot["separation"]["available"]:
+            try:
+                from hawavoclean.separation.runtime import probe_audioghost_runtime
+                from hawavoclean.website_edit import _profile
+
+                profile = _profile()
+                fingerprint = _validation_probe_key(profile)
+                # A changed installation can be reported unavailable during
+                # a render. Import/probe the isolated runtime only when idle.
+                if fingerprint != self._edit_probe_fingerprint and not self._edit_job_active:
+                    self._edit_probe_fingerprint = fingerprint
+                    self._edit_probe_passed = False
+                    status = probe_audioghost_runtime(profile["model_size"], profile["device"])
+                    self._edit_probe_passed = (
+                        status.available and profile["device"] in status.providers
+                    )
+                if fingerprint != self._edit_probe_fingerprint or not self._edit_probe_passed:
+                    raise ValueError("The isolated sound runtime has not passed its startup probe.")
+            except (OSError, ValueError, RuntimeError):
+                snapshot["separation"] = {
+                    "available": False,
+                    "reason": "The local sound-separation self-test is unavailable. Please contact the operator.",
+                }
+        self.edit_rpc("publish_capabilities", {"snapshot": snapshot})
+        self._edit_capability_snapshot = snapshot
+        self._edit_capability_published_at = time.monotonic()
+
     def cleanup_expired(self) -> None:
         rows = self.auto_rpc("cleanup_candidates", {"limit_count": 32})
         if not isinstance(rows, list):
@@ -302,6 +921,7 @@ class Worker:
                 "output.wav",
                 "reference.wav",
                 "result.wav",
+                "complement.wav",
             ):
                 raise ValueError("Invalid cleanup path")
             for part in parts[:-1]:
@@ -351,6 +971,193 @@ class Worker:
         if allow:
             args.append("--allow-reconstruction")
         return args
+
+    def edit_command(
+        self, source: Path, directory: Path, request: Path, remaining: float
+    ) -> list[str]:
+        return [
+            sys.executable,
+            "-m",
+            "hawavoclean.website_edit",
+            "--source",
+            str(source),
+            "--output-directory",
+            str(directory),
+            "--request-file",
+            str(request),
+            "--timeout-seconds",
+            str(max(1, int(remaining))),
+        ]
+
+    def run_edit_job(self, job: dict[str, Any]) -> bool:
+        owner, job_id, attempt = (str(UUID(job[key])) for key in ("owner_id", "id", "attempt"))
+        prefix = f"{owner}/{job_id}"
+        succeeded, clarification = False, False
+        message = "Audio editing could not be completed. Your original is preserved."
+        summary: dict[str, Any] = {}
+        manifest: dict[str, Any] = {}
+        process: subprocess.Popen[bytes] | None = None
+        deadline = time.monotonic() + MAX_EDIT_SECONDS
+        self._edit_job_active = True
+
+        def check(phase: str = "checking") -> None:
+            if time.monotonic() >= deadline:
+                raise ValueError("Processing time limit reached. Your original is preserved.")
+            if not self.active(job, phase):
+                raise ValueError("Cancelled or access revoked.")
+
+        try:
+            from hawavoclean.website_edit import _profile
+
+            if job.get("policy_revision") != EDIT_POLICY:
+                raise ValueError("This local audio policy is unavailable.")
+            request = edit_request(job.get("options"))
+            profile = _profile()
+            read_validation_receipt(profile)
+            with (
+                tempfile.TemporaryDirectory(prefix="hawa-edit-") as scratch,
+                ExitStack() as child_cleanup,
+            ):
+                directory = Path(scratch)
+                source = directory / "input.wav"
+                check("understanding")
+                with self.client.stream(
+                    "GET",
+                    "/storage/v1/object/authenticated/audio-prototype/" + prefix + "/input.wav",
+                    timeout=15,
+                ) as response:
+                    response.raise_for_status()
+                    size = 0
+                    with source.open("xb") as original:
+                        for block in response.iter_bytes(65536):
+                            size += len(block)
+                            if size > MAX_BYTES or time.monotonic() >= deadline:
+                                raise ValueError(
+                                    "Recording exceeds the upload or processing limit."
+                                )
+                            original.write(block)
+                if size == 0:
+                    raise ValueError("Choose a non-empty recording.")
+                digest = file_digest(source)
+                request_file = directory / "request.json"
+                with os.fdopen(
+                    os.open(request_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w"
+                ) as private:
+                    json.dump(request, private, allow_nan=False)
+                output = directory / "result"
+                output.mkdir(mode=0o700)
+                env = {
+                    key: value
+                    for key, value in os.environ.items()
+                    if key != "HAWA_AUDIO_WORKER_CONFIG"
+                    and not key.startswith("GIT_CONFIG_")
+                    and not any(
+                        word in key.upper()
+                        for word in ("KEY", "TOKEN", "SECRET", "PASSWORD", "SUPABASE")
+                    )
+                }
+                env.update(
+                    OLLAMA_NO_CLOUD="1",
+                    HF_HUB_OFFLINE="1",
+                    TRANSFORMERS_OFFLINE="1",
+                    HAWAVOCLEAN_CHAT_PROVIDER="auto",
+                    HAWAVOCLEAN_OLLAMA_KEEP_ALIVE="0",
+                    HAWAVOCLEAN_WORK_DIR=str(directory / "work"),
+                    HAWAVOCLEAN_STATE_DIR=str(directory / "state"),
+                )
+                process = subprocess.Popen(
+                    self.edit_command(source, output, request_file, deadline - time.monotonic()),
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                child_cleanup.callback(terminate_group, process)
+                phase = "understanding"
+                while process.poll() is None:
+                    progress = output / "phase.json"
+                    if (
+                        progress.is_file()
+                        and not progress.is_symlink()
+                        and progress.stat().st_size <= 4096
+                    ):
+                        try:
+                            proposed = json.loads(progress.read_text()).get("phase")
+                            if proposed in EDIT_PHASES:
+                                phase = proposed
+                        except (OSError, ValueError, AttributeError, TypeError):
+                            pass
+                    check(phase)
+                    if (
+                        scratch_bytes(directory) > MAX_SCRATCH_BYTES
+                        or process_tree_rss_kib(process.pid) > MAX_EDIT_RSS_KIB
+                    ):
+                        raise ValueError(
+                            "The local sound processor reached its resource limit. Your original is preserved."
+                        )
+                    time.sleep(0.5)
+                check("checking")
+                if scratch_bytes(directory) > MAX_SCRATCH_BYTES:
+                    raise ValueError("The sound processing scratch limit was reached.")
+                if process.returncode == 2:
+                    summary = edit_clarification(
+                        load_bounded_json(output / "summary.json", 65536), output
+                    )
+                    clarification, message = True, summary["question"]
+                elif process.returncode == 0:
+                    summary, manifest, artifacts = collect_edit_artifacts(
+                        output, source, digest, f"{prefix}/{attempt}", profile, check
+                    )
+                    for name, artifact in artifacts.items():
+                        check("publishing")
+                        with (output / name).open("rb") as data:
+                            response = self.client.post(
+                                "/storage/v1/object/audio-generated/" + artifact["path"],
+                                content=data,
+                                headers={"Content-Type": "audio/wav"},
+                                timeout=min(15, max(1, deadline - time.monotonic())),
+                            )
+                            response.raise_for_status()
+                    check("publishing")
+                    succeeded = True
+                    message = (
+                        "Original preserved: the requested edit could not be completed safely."
+                        if manifest["outcome"] == "preserved_original"
+                        else "Your audio is ready. Listen and compare before downloading."
+                    )
+                else:
+                    raise ValueError(
+                        "The local sound edit could not be completed. Your original is preserved."
+                    )
+        except ValueError as exc:
+            detail = str(exc)[:700]
+            message = (
+                detail
+                if not any(
+                    part in detail
+                    for part in ("/Users/", "/private/", "/tmp/", "file://", "sk-proj-")
+                )
+                else "Audio editing could not be completed. Your original is preserved."
+            )
+        except Exception as exc:
+            print(f"audio_edit_failed:{type(exc).__name__}", file=sys.stderr)
+            message = "Audio editing was interrupted. Your original is preserved; please contact the operator."
+        finally:
+            if process is not None and process.poll() is None:
+                terminate_group(process)
+            self._edit_job_active = False
+            self.edit_rpc(
+                "finish",
+                {
+                    "job_id": job_id,
+                    "attempt_id": attempt,
+                    "succeeded": succeeded,
+                    "safe_message": message,
+                    "summary": summary if succeeded or clarification else {},
+                    "manifest": manifest if succeeded else {},
+                },
+            )
+        return True
 
     def run_auto_job(self, job: dict[str, Any]) -> bool:
         owner, job_id, attempt = (str(UUID(job[key])) for key in ("owner_id", "id", "attempt"))
@@ -582,6 +1389,8 @@ class Worker:
         if not rows:
             return False
         job = rows[0]
+        if job.get("request_version", 1) == 3:
+            return self.run_edit_job(job)
         if job.get("request_version", 1) == 2:
             return self.run_auto_job(job)
         # Validate IDs before constructing any object route or filesystem reference.
@@ -713,6 +1522,7 @@ def main() -> None:
             try:
                 worker.publish_capabilities()
                 worker.cleanup_expired()
+                worker.publish_edit_capabilities()
             except Exception as exc:
                 print(f"audio_maintenance_unavailable:{type(exc).__name__}", file=sys.stderr)
             next_maintenance = time.monotonic() + 30

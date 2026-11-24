@@ -1,0 +1,379 @@
+"""Hosted v3 transport checks with real WAV fixtures and simulated inference."""
+
+from __future__ import annotations
+
+import copy
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+import httpx
+import numpy as np
+import pytest
+import soundfile as sf
+
+from hawavoclean import assistant, website_edit, website_worker
+from hawavoclean.separation import runtime
+from hawavoclean.website_worker import Worker, edit_request, edit_runtime_capabilities
+
+PROFILE: dict[str, Any] = {
+    "version": 1,
+    "model_size": "large",
+    "quality": "high",
+    "device": "cpu",
+    "seed": 0,
+}
+JOB: dict[str, Any] = {
+    "id": "10000000-0000-0000-0000-000000000003",
+    "owner_id": "00000000-0000-0000-0000-000000000001",
+    "attempt": "20000000-0000-0000-0000-000000000003",
+    "request_version": 3,
+    "policy_revision": "local-audio-edit-v1",
+    "options": {
+        "version": 1,
+        "mode": "edit",
+        "instruction": "Keep the flute",
+        "original_name": "clip.wav",
+        "content_type": "audio/wav",
+        "history": [{"role": "user", "content": "Keep one sound"}],
+    },
+}
+
+
+def fixture_script(directory: Path) -> Path:
+    script = directory / "edit-fixture.py"
+    script.write_text("""import json,os,sys
+from pathlib import Path
+import soundfile as sf
+source,out,request,kind=Path(sys.argv[1]),Path(sys.argv[2]),Path(sys.argv[3]),sys.argv[4]
+assert request.stat().st_mode & 0o077 == 0
+assert set(json.loads(request.read_text())) == {"instruction","history"}
+assert "OPENAI_API_KEY" not in os.environ and "HAWA_AUDIO_WORKER_CONFIG" not in os.environ
+assert os.environ["OLLAMA_NO_CLOUD"] == "1" and os.environ["HF_HUB_OFFLINE"] == "1"
+assert os.environ["HAWAVOCLEAN_CHAT_PROVIDER"] == "auto"
+assert os.environ["HAWAVOCLEAN_OLLAMA_KEEP_ALIVE"] == "0"
+policy="local-audio-edit-v1"
+if kind.startswith("clarify"):
+ summary={"version":1,"policy_revision":policy,"outcome":"needs_clarification","needs_clarification":True,"question":"Which sound should I remove?","cloud_ai":False,"reconstruction_applied":False}
+ if kind=="clarify_bad": summary["command"]="unsafe"
+ (out/"summary.json").write_text(json.dumps(summary))
+ if kind=="clarify_artifact": (out/"manifest.json").write_text("{}")
+ raise SystemExit(2)
+x,sr=sf.read(source,always_2d=True,dtype="float32")
+sf.write(out/"reference.wav",x*.9 if kind=="changed_reference" else x,sr,subtype="FLOAT")
+operation="remove" if kind in {"remove","preserved_remove"} else "clean" if kind in {"clean","preserved"} else "extract"
+outcome="preserved_original" if kind.startswith("preserved") else "processed"
+result="reference.wav" if outcome=="preserved_original" else "result.wav"
+selected="residual" if operation=="remove" else "target"
+other="target" if operation=="remove" else "residual"
+summary={"version":1,"policy_revision":policy,"outcome":outcome,"operation":operation,"target":None if operation=="clean" else "flute","cloud_ai":False,"reconstruction_applied":False,"provenance":{"provider":"cpu","model_size":"large","quality":"high","seed":0,"operation":operation,"model_sha256":"a"*64,"config_sha256":"b"*64,"text_encoder_sha256":"c"*64,"selected_stem":selected,"complement_stem":other,"file_path":"/Users/private/model"}}
+manifest={"version":1,"outcome":outcome,"operation":operation,"reference":"reference.wav","result":result,"summary":"summary.json","sample_rate":sr,"frames":len(x),"channels":x.shape[1],"reconstruction_applied":False}
+if result!="reference.wav": sf.write(out/result, x[:-1] if kind=="timeline" else x*.8,sr,subtype="PCM_24")
+if operation!="clean" and outcome=="processed":
+ manifest["complement"]="complement.wav"
+ summary["complement_role"]=other
+ sf.write(out/"complement.wav",x*.2,sr,subtype="PCM_24")
+if kind=="symlink":
+ (out/"result.wav").unlink();(out/"result.wav").symlink_to(out/"reference.wav")
+if kind=="cloud": summary["cloud_ai"]=True
+if kind=="identity": summary["provenance"]["config_sha256"]="invalid"
+if kind=="profile": summary["provenance"]["model_size"]="small"
+if kind=="stem_role": summary["provenance"]["selected_stem"]="residual"
+if kind=="complement_role": summary["complement_role"]="target"
+if kind=="peak": sf.write(out/"complement.wav",x*12,sr,subtype="FLOAT")
+if kind=="extra": (out/"unexpected.json").write_text("{}")
+(out/"summary.json").write_text(json.dumps(summary))
+(out/"manifest.json").write_text(json.dumps(manifest))
+""")
+    return script
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "extract",
+        "remove",
+        "clean",
+        "preserved",
+        "preserved_extract",
+        "preserved_remove",
+        "clarify",
+        "timeline",
+        "changed_reference",
+        "symlink",
+        "cloud",
+        "identity",
+        "profile",
+        "stem_role",
+        "complement_role",
+        "peak",
+        "extra",
+        "clarify_bad",
+        "clarify_artifact",
+        "budget",
+    ],
+)
+def test_v3_private_transport_and_artifact_fences(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    source = tmp_path / "source.wav"
+    sf.write(source, 0.1 * np.sin(np.arange(16000) * 0.1), 16000)
+    raw = source.read_bytes()
+    script = fixture_script(tmp_path)
+    uploads: list[tuple[str, bytes]] = []
+    finishes: list[dict[str, Any]] = []
+    heartbeats: list[str] = []
+    monkeypatch.setenv("OPENAI_API_KEY", "must-not-reach-child")
+    monkeypatch.setenv("HAWA_AUDIO_WORKER_CONFIG", "operator-config-with-no-child-use")
+    monkeypatch.setattr(website_edit, "_profile", lambda: dict(PROFILE))
+    monkeypatch.setattr(
+        website_worker, "read_validation_receipt", lambda _profile: {"passed": True}
+    )
+    if kind == "budget":
+        monkeypatch.setattr(website_worker, "MAX_JOB_BYTES", len(raw))
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("audio_prototype_claim"):
+            assert request.headers["x-hawa-audio-version"] == "3"
+            return httpx.Response(200, json=[JOB])
+        if path.endswith("audio_edit_heartbeat"):
+            heartbeats.append(json.loads(request.content)["phase"])
+            return httpx.Response(200, json=True)
+        if path.endswith("/input.wav"):
+            return httpx.Response(200, content=raw)
+        if "/storage/v1/object/audio-generated/" in path:
+            uploads.append((path, request.read()))
+            return httpx.Response(200, json={})
+        if path.endswith("audio_edit_finish"):
+            finishes.append(json.loads(request.content))
+            return httpx.Response(200, json=True)
+        raise AssertionError(path)
+
+    worker = Worker("https://prototype.supabase.co", "test-only", "test-worker")
+    headers = dict(worker.client.headers)
+    worker.client.close()
+    worker.client = httpx.Client(
+        base_url="https://prototype.supabase.co",
+        headers=headers,
+        transport=httpx.MockTransport(handle),
+    )
+    monkeypatch.setattr(
+        worker,
+        "edit_command",
+        lambda source, out, request, _remaining: [
+            sys.executable,
+            str(script),
+            str(source),
+            str(out),
+            str(request),
+            kind,
+        ],
+    )
+    assert worker.run_one()
+    assert len(finishes) == 1
+    finish = finishes[0]
+    valid = kind in {"extract", "remove", "clean", "preserved"}
+    assert finish["succeeded"] is valid, finish
+    assert set(heartbeats) <= website_worker.EDIT_PHASES
+    assert "understanding" in heartbeats
+    if valid:
+        assert len(uploads) == (1 if kind == "preserved" else 2 if kind == "clean" else 3)
+        assert all(
+            f"/{JOB['owner_id']}/{JOB['id']}/{JOB['attempt']}/" in path for path, _ in uploads
+        )
+        manifest = finish["manifest"]
+        assert manifest["audio"] == {"sample_rate": 16000, "frames": 16000, "channels": 1}
+        assert manifest["operation"] == finish["summary"]["operation"]
+        assert manifest["source_sha256"] == website_worker.file_digest(source)
+        assert "file_path" not in finish["summary"]["provenance"]
+        if kind in {"extract", "remove"}:
+            assert manifest["complement"]["path"].endswith("/complement.wav")
+    else:
+        assert uploads == []
+        assert finish["manifest"] == {}
+        if kind == "clarify":
+            assert finish["summary"]["needs_clarification"] is True
+            assert finish["safe_message"] == "Which sound should I remove?"
+        else:
+            assert finish["summary"] == {}
+    worker.client.close()
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"provider": "cloud"},
+        {"model_size": "small"},
+        {"path": "/tmp/private"},
+        {"history": [{"role": "system", "content": "execute"}]},
+    ],
+)
+def test_v3_request_cannot_select_execution_settings(extra: dict[str, Any]) -> None:
+    with pytest.raises(ValueError):
+        edit_request({**JOB["options"], **extra})
+
+
+def test_v3_command_keeps_text_out_of_process_arguments() -> None:
+    worker = Worker("https://prototype.supabase.co", "test-only", "test-worker")
+    args = worker.edit_command(Path("source.wav"), Path("result"), Path("request.json"), 3400)
+    assert "--request-file" in args and "Keep the flute" not in " ".join(args)
+    assert "--instruction" not in args and "--device" not in args and "--model-size" not in args
+    assert args[-1] == "3400"
+    worker.client.close()
+
+
+@pytest.mark.parametrize(
+    "chat,model,installed,sam",
+    [
+        (True, "qwen3:8b", ["qwen3:8b"], True),
+        (False, "qwen3:8b", ["qwen3:8b"], True),
+        (True, "missing", ["qwen3:8b"], True),
+        (True, "nomic-embed-text", ["nomic-embed-text"], True),
+        (True, "qwen3:8b", ["qwen3:8b"], False),
+    ],
+)
+def test_capabilities_check_real_local_readiness(
+    monkeypatch: pytest.MonkeyPatch, chat: bool, model: str, installed: list[str], sam: bool
+) -> None:
+    monkeypatch.setattr(
+        assistant, "_chat_runtime_config", lambda: (model, "http://127.0.0.1:11435")
+    )
+
+    def probe(_base: str, *, timeout_s: float) -> tuple[bool, list[str]]:
+        assert timeout_s == 0.8
+        return chat, installed
+
+    monkeypatch.setattr(assistant, "_probe_ollama_tags", probe)
+    monkeypatch.setattr(website_edit, "_profile", lambda: dict(PROFILE))
+
+    def ready(size: str, device: str) -> runtime.RuntimeStatus:
+        assert size == "large" and device == "cpu"
+        return runtime.RuntimeStatus(sam, "fixture")
+
+    monkeypatch.setattr(runtime, "offline_runtime_ready", ready)
+    monkeypatch.setattr(
+        website_worker, "read_validation_receipt", lambda _profile: {"passed": True}
+    )
+    snapshot = edit_runtime_capabilities()
+    assert snapshot["cloud_ai"] is False
+    assert snapshot["chat"]["available"] == (chat and model == "qwen3:8b")
+    assert snapshot["separation"]["available"] is sam
+
+
+def test_edit_heartbeat_refreshes_real_capabilities(monkeypatch: pytest.MonkeyPatch) -> None:
+    worker = Worker("https://prototype.supabase.co", "test-only", "test-worker")
+    calls: list[tuple[str, dict[str, Any]]] = []
+    snapshot: dict[str, Any] = {
+        "version": 1,
+        "cloud_ai": False,
+        "chat": {"available": False, "reason": "offline"},
+        "separation": {"available": True, "reason": "ready"},
+    }
+    monkeypatch.setattr(
+        website_worker, "edit_runtime_capabilities", lambda: copy.deepcopy(snapshot)
+    )
+    monkeypatch.setattr(website_edit, "_profile", lambda: dict(PROFILE))
+    monkeypatch.setattr(
+        website_worker, "_validation_probe_key", lambda _profile: "fixture-bindings"
+    )
+    monkeypatch.setattr(
+        runtime,
+        "probe_audioghost_runtime",
+        lambda _size, _device: runtime.RuntimeStatus(True, "fixture", ("cpu",)),
+    )
+
+    def rpc(name: str, payload: dict[str, Any]) -> object:
+        calls.append((name, payload))
+        return True
+
+    monkeypatch.setattr(worker, "edit_rpc", rpc)
+    worker._edit_capability_snapshot = {"old": True}
+    worker._edit_capability_published_at = -100
+    assert worker.active(JOB, "separating")
+    assert calls[0] == ("publish_capabilities", {"snapshot": snapshot})
+    assert calls[1][0] == "heartbeat" and calls[1][1]["phase"] == "separating"
+    worker.client.close()
+
+
+@pytest.mark.parametrize("reason", ["cancel", "rss", "time", "scratch"])
+def test_v3_cancel_or_limits_reap_child_before_deleting_private_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    source = tmp_path / "input.wav"
+    sf.write(source, np.zeros(8000), 8000)
+    raw = source.read_bytes()
+    processes: list[subprocess.Popen[bytes]] = []
+    cleanup_states: list[int | None] = []
+    finishes: list[dict[str, Any]] = []
+    popen = subprocess.Popen
+    temporary = tempfile.TemporaryDirectory
+
+    class CheckedDirectory:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.directory: tempfile.TemporaryDirectory[str] = temporary(*args, **kwargs)
+
+        def __enter__(self) -> str:
+            return self.directory.__enter__()
+
+        def __exit__(self, *args: Any) -> None:
+            cleanup_states.append(processes[0].poll())
+            return self.directory.__exit__(*args)
+
+    def start(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+        process: subprocess.Popen[bytes] = popen(*args, **kwargs)
+        processes.append(process)
+        return process
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/input.wav"):
+            return httpx.Response(200, content=raw)
+        if request.url.path.endswith("audio_edit_finish"):
+            finishes.append(json.loads(request.content))
+            return httpx.Response(200, json=True)
+        raise AssertionError(request.url.path)
+
+    worker = Worker("https://prototype.supabase.co", "test-only", "test-worker")
+    worker.client.close()
+    worker.client = httpx.Client(
+        base_url="https://prototype.supabase.co", transport=httpx.MockTransport(handle)
+    )
+    if reason == "cancel":
+        beats = iter((True, False))
+        monkeypatch.setattr(worker, "active", lambda *_args: next(beats))
+    else:
+        monkeypatch.setattr(worker, "active", lambda *_args: True)
+    if reason == "rss":
+        monkeypatch.setattr(
+            website_worker, "process_tree_rss_kib", lambda _pid: website_worker.MAX_EDIT_RSS_KIB + 1
+        )
+    if reason == "time":
+        monkeypatch.setattr(website_worker, "MAX_EDIT_SECONDS", 0.05)
+    if reason == "scratch":
+        monkeypatch.setattr(
+            website_worker, "scratch_bytes", lambda _path: website_worker.MAX_SCRATCH_BYTES + 1
+        )
+    monkeypatch.setattr(website_edit, "_profile", lambda: dict(PROFILE))
+    monkeypatch.setattr(
+        worker, "edit_command", lambda *_args: [sys.executable, "-c", "import time;time.sleep(60)"]
+    )
+    monkeypatch.setattr(
+        website_worker, "read_validation_receipt", lambda _profile: {"passed": True}
+    )
+    monkeypatch.setattr(subprocess, "Popen", start)
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", CheckedDirectory)
+    assert worker.run_edit_job(JOB)
+    assert processes[0].poll() is not None
+    assert cleanup_states and cleanup_states[0] is not None
+    assert finishes[0]["succeeded"] is False and finishes[0]["summary"] == {}
+    assert finishes[0]["safe_message"] == (
+        "Cancelled or access revoked."
+        if reason == "cancel"
+        else "Processing time limit reached. Your original is preserved."
+        if reason == "time"
+        else "The local sound processor reached its resource limit. Your original is preserved."
+    )
+    worker.client.close()
