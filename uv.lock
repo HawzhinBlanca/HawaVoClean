@@ -729,12 +729,17 @@ ui = [
     { name = "uvicorn" },
 ]
 
+website = [
+    { name = "httpx" },
+]
+
 [package.metadata]
 requires-dist = [
     { name = "cryptography", specifier = ">=42.0.0" },
     { name = "deepfilternet", marker = "extra == 'studio'", specifier = ">=0.5.6" },
     { name = "fastapi", marker = "extra == 'ui'", specifier = ">=0.115" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27.0" },
+    { name = "httpx", marker = "extra == 'website'", specifier = ">=0.27.0,<1" },
     { name = "hypothesis", marker = "extra == 'dev'", specifier = ">=6.98.0" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.9.0" },
     { name = "nara-wpe", marker = "extra == 'studio'", specifier = ">=0.0.9" },
@@ -754,7 +759,7 @@ requires-dist = [
     { name = "torchaudio", marker = "extra == 'studio'", specifier = ">=2.2.0" },
     { name = "uvicorn", marker = "extra == 'ui'", specifier = ">=0.30" },
 ]
-provides-extras = ["studio", "dev", "ui", "restoration", "metrics"]
+provides-extras = ["website", "studio", "dev", "ui", "restoration", "metrics"]
 
 [[package]]
 name = "httpcore"

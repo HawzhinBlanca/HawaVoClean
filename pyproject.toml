@@ -22,6 +22,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+website = [
+    "httpx>=0.27.0,<1",
+]
 studio = [
     "deepfilternet>=0.5.6",
     "torch>=2.2.0",

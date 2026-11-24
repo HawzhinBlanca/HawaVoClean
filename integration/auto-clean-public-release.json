@@ -1,0 +1,12 @@
+{
+  "date": "2026-11-24",
+  "main_asset": "https://hawzhin.app/assets/index-Do4L-OgV.js",
+  "expected_release": "b456408e",
+  "release_embedded": true,
+  "audio_chunks": [
+    "AudioCleaner-Cdjs1cXG.js"
+  ],
+  "automatic_button_served": true,
+  "v2_reserve_served": true,
+  "cloud_off_copy_served": true
+}

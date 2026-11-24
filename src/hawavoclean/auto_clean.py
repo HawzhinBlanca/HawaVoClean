@@ -1,0 +1,1262 @@
+"""Bounded offline speech-first automatic cleanup and final-output verification.
+
+The router is experimental. It uses actual measured evidence and guarded,
+level-matched candidates; it does not represent a listener-qualified ranker or
+promise recovered words. Original encoded bytes are never modified.
+"""
+
+from __future__ import annotations
+
+import argparse
+import inspect
+import json
+import math
+import os
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Callable
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any, cast
+
+import numpy as np
+import soundfile as sf
+
+from hawavoclean.audio.decode import iter_decode_audio
+from hawavoclean.audio.probe import probe_audio
+from hawavoclean.audio.resample import resample_audio
+from hawavoclean.audio.types import AudioBuffer
+from hawavoclean.finishing.dynamics import apply_dialogue_leveler
+from hawavoclean.finishing.limiter import apply_lookahead_limiter
+from hawavoclean.finishing.loudness import measure_loudness_and_peaks
+from hawavoclean.hashing import hash_bytes, hash_file, hash_json_canonical
+from hawavoclean.smart_safe.analyzer import StreamingAcousticReport, analyze_audio_stream
+from hawavoclean.smart_safe.decision import Route
+
+MAX_INPUT_BYTES = 20 * 1024 * 1024
+MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
+MAX_SCRATCH_BYTES = 512 * 1024 * 1024
+MAX_SECONDS = 120
+POLICY = "speech-preserve-v1"
+ROUTES = ("production", "studio", "studio_pro", "dereverb", "lowband")
+CHECK_LIMITATION = (
+    "Automatic acoustic and quality estimates are experimental. "
+    "Technical checks do not prove every word or speaker trait was preserved."
+)
+
+
+def _offline() -> dict[str, str]:
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not any(
+            token in key.upper() for token in ("KEY", "TOKEN", "SECRET", "PASSWORD", "SUPABASE")
+        )
+    }
+    env.update(
+        HF_HUB_OFFLINE="1",
+        TRANSFORMERS_OFFLINE="1",
+        OLLAMA_NO_CLOUD="1",
+        HAWAVOCLEAN_CHAT_PROVIDER="rules",
+        PYTHONDONTWRITEBYTECODE="1",
+    )
+    return env
+
+
+def _json(path: Path, data: Any) -> None:
+    encoded = json.dumps(data, sort_keys=True, allow_nan=False).encode()
+    if len(encoded) > 65536:
+        raise ValueError("Automatic report exceeds its bounded size.")
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("xb") as stream:
+        stream.write(encoded)
+    os.replace(tmp, path)
+
+
+def _read(path: Path) -> tuple[np.ndarray, int]:
+    audio, sr = sf.read(path, dtype="float32", always_2d=True)
+    return np.ascontiguousarray(audio.T), int(sr)
+
+
+def _valid(audio: np.ndarray, shape: tuple[int, ...]) -> bool:
+    return bool(
+        audio.shape == shape
+        and audio.size
+        and np.isfinite(audio).all()
+        and float(np.max(np.abs(audio))) <= 10
+    )
+
+
+def _wav(path: Path, audio: np.ndarray, sr: int, subtype: str = "FLOAT") -> None:
+    if path.exists() or path.is_symlink():
+        raise ValueError("Automatic artifacts are immutable.")
+    sf.write(path, audio.T, sr, subtype=subtype, format="WAV")
+    if path.stat().st_size > MAX_ARTIFACT_BYTES:
+        raise ValueError("Automatic artifact exceeds the delivery limit.")
+
+
+def _measure(audio: np.ndarray, sr: int) -> dict[str, float | None]:
+    measured = measure_loudness_and_peaks(audio, sr)
+    lufs = float(measured.integrated_lufs)
+    peak = float(measured.true_peak_dbtp)
+    return {
+        "lufs": lufs if math.isfinite(lufs) else None,
+        "true_peak_dbtp": peak if math.isfinite(peak) else None,
+    }
+
+
+def _listening_match(
+    original: dict[str, float | None], result: dict[str, float | None]
+) -> dict[str, float]:
+    a, b = original.get("lufs"), result.get("lufs")
+    if a is None or b is None or min(a, b) < -69:
+        return {"original_gain_db": 0.0, "result_gain_db": 0.0}
+    target = min(a, b)
+    return {
+        "original_gain_db": max(-30.0, min(0.0, target - a)),
+        "result_gain_db": max(-30.0, min(0.0, target - b)),
+    }
+
+
+def _matched(candidate: np.ndarray, reference: np.ndarray) -> np.ndarray:
+    """Analysis-only RMS match. Actual output gain is verified separately."""
+    ref_rms = float(np.sqrt(np.mean(reference.astype(np.float64) ** 2)))
+    cand_rms = float(np.sqrt(np.mean(candidate.astype(np.float64) ** 2)))
+    if ref_rms < 1e-8 or cand_rms < 1e-8:
+        return candidate.copy()
+    return np.asarray(candidate * min(4.0, max(0.25, ref_rms / cand_rms)), dtype=np.float32)
+
+
+def _guard(
+    reference: np.ndarray, candidate: np.ndarray, sr: int, route: str, cutoff: float = 8000.0
+) -> tuple[bool, str]:
+    if not _valid(candidate, reference.shape):
+        return False, "Invalid samples or changed channel/timeline structure."
+    if route == "preserve":
+        return True, "Structure and finite samples checked."
+    from hawavoclean.smart_safe.preview import verify_post_master_invariants
+
+    # Each channel is checked independently; averaging anti-phase/split mics is unsafe.
+    for ref, cand in zip(reference, candidate, strict=True):
+        ref48 = resample_audio(ref, sr, 48000)
+        cand48 = resample_audio(_matched(cand, ref), sr, 48000, len(ref48))
+        passed, reason = verify_post_master_invariants(
+            cand48,
+            ref48,
+            cast(Route, "production" if route == "delivery" else route),
+            48000,
+            cutoff_hz=cutoff,
+            max_peak=1.5,
+        )
+        if not passed:
+            return False, reason
+    return True, "Per-channel final artifact/content-risk checks passed."
+
+
+def _quality(audio: np.ndarray, sr: int) -> dict[str, Any]:
+    from hawavoclean.guard.perceptual_mos import PerceptualQualityScorer
+
+    scorer = PerceptualQualityScorer(backend="auto")
+    scores = [
+        asdict(scorer.score(channel, sr))
+        for channel in audio
+        if float(np.sqrt(np.mean(channel.astype(np.float64) ** 2))) > 1e-7
+    ]
+    if not scores:
+        return {
+            "backend": "silence",
+            "mos": 1.0,
+            "noisiness": 1.0,
+            "discontinuity": 1.0,
+            "coloration": 1.0,
+            "calibrated": False,
+        }
+    return {
+        key: scores[0][key]
+        if key in ("backend", "calibrated")
+        else float(np.mean([entry[key] for entry in scores]))
+        for key in ("backend", "mos", "noisiness", "discontinuity", "coloration", "calibrated")
+    }
+
+
+def _core(
+    audio: np.ndarray, sr: int, route: str, plan: dict[str, Any]
+) -> tuple[np.ndarray, dict[str, Any]]:
+    if route == "delivery":
+        return audio.copy(), {"core_id": None, "provider": "cpu", "algorithm": "bounded_delivery"}
+    if route == "restore_source":
+        if not plan.get("allow_reconstruction"):
+            raise ValueError("Reconstruction permission is required.")
+        from hawavoclean.restoration.neural_bwe import NeuralBWERestorer
+
+        restoration = NeuralBWERestorer(device="auto").render(
+            audio, sr, effective_cutoff_hz=plan["cutoff_hz"], strengths=[0.5]
+        )
+        candidate = next((item for item in restoration.candidates if item.strength > 0), None)
+        if not restoration.success or candidate is None:
+            raise ValueError("Guarded source reconstruction is unavailable or refused.")
+        restored = resample_audio(candidate.audio, 48000, sr, audio.shape[-1])
+        from hawavoclean.restoration.neural_bwe import LAVASR_V2_WEIGHTS_SHA256
+
+        return restored, {
+            "core_id": "lavasr-v2-48k",
+            "provider": restoration.provider,
+            "weights_sha256": LAVASR_V2_WEIGHTS_SHA256,
+            "algorithm": "experimental_source_bandwidth_extension",
+        }
+    from hawavoclean.enhancement.factory import resolve_core
+    from hawavoclean.natural_contract import load_natural_route_contract
+
+    contract = load_natural_route_contract(route)
+    registration = resolve_core(contract.config.enhancement.core_id)
+    kwargs: dict[str, Any] = {}
+    if "device" in inspect.signature(registration.enhancer_class).parameters:
+        kwargs["device"] = contract.provider
+    enhancer = registration.enhancer_class(**kwargs)
+    working = resample_audio(audio, sr, 48000)
+    channels = [enhancer.enhance(channel, 48000).waveform for channel in working]
+    result = np.stack(channels)
+    if not np.isfinite(result).all():
+        raise ValueError("Enhancement returned invalid samples.")
+    result = resample_audio(result, 48000, sr, audio.shape[-1])
+    if route == "production":
+        # The phase-coherent Wiener route permits conservative source blending.
+        strength = float(plan.get("strength", 0.6))
+        result = strength * result + (1 - strength) * audio
+    return np.asarray(result, dtype=np.float32), {
+        **asdict(enhancer.metadata),
+        "provider": contract.provider,
+        "lock_sha256": contract.core_lock_sha256,
+        "contract_sha256": contract.manifest_sha256,
+        "config_sha256": contract.config.compute_hash(),
+    }
+
+
+def _finish(
+    audio: np.ndarray,
+    sr: int,
+    plan: dict[str, Any],
+    gains: np.ndarray,
+    *,
+    preview: bool = False,
+    gain_output: np.ndarray | None = None,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    current = audio.astype(np.float32, copy=True)
+    from hawavoclean.finishing.repair import remove_electrical_hum
+
+    actions: dict[str, Any] = {"dc": False, "hum": False, "clicks": 0, "deess": False}
+    for i, stage in enumerate(plan["channel_stages"]):
+        if stage["dc"]:
+            current[i] -= float(stage["dc"])
+            actions["dc"] = True
+        if stage["hum"]:
+            current[i] = remove_electrical_hum(current[i], sr, hum_freq_hz=stage["hum"])
+            actions["hum"] = True
+        offset = plan.get("preview_context_start", 0) if preview else 0
+        for position in stage.get("click_positions", []):
+            index = position - offset
+            if 2 <= index < current.shape[-1] - 2:
+                current[i, index] = 0.5 * (current[i, index - 1] + current[i, index + 1])
+                actions["clicks"] += 1
+        # De-essing remains a disclosed skip until a source-derived fixed
+        # envelope can be replayed identically; do not retune it on previews.
+    if (
+        gains.shape != audio.shape
+        or not np.isfinite(gains).all()
+        or np.min(gains) < 10 ** (-3 / 20) - 1e-6
+        or np.max(gains) > 10 ** (2 / 20) + 1e-6
+    ):
+        raise ValueError("Source-derived rider exceeds its fixed gain bounds.")
+    current *= gains
+    # This gain is frozen from the FULL original before any preview. Natural
+    # uses unity; Podcast aims at the declared mono/stereo target within the
+    # same bounded gain/headroom policy. Never normalize each excerpt anew.
+    gain_db = float(plan.get("static_gain_db", 0.0))
+    if not math.isfinite(gain_db) or not -6.0 <= gain_db <= 6.0:
+        raise ValueError("Static delivery gain exceeds its fixed bounds.")
+    current *= np.float32(10 ** (gain_db / 20))
+    limited = apply_lookahead_limiter(current, sr, ceiling_dbtp=-1.05)
+    if limited.max_gain_reduction_db > 3.0:
+        raise ValueError("Required limiting exceeds the conservative 3 dB budget.")
+    actions.update(static_gain_db=gain_db, limiter_max_gr_db=limited.max_gain_reduction_db)
+    if gain_output is not None:
+        if gain_output.shape != audio.shape:
+            raise ValueError("Analysis gain envelope changed the source timeline or channels.")
+        envelope = limited.gain_envelope
+        if envelope.size == 0 and limited.max_gain_reduction_db == 0:
+            envelope = np.ones(audio.shape[-1], dtype=np.float32)
+        if (
+            envelope.shape != (audio.shape[-1],)
+            or not np.isfinite(envelope).all()
+            or np.min(envelope) < 10 ** (-3 / 20) - 1e-6
+            or np.max(envelope) > 1.000001
+        ):
+            raise ValueError("Limiter did not provide its exact bounded positive gain envelope.")
+        gain_output[...] = gains * np.float32(10 ** (gain_db / 20)) * envelope[np.newaxis, :]
+        actions.update(
+            analysis_gain_min=float(np.min(gain_output)),
+            analysis_gain_max=float(np.max(gain_output)),
+            analysis_gain_sha256=hash_bytes(gain_output.tobytes()),
+        )
+    return np.asarray(limited.limited_waveform, dtype=np.float32), actions
+
+
+def _analysis_copy(
+    final: np.ndarray, gains: np.ndarray, source_shape: tuple[int, ...]
+) -> np.ndarray:
+    """Undo ONLY recorded bounded positive rider/static/limiter gain for guards.
+
+    Model output, repair, filters, encoder changes and added transients remain
+    present. Physical checks and quality scoring still use the actual delivery.
+    """
+    if (
+        not _valid(final, source_shape)
+        or gains.shape != source_shape
+        or not np.isfinite(gains).all()
+    ):
+        raise ValueError("Final encoded samples and analysis gains must retain source structure.")
+    if np.min(gains) < 10 ** (-12.001 / 20) or np.max(gains) > 10 ** (8.001 / 20):
+        raise ValueError("Recorded analysis gains exceed the combined finishing bounds.")
+    return np.asarray(final / gains, dtype=np.float32)
+
+
+def _child(
+    source: Path, output: Path, plan_path: Path, route: str, gains_path: Path, *, preview: bool
+) -> None:
+    started = time.monotonic()
+    audio, sr = _read(source)
+    plan = json.loads(plan_path.read_text())
+    gains = np.load(gains_path, allow_pickle=False)
+    if gains.shape != audio.shape:
+        raise ValueError("Fixed gain plan does not match source timeline.")
+    source_digest = hash_bytes(audio.tobytes())
+    rider_digest = hash_bytes(gains.tobytes())
+    for key, actual in (
+        ("preview_pcm_sha256" if preview else "source_pcm_sha256", source_digest),
+        ("preview_rider_sha256" if preview else "source_rider_sha256", rider_digest),
+    ):
+        if plan.get(key) is not None and plan[key] != actual:
+            raise ValueError("Candidate input changed after its immutable plan was frozen.")
+    if plan.get("sample_rate", sr) != sr or len(plan["channel_stages"]) != audio.shape[0]:
+        raise ValueError("Candidate input changed the source sample rate or channel layout.")
+    if not preview:
+        _json(output.parent / "phase.json", {"phase": "processing"})
+    rendered, provenance = _core(audio, sr, route, plan)
+    core_finished = time.monotonic()
+    if not preview:
+        _json(output.parent / "phase.json", {"phase": "balancing"})
+    analysis_gains = np.ones_like(audio)
+    rendered, finishing = _finish(
+        rendered, sr, plan, gains, preview=preview, gain_output=analysis_gains
+    )
+    finishing_finished = time.monotonic()
+    _wav(output, rendered, sr, "FLOAT" if preview else "PCM_24")
+    # Critically: read the final encoded samples, then verify against this source.
+    final, final_sr = _read(output)
+    if not preview:
+        _json(output.parent / "phase.json", {"phase": "checking"})
+    analysis_final = _analysis_copy(final, analysis_gains, audio.shape)
+    passed, reason = _guard(audio, analysis_final, final_sr, route, plan["cutoff_hz"])
+    physical = _measure(final, final_sr)
+    peak = physical["true_peak_dbtp"]
+    if final_sr != sr:
+        passed, reason = False, "Encoded result changed the source sample rate."
+    elif peak is None or peak > -1.0 + 0.01:
+        passed, reason = False, "Encoded result failed the physical true-peak ceiling."
+    verification_finished = time.monotonic()
+    # The model receives real neighbouring context; exclude warm-up/tail from
+    # ranking rather than splice unrelated audio through the model state.
+    scored_audio, scored_final = audio, final
+    if preview:
+        start = plan.get("preview_score_start", 0)
+        end = plan.get("preview_score_end", audio.shape[-1])
+        scored_audio, scored_final = audio[:, start:end], final[:, start:end]
+    candidate_quality = (
+        _quality(_matched(scored_final, scored_audio), sr) if preview and passed else None
+    )
+    baseline_quality = _quality(scored_audio, sr) if preview else None
+    _json(
+        output.with_suffix(".json"),
+        {
+            "passed": passed,
+            "reason": reason,
+            "provenance": provenance,
+            "finishing": finishing,
+            "measurements": physical,
+            "quality": candidate_quality,
+            "baseline_quality": baseline_quality,
+            "output_sha256": hash_file(output),
+            "input_pcm_sha256": source_digest,
+            "source_rider_sha256": rider_digest,
+            "timings": {
+                "load_and_core_seconds": core_finished - started,
+                "finishing_seconds": finishing_finished - core_finished,
+                "verification_seconds": verification_finished - finishing_finished,
+                "quality_seconds": time.monotonic() - verification_finished,
+            },
+        },
+    )
+
+
+def _run_candidate(
+    source: Path,
+    output: Path,
+    plan: Path,
+    route: str,
+    gains: Path,
+    *,
+    preview: bool,
+    deadline: float,
+    check_cancel: Callable[[], None],
+) -> dict[str, Any]:
+    command = [
+        sys.executable,
+        "-m",
+        "hawavoclean.auto_clean",
+        "--render-candidate",
+        route,
+        "--source",
+        str(source),
+        "--candidate-output",
+        str(output),
+        "--candidate-plan",
+        str(plan),
+        "--candidate-gains",
+        str(gains),
+    ]
+    if preview:
+        command.append("--preview")
+    process = subprocess.Popen(
+        command, env=_offline(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    try:
+        while process.poll() is None:
+            check_cancel()
+            if time.monotonic() > deadline:
+                raise TimeoutError("Automatic candidate exceeded the whole-job deadline.")
+            time.sleep(0.1)
+        if process.returncode != 0 or not output.is_file() or output.is_symlink():
+            raise RuntimeError("Automatic candidate could not be rendered safely.")
+        result: dict[str, Any] = json.loads(output.with_suffix(".json").read_text())
+        if result["output_sha256"] != hash_file(output):
+            raise ValueError("Automatic candidate evidence does not match the encoded output.")
+        return result
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+
+def _eligible(reports: list[StreamingAcousticReport], audio: np.ndarray) -> tuple[bool, str]:
+    if not reports or not all(report.valid for report in reports):
+        return False, "Not enough reliable speech evidence; original preserved."
+    if float(np.max(np.abs(audio))) < 1e-5:
+        return False, "Silent recording; original preserved."
+    if any(report.speech_dominance.conservative < 0.60 for report in reports):
+        return False, "Speech is uncertain; music and background were preserved."
+    if any(
+        report.music_risk.conservative > 0.30
+        or report.crosstalk_risk.conservative > 0.55
+        or report.uncertainty > 0.65
+        for report in reports
+    ):
+        return False, "Music, overlapping sound or uncertain content was preserved."
+    if audio.shape[0] == 2:
+        a, b = audio
+        denom = float(np.linalg.norm(a) * np.linalg.norm(b))
+        coherence = float(np.dot(a, b) / denom) if denom > 1e-8 else 0
+        if coherence < 0.3:
+            return False, "Separate or uncertain stereo channels were preserved."
+    return True, ""
+
+
+def _shortlist(reports: list[StreamingAcousticReport], plan: dict[str, Any]) -> list[str]:
+    """Two non-generative alternatives at most; never construct every model."""
+    reverb = max(item.reverberation_risk.value for item in reports)
+    noise = max(item.noise_risk.value for item in reports)
+    lowband = all(item.bandwidth_shape == "steep_lowpass" for item in reports)
+    if lowband:
+        return ["lowband", "production"]
+    if reverb > 0.50:
+        return ["dereverb", "production"]
+    if noise > 0.45:
+        return ["studio", "studio_pro"]
+    if noise > 0.15 or any(
+        any(item[key] for key in ("hum", "clicks", "dc")) for item in plan["channel_stages"]
+    ):
+        return ["production", "studio"]
+    if plan["level_rider"] or plan["delivery"] == "podcast":
+        return ["delivery"]
+    return []
+
+
+def _candidate_value(evidence: dict[str, Any]) -> float | None:
+    if not evidence.get("passed") or not evidence.get("quality"):
+        return None
+    after, before = evidence["quality"], evidence["baseline_quality"]
+    if after["backend"] not in ("nisqa_v2", "dnsmos") or before["backend"] != after["backend"]:
+        return None
+    if (
+        after["discontinuity"] < before["discontinuity"] - 0.12
+        or after["coloration"] < before["coloration"] - 0.12
+    ):
+        return None
+    improvement = after["mos"] - before["mos"]
+    useful = max(after["noisiness"] - before["noisiness"], improvement)
+    if improvement < 0.10 or useful < 0.12:
+        return None
+    # Multiple dimensions and hard checks precede this conservative preference.
+    return float(improvement + 0.15 * (after["noisiness"] - before["noisiness"]))
+
+
+def _preflight_click_repairs(channel: np.ndarray, sr: int, cutoff_hz: float) -> dict[str, Any]:
+    """Freeze only source-derived repairs that pass the unchanged artifact limits.
+
+    A large slope is also a normal speech transient. The interpolator's trial
+    is tested around every affected position before any model is selected;
+    rejection skips this optional stage rather than changing a final guard.
+    """
+    from hawavoclean.finishing.repair import repair_transient_clicks
+    from hawavoclean.restoration.highband_events import HighBandEventDetector
+
+    repaired, _ = repair_transient_clicks(channel)
+    positions = np.flatnonzero(repaired != channel).tolist()
+    if not positions:
+        return {"positions": [], "detected": 0, "reason": "No isolated click required repair."}
+    if len(positions) > 16:
+        return {
+            "positions": [],
+            "detected": len(positions),
+            "reason": "Click repair skipped: too many uncertain transient candidates.",
+        }
+    context = round(sr * 0.25)
+    margin = round(sr * 0.025)
+    detector = HighBandEventDetector(sample_rate=48000)
+    for position in positions:
+        if position < margin or position >= len(channel) - margin:
+            return {
+                "positions": [],
+                "detected": len(positions),
+                "reason": "Click repair skipped: a boundary transient lacks verification context.",
+            }
+        start, end = max(0, position - context), min(len(channel), position + context)
+        original48 = resample_audio(channel[start:end], sr, 48000)
+        repaired48 = resample_audio(repaired[start:end], sr, 48000, len(original48))
+        evidence = detector.evaluate(
+            original48, _matched(repaired48, original48), cutoff_hz=cutoff_hz
+        )
+        if not evidence.passes_event_check:
+            return {
+                "positions": [],
+                "detected": len(positions),
+                "reason": "Click repair skipped: its source-derived trial failed the unchanged transient/artifact checks.",
+            }
+    return {
+        "positions": positions,
+        "detected": len(positions),
+        "reason": "Source-derived click repairs passed bounded neighbourhood artifact checks.",
+    }
+
+
+def run_auto_clean(
+    source: Path,
+    output_directory: Path,
+    *,
+    delivery: str = "natural",
+    allow_reconstruction: bool = False,
+    timeout_s: float = 300,
+    check_cancel: Callable[[], None] | None = None,
+    manual_instruction: str | None = None,
+) -> dict[str, Any]:
+    if (
+        delivery not in ("natural", "podcast")
+        or type(allow_reconstruction) is not bool
+        or not 0 < timeout_s <= 300
+    ):
+        raise ValueError("Invalid automatic cleanup options.")
+    manual = _manual_plan(manual_instruction) if manual_instruction is not None else None
+    if manual is not None and allow_reconstruction:
+        raise ValueError("Manual cleanup does not enable reconstruction.")
+    if source.is_symlink() or not source.is_file():
+        raise ValueError("Recording must be a regular owned file.")
+    if source.stat().st_size > MAX_INPUT_BYTES:
+        raise ValueError("Choose a recording up to 20 MiB.")
+    if output_directory.is_symlink():
+        raise ValueError("Output directory must not be a link.")
+    output_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if any(output_directory.iterdir()):
+        raise ValueError("Automatic output directory must be new and empty.")
+    deadline = time.monotonic() + timeout_s
+
+    def check() -> None:
+        if check_cancel:
+            check_cancel()
+        if time.monotonic() > deadline:
+            raise TimeoutError("Automatic cleanup exceeded its whole-job budget.")
+        if (
+            sum(p.stat().st_size for p in output_directory.rglob("*") if p.is_file())
+            > MAX_SCRATCH_BYTES
+        ):
+            raise ValueError("Automatic cleanup exceeded its scratch budget.")
+
+    def phase(name: str) -> None:
+        check()
+        _json(output_directory / "phase.json", {"phase": name})
+
+    phase("analyzing")
+    probe = probe_audio(
+        source,
+        max_sample_rate=48000,
+        supported_sample_rates=[8000, 48000],
+        max_file_size_bytes=MAX_INPUT_BYTES,
+        max_channels=2,
+    )
+    if probe.has_video:
+        raise ValueError("Choose an audio recording; video import is not available yet.")
+    _single_audio_stream(source)
+    source_digest = probe.sha256
+    if probe.codec_name not in ("aac", "alac") and not probe.codec_name.startswith("pcm_"):
+        raise ValueError("Use WAV or an AAC/ALAC M4A/audio-in-MP4 recording.")
+    chunks = []
+    for chunk in iter_decode_audio(
+        probe,
+        timeout_s=min(30, timeout_s),
+        no_progress_timeout_s=10,
+        max_decoded_samples=probe.sample_rate * MAX_SECONDS,
+    ):
+        check()
+        chunks.append(chunk.data)
+    if not chunks:
+        raise ValueError("Recording contains no decoded audio.")
+    audio = np.ascontiguousarray(np.concatenate(chunks, axis=-1), dtype=np.float32)
+    del chunks
+    sr = probe.sample_rate
+    if not _valid(audio, audio.shape) or not 0 < audio.shape[-1] <= sr * MAX_SECONDS:
+        raise ValueError("Choose valid mono/stereo audio up to two minutes.")
+    reference_path = output_directory / "reference.wav"
+    _wav(reference_path, audio, sr)
+    reference, actual_sr = _read(reference_path)
+    if actual_sr != sr or not np.array_equal(reference, audio):
+        raise ValueError("Canonical reference does not match decoded source.")
+    reports = [analyze_audio_stream([AudioBuffer(channel, sr)]) for channel in audio]
+    source_measure = _measure(audio, sr)
+    from hawavoclean.finishing.detect import detect_defects
+
+    stages = []
+    gains = np.ones_like(audio)
+    for i, channel in enumerate(audio):
+        defects = detect_defects(channel, sr)
+        click_plan = _preflight_click_repairs(channel, sr, reports[i].estimated_cutoff_hz or 8000)
+        frame = max(1, round(sr * 0.4))
+        envelope = np.array(
+            [
+                float(np.sqrt(np.mean(channel[x : x + frame].astype(np.float64) ** 2)))
+                for x in range(0, len(channel), frame)
+            ]
+        )
+        voiced = envelope[envelope > max(1e-5, float(np.max(envelope)) * 0.08)]
+        needs_level = bool(
+            len(voiced) > 4
+            and 20 * np.log10(np.percentile(voiced, 90) / max(1e-9, np.percentile(voiced, 20))) > 10
+        )
+        if needs_level:
+            leveled, _ = apply_dialogue_leveler(channel, sr)
+            gains[i] = np.divide(
+                leveled, channel, out=np.ones_like(channel), where=np.abs(channel) > 1e-8
+            )
+            gains[i] = np.clip(gains[i], 10 ** (-3 / 20), 10 ** (2 / 20))
+        stages.append(
+            {
+                "dc": defects.dc_level if defects.has_dc_offset else 0,
+                "hum": defects.hum_freq_hz if defects.has_hum else 0,
+                "clicks": bool(click_plan["positions"]),
+                "click_positions": click_plan["positions"],
+                "click_candidates": click_plan["detected"],
+                "click_reason": click_plan["reason"],
+                "deess": defects.has_harsh_sibilance,
+            }
+        )
+    # Freeze delivery gain from whole-source evidence, allowing no more than
+    # 6 dB static adjustment and retaining room for at most 2.5 dB limiting.
+    static_gain_db = 0.0
+    if delivery == "podcast" and source_measure["lufs"] is not None:
+        source_lufs = source_measure["lufs"]
+        source_peak = source_measure["true_peak_dbtp"]
+        if source_lufs > -69 and source_peak is not None:
+            target = -19.0 if audio.shape[0] == 1 else -16.0
+            static_gain_db = float(
+                np.clip(min(target - source_lufs, -1.05 - source_peak + 2.5), -6, 6)
+            )
+    plan: dict[str, Any] = {
+        "version": 1,
+        "policy": POLICY,
+        "delivery": delivery,
+        "channel_stages": stages,
+        "source_lufs": source_measure["lufs"],
+        "sample_rate": sr,
+        "source_pcm_sha256": hash_bytes(audio.tobytes()),
+        "source_rider_sha256": hash_bytes(gains.tobytes()),
+        "static_gain_db": static_gain_db,
+        "level_rider": bool(np.any(gains != 1)),
+        "allow_reconstruction": allow_reconstruction,
+        "cutoff_hz": min((r.estimated_cutoff_hz or 8000) for r in reports),
+    }
+    if manual:
+        plan["strength"] = manual["strength"]
+    from hawavoclean.smart_safe.preview import _select_representative_windows
+
+    energetic = audio[int(np.argmax(np.mean(audio.astype(np.float64) ** 2, axis=1)))]
+    windows, _ = _select_representative_windows(energetic, sr, min(len(energetic), 10 * sr))
+    peak_start, peak_end = max(
+        windows, key=lambda bounds: float(np.mean(energetic[bounds[0] : bounds[1]] ** 2))
+    )
+    score_frames = min(audio.shape[-1], sr * 10)
+    score_start = max(
+        0, min(audio.shape[-1] - score_frames, (peak_start + peak_end - score_frames) // 2)
+    )
+    score_end = score_start + score_frames
+    context_start, context_end = (
+        max(0, score_start - sr // 2),
+        min(audio.shape[-1], score_end + sr // 2),
+    )
+    plan.update(
+        preview_context_start=context_start,
+        preview_context_end=context_end,
+        preview_score_start=score_start - context_start,
+        preview_score_end=score_end - context_start,
+        preview_pcm_sha256=hash_bytes(audio[:, context_start:context_end].tobytes()),
+        preview_rider_sha256=hash_bytes(gains[:, context_start:context_end].tobytes()),
+    )
+    plan["plan_sha256"] = hash_json_canonical(plan)
+    plan_path, gains_path = output_directory / "plan.json", output_directory / "gains.npy"
+    _json(plan_path, plan)
+    np.save(gains_path, gains, allow_pickle=False)
+    eligible, preserve_reason = _eligible(reports, audio)
+    routes = ([manual["profile"]] if manual else _shortlist(reports, plan)) if eligible else []
+    reconstruction_reason = "Reconstruction is off."
+    if allow_reconstruction:
+        if (
+            eligible
+            and sr >= 32000
+            and all(
+                r.bandwidth_shape == "steep_lowpass"
+                and r.band_limited_confidence.conservative > 0.65
+                for r in reports
+            )
+        ):
+            from hawavoclean.restoration.neural_bwe import probe_neural_bwe_runtime
+
+            ready, _ = probe_neural_bwe_runtime()
+            if ready:
+                routes = routes[:1] + ["restore_source"]
+                reconstruction_reason = "Optional source reconstruction was compared separately."
+            else:
+                reconstruction_reason = "Optional source reconstruction is unavailable."
+        else:
+            reconstruction_reason = (
+                "Reconstruction was not needed or safe for this recording and source rate."
+            )
+    candidates: list[dict[str, Any]] = []
+    selected = "preserve"
+    provenance: dict[str, Any] = {
+        "core_id": None,
+        "provider": "none",
+        "algorithm": "unchanged_source",
+    }
+    finishing: dict[str, Any] = {}
+    final_measure = source_measure
+    result_path = reference_path
+    if routes:
+        phase("comparing")
+        preview = audio[:, context_start:context_end]
+        preview_gains = gains[:, context_start:context_end]
+        preview_source = output_directory / "preview.wav"
+        _wav(preview_source, preview, sr)
+        np.save(output_directory / "preview-gains.npy", preview_gains)
+        ranked = []
+        for route in routes:
+            check()
+            try:
+                evidence = _run_candidate(
+                    preview_source,
+                    output_directory / f"preview-{route}.wav",
+                    plan_path,
+                    route,
+                    output_directory / "preview-gains.npy",
+                    preview=True,
+                    deadline=min(
+                        deadline - 12,
+                        time.monotonic() + max(5, (deadline - time.monotonic() - 25) / len(routes)),
+                    ),
+                    check_cancel=check,
+                )
+                value = _candidate_value(evidence)
+                if manual and evidence["passed"]:
+                    value = 0.02
+                if route == "delivery" and evidence["passed"]:
+                    # Explicit delivery/level request has a measured purpose distinct from MOS.
+                    value = 0.01
+                candidates.append(
+                    {
+                        "candidate": route,
+                        "reason": evidence["reason"]
+                        if not evidence["passed"]
+                        else (
+                            "Preview met the experimental preference and technical checks."
+                            if value is not None
+                            else "No clear multi-axis quality improvement was measured."
+                        ),
+                        "accepted": value is not None,
+                        "evidence": evidence,
+                    }
+                )
+                if value is not None:
+                    ranked.append((value, route))
+            except (RuntimeError, ValueError, TimeoutError) as exc:
+                candidates.append(
+                    {"candidate": route, "reason": type(exc).__name__, "accepted": False}
+                )
+        for _, route in sorted(ranked, reverse=True):
+            phase("processing")
+            entry = next(item for item in candidates if item["candidate"] == route)
+            try:
+                destination = output_directory / f"final-{route}.wav"
+                evidence = _run_candidate(
+                    reference_path,
+                    destination,
+                    plan_path,
+                    route,
+                    gains_path,
+                    preview=False,
+                    deadline=deadline - 8,
+                    check_cancel=check,
+                )
+                entry["final_evidence"] = evidence
+                phase("checking")
+                if not evidence["passed"]:
+                    entry["reason"] = "Full recording rejected: " + evidence["reason"]
+                    continue
+                # Re-open/recheck exact final bytes and dimensions in the broker as well.
+                final_audio, final_sr = _read(destination)
+                physical = _measure(final_audio, final_sr)
+                if (
+                    final_sr != sr
+                    or not _valid(final_audio, audio.shape)
+                    or physical["true_peak_dbtp"] is None
+                    or physical["true_peak_dbtp"] > -0.99
+                ):
+                    entry["reason"] = (
+                        "Full recording rejected: final structure, samples or peaks changed."
+                    )
+                    continue
+                before_lufs, after_lufs = source_measure["lufs"], physical["lufs"]
+                if before_lufs is not None and after_lufs is not None and before_lufs > -65:
+                    difference = after_lufs - before_lufs - static_gain_db
+                    if not -6.0 <= difference <= 4.0:
+                        entry["reason"] = (
+                            "Full recording rejected: source-relative loudness exceeded the budget."
+                        )
+                        continue
+                if evidence["output_sha256"] != hash_file(destination):
+                    entry["reason"] = (
+                        "Full recording rejected: encoded output no longer matched its evidence."
+                    )
+                    continue
+                result_path = output_directory / "result.wav"
+                os.replace(destination, result_path)
+                selected, provenance, final_measure = route, evidence["provenance"], physical
+                finishing = evidence.get("finishing", {})
+                break
+            except (RuntimeError, ValueError, TimeoutError) as exc:
+                entry["reason"] = "Full recording could not be verified: " + type(exc).__name__
+                continue
+    phase("checking")
+    if selected == "preserve":
+        # A fallback has its OWN identity/structure check. It is not normalized
+        # to satisfy the processed-master peak ceiling.
+        recovered, recovered_sr = _read(reference_path)
+        if recovered_sr != sr or not np.array_equal(recovered, audio):
+            raise ValueError("Original preservation could not be verified.")
+        preserve_reason = preserve_reason or (
+            "The requested cleanup or delivery did not pass final checks; original preserved."
+            if manual
+            else "No sufficiently clear, guarded automatic improvement was established; original preserved."
+        )
+    reconstruction_applied = selected == "restore_source"
+    outcome = "preserved_original" if selected == "preserve" else "processed"
+    treatments = (
+        [
+            {
+                "kind": selected,
+                "status": "applied",
+                "reason": "Selected after measured preview and final-output checks.",
+            }
+        ]
+        if selected != "preserve"
+        else [{"kind": "preserve", "status": "applied", "reason": preserve_reason}]
+    )
+    if selected != "preserve" and plan["level_rider"]:
+        treatments.append(
+            {
+                "kind": "level",
+                "status": "applied",
+                "reason": "Bounded source-derived speech gain riding.",
+            }
+        )
+    for kind, reason in (
+        ("dc", "Measured DC offset corrected."),
+        ("hum", "Measured electrical hum reduced with narrow filters."),
+        ("clicks", "Detected isolated transient clicks repaired."),
+    ):
+        if finishing.get(kind):
+            treatments.append({"kind": kind, "status": "applied", "reason": reason})
+    if any(item["deess"] for item in stages):
+        treatments.append(
+            {
+                "kind": "deess",
+                "status": "skipped",
+                "reason": "Automatic de-essing awaits a qualified fixed preview/full-file envelope.",
+            }
+        )
+    for reason in sorted(
+        {item["click_reason"] for item in stages if item["click_candidates"] and not item["clicks"]}
+    ):
+        treatments.append({"kind": "clicks", "status": "skipped", "reason": reason})
+    limitations = [
+        CHECK_LIMITATION,
+        "A bounded representative excerpt can miss changing conditions elsewhere in the recording.",
+    ]
+    if selected != "preserve" and delivery == "podcast":
+        treatments.append(
+            {
+                "kind": "delivery",
+                "status": "applied",
+                "reason": "Podcast level adjustment used fixed gain and bounded peak limiting.",
+            }
+        )
+        target = -19.0 if audio.shape[0] == 1 else -16.0
+        final_lufs = final_measure["lufs"]
+        finishing["target_lufs"] = target
+        finishing["target_constrained"] = final_lufs is None or abs(final_lufs - target) > 1.0
+        if finishing["target_constrained"]:
+            limitations.append(
+                "The Podcast loudness target was not fully reached within the conservative gain and peak limits."
+            )
+    findings = [
+        {
+            "kind": "clipping",
+            "evidence": "measured",
+            "summary": "Clipping detected."
+            if any(r.clipping_fraction > 0 for r in reports)
+            else "No clipped samples measured.",
+        }
+    ]
+    if any(r.reverberation_risk.value > 0.5 for r in reports):
+        findings.append(
+            {
+                "kind": "echo",
+                "evidence": "heuristic",
+                "summary": "Possible room echo was considered; the estimate is uncertain.",
+            }
+        )
+    if any(r.noise_risk.value > 0.15 for r in reports):
+        findings.append(
+            {
+                "kind": "noise",
+                "evidence": "heuristic",
+                "summary": "Possible background noise was considered.",
+            }
+        )
+    summary = {
+        "version": 1,
+        "policyRevision": "manual-clean-v1" if manual else POLICY,
+        "policy_revision": "manual-clean-v1" if manual else POLICY,
+        "qualification": "experimental",
+        "sourceDigest": source_digest,
+        "selector_maturity": "experimental",
+        "canonicalDigest": hash_file(reference_path),
+        "mode": "manual" if manual else "auto",
+        "outcome": outcome,
+        "selectedOutcome": outcome,
+        "selectedCandidate": selected,
+        "message": preserve_reason
+        if selected == "preserve"
+        else "Compared suitable treatments and checked the final result. Listen before exporting.",
+        "declinedCandidates": [
+            {"candidate": entry["candidate"], "reason": entry["reason"]}
+            for entry in candidates
+            if entry["candidate"] != selected
+        ],
+        "findings": findings,
+        "treatments": treatments,
+        "provenance": provenance,
+        "finishing": finishing,
+        "reconstruction": {
+            "allowed": allow_reconstruction,
+            "applied": reconstruction_applied,
+            "reason": "Optional experimental source reconstruction applied."
+            if reconstruction_applied
+            else reconstruction_reason,
+        },
+        "checks": {
+            "validAudio": True,
+            "timelineMatch": True,
+            "withinOutputBounds": True,
+            "finalEncodedOutputVerified": True,
+            "originalIdentityVerified": selected == "preserve",
+        },
+        "measurements": {"original": source_measure, "result": final_measure},
+        "listen_match": _listening_match(source_measure, final_measure),
+        "limitations": limitations,
+        "planDigest": plan["plan_sha256"],
+        "decisionEvidence": [
+            {
+                "candidate": entry["candidate"],
+                "accepted": entry["accepted"],
+                "scorer": entry.get("evidence", {}).get("quality", {}).get("backend")
+                if entry.get("evidence", {}).get("quality")
+                else None,
+                "technical_checks_passed": bool(entry.get("evidence", {}).get("passed")),
+                "provenance": entry.get("evidence", {}).get("provenance"),
+                "timings": entry.get("evidence", {}).get("timings"),
+                "artifact_sha256": entry.get("evidence", {}).get("output_sha256"),
+                "full_render": {
+                    "technical_checks_passed": bool(entry["final_evidence"].get("passed")),
+                    "provenance": entry["final_evidence"].get("provenance"),
+                    "timings": entry["final_evidence"].get("timings"),
+                    "artifact_sha256": entry["final_evidence"].get("output_sha256"),
+                }
+                if entry.get("final_evidence")
+                else None,
+            }
+            for entry in candidates
+        ],
+    }
+    summary["metrics"] = summary["measurements"]
+    if hash_file(source) != source_digest:
+        raise ValueError("The original recording changed during processing.")
+    _json(output_directory / "summary.json", summary)
+    manifest = {
+        "version": 1,
+        "outcome": outcome,
+        "reference": "reference.wav",
+        "result": result_path.name,
+        "summary": "summary.json",
+        "sample_rate": sr,
+        "frames": audio.shape[-1],
+        "channels": audio.shape[0],
+        "reconstruction_applied": reconstruction_applied,
+    }
+    _json(output_directory / "manifest.json", manifest)
+    # Intermediates are never published. Keep only the bounded user artifacts/evidence.
+    for path in output_directory.iterdir():
+        if (
+            path.name
+            not in {
+                "reference.wav",
+                result_path.name,
+                "summary.json",
+                "manifest.json",
+                "phase.json",
+            }
+            and path.is_file()
+        ):
+            path.unlink()
+    check()
+    return manifest
+
+
+def runtime_capabilities() -> dict[str, Any]:
+    """Model-cold readiness; no downloads, model construction or cloud probe."""
+    from hawavoclean.paths import ffmpeg_bin_path, ffprobe_bin_path
+
+    try:
+        tools = (ffmpeg_bin_path(), ffprobe_bin_path())
+        dependencies_ready = all(
+            binary is not None and Path(binary).is_file() and os.access(binary, os.X_OK)
+            for binary in tools
+        )
+    except Exception:
+        dependencies_ready = False
+    if not dependencies_ready:
+        reason = "Audio decoding tools are unavailable in the private worker."
+        return {
+            "version": 1,
+            "policy": POLICY,
+            "auto": {"available": False, "reason": reason, "maturity": "experimental"},
+            "reconstruction": {"available": False, "reason": reason, "maturity": "experimental"},
+            "cloud_ai": False,
+        }
+
+    from hawavoclean.natural_contract import load_natural_route_contract
+    from hawavoclean.restoration.neural_bwe import probe_neural_bwe_runtime
+
+    try:
+        load_natural_route_contract("production", activate_runtime_config=False)
+        available, reason = (
+            True,
+            "Private measured cleanup is available; automatic choices remain experimental.",
+        )
+    except Exception:
+        available, reason = False, "The private cleanup runtime is unavailable."
+    try:
+        reconstruction_available, reconstruction_reason = probe_neural_bwe_runtime()
+    except Exception:
+        reconstruction_available, reconstruction_reason = (
+            False,
+            "Optional source reconstruction is unavailable.",
+        )
+    return {
+        "version": 1,
+        "policy": POLICY,
+        "auto": {"available": available, "reason": reason, "maturity": "experimental"},
+        "reconstruction": {
+            "available": bool(reconstruction_available),
+            "reason": str(reconstruction_reason),
+            "maturity": "experimental",
+        },
+        "cloud_ai": False,
+    }
+
+
+def _manual_plan(instruction: str) -> dict[str, Any]:
+    if not isinstance(instruction, str) or not 1 <= len(instruction.strip()) <= 2000:
+        raise ValueError("Use a cleanup instruction between 1 and 2000 characters.")
+    import re
+
+    from hawavoclean.assistant import AudioPlanRequest, plan_audio
+
+    normalized = re.fullmatch(
+        r"\s*(?:please\s+)?(?P<verb>clean|reduce|remove)\s+(?:the\s+)?"
+        r"(?:background\s+)?(?:noise|hiss)(?:\s+(?P<gentle>gently|lightly))?"
+        r"(?P<natural>\s+(?:and\s+keep|while\s+keeping)\s+(?:the\s+)?voice\s+natural)?"
+        r"[.!]?\s*",
+        instruction,
+        re.IGNORECASE,
+    )
+    if normalized and (normalized["verb"].lower() == "reduce" or normalized["natural"]):
+        instruction = (
+            "Clean noise gently" if normalized["gentle"] or normalized["natural"] else "Clean noise"
+        )
+    os.environ["HAWAVOCLEAN_CHAT_PROVIDER"] = "rules"
+    plan = plan_audio(AudioPlanRequest(message=instruction, allow_cloud_text=False))
+    if (
+        plan.operation != "clean"
+        or plan.needs_clarification
+        or plan.cleanup_profile not in ("production", "studio")
+    ):
+        raise ValueError("Manual mode supports basic noise cleanup and strength only.")
+    if any(
+        getattr(plan, key) is not None
+        for key in (
+            "time_range",
+            "hpf_enabled",
+            "hpf_cutoff_hz",
+            "pro_repair",
+            "ambience_floor_db",
+            "delivery_preset",
+            "stereo_mode",
+        )
+    ):
+        raise ValueError("This manual request needs unsupported processing options.")
+    if plan.cleanup_profile != "production" and plan.strength != 1:
+        raise ValueError(
+            "Neural cleanup runs at its guarded strength; choose gentle Production for strength control."
+        )
+    return {"profile": plan.cleanup_profile, "strength": plan.strength}
+
+
+def _single_audio_stream(source: Path) -> None:
+    from hawavoclean.paths import ffprobe_bin_path
+
+    ffprobe = ffprobe_bin_path()
+    if not ffprobe:
+        if sf.info(source).format not in ("WAV", "WAVEX"):
+            raise ValueError("Audio container probing is unavailable.")
+        return
+    response = subprocess.run(
+        [
+            ffprobe,
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "stream=index",
+            "-of",
+            "csv=p=0",
+            str(source),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    if len(response.stdout.splitlines()) != 1:
+        raise ValueError("Choose a recording with exactly one audio stream.")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", type=Path, required=True)
+    parser.add_argument("--output-directory", type=Path)
+    parser.add_argument("--delivery", choices=["natural", "podcast"], default="natural")
+    parser.add_argument("--allow-reconstruction", action="store_true")
+    parser.add_argument("--manual-instruction")
+    parser.add_argument("--timeout-seconds", type=float, default=300)
+    parser.add_argument("--render-candidate", choices=[*ROUTES, "restore_source", "delivery"])
+    parser.add_argument("--candidate-output", type=Path)
+    parser.add_argument("--candidate-plan", type=Path)
+    parser.add_argument("--candidate-gains", type=Path)
+    parser.add_argument("--preview", action="store_true")
+    args = parser.parse_args()
+    os.environ.update(
+        {
+            key: value
+            for key, value in _offline().items()
+            if key
+            in (
+                "HF_HUB_OFFLINE",
+                "TRANSFORMERS_OFFLINE",
+                "OLLAMA_NO_CLOUD",
+                "HAWAVOCLEAN_CHAT_PROVIDER",
+            )
+        }
+    )
+
+    def terminate(_signal: int, _frame: Any) -> None:
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, terminate)
+    if args.render_candidate:
+        if not all((args.candidate_output, args.candidate_plan, args.candidate_gains)):
+            parser.error("Candidate artifacts and plan are required.")
+        _child(
+            args.source,
+            args.candidate_output,
+            args.candidate_plan,
+            args.render_candidate,
+            args.candidate_gains,
+            preview=args.preview,
+        )
+    else:
+        if args.output_directory is None:
+            parser.error("--output-directory is required.")
+        run_auto_clean(
+            args.source,
+            args.output_directory,
+            delivery=args.delivery,
+            allow_reconstruction=args.allow_reconstruction,
+            manual_instruction=args.manual_instruction,
+            timeout_s=args.timeout_seconds,
+        )
+
+
+if __name__ == "__main__":
+    main()

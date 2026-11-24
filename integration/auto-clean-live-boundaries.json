@@ -1,0 +1,10 @@
+{
+  "date": "2026-11-24",
+  "checks": {
+    "audio_prototype_claim_anonymous_refused": true,
+    "audio_auto_capabilities_anonymous_refused": true,
+    "anonymous_private_jobs_unavailable": true,
+    "anonymous_generated_read_refused": true
+  },
+  "cloud_ai": false
+}

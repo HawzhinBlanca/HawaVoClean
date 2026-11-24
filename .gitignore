@@ -49,3 +49,6 @@ scratch/
 models/*-candidate/
 
 
+
+# Isolated website prototype checkout
+.integration/

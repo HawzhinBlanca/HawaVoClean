@@ -1,0 +1,25 @@
+{
+  "date": "2026-11-24",
+  "case": "live automatic Flute09",
+  "source_bytes": 3089235,
+  "download_bytes": 3089235,
+  "exact_original_download": true,
+  "download_sha256": "73fdacaf824651107864dcdafeabee4770de065ab34a94eba66eed8ef1508c0f",
+  "cloud_ai": false,
+  "reconstruction_applied": false,
+  "outcome": "preserved_original",
+  "audio": {
+    "sample_rate": 48000,
+    "frames": 4541440,
+    "channels": 1
+  },
+  "policy": "speech-preserve-v1",
+  "checks": {
+    "finalEncodedOutputVerified": true,
+    "originalIdentityVerified": true,
+    "timelineMatch": true,
+    "validAudio": true,
+    "withinOutputBounds": true
+  },
+  "reference_sha256": "e0deb4fd92ea0469778370e4318c1099c92225a266222da6dcf8135db150c5c0"
+}
