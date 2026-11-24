@@ -39,6 +39,8 @@ _IMPLEMENTATION_FILES = (
     "src/hawavoclean/separation/runtime.py",
     "src/hawavoclean/separation/worker.py",
     "src/hawavoclean/website_edit.py",
+    "src/hawavoclean/auto_clean.py",
+    "src/hawavoclean/auto_strategy.py",
     ".local-ai/audioghost-ai/backend/workers/__init__.py",
     ".local-ai/audioghost-ai/backend/workers/compat.py",
     ".local-ai/audioghost-ai/backend/workers/sam_lite.py",

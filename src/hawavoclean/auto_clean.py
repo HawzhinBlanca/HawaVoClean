@@ -28,6 +28,14 @@ from hawavoclean.audio.decode import iter_decode_audio
 from hawavoclean.audio.probe import probe_audio
 from hawavoclean.audio.resample import resample_audio
 from hawavoclean.audio.types import AudioBuffer
+from hawavoclean.auto_strategy import (
+    STRATEGY_REVISION,
+    aggregate_window_evidence,
+    prefer_denoiser_comparison,
+    quality_regression,
+    select_comparison_windows,
+    verification_windows,
+)
 from hawavoclean.finishing.dynamics import apply_dialogue_leveler
 from hawavoclean.finishing.limiter import apply_lookahead_limiter
 from hawavoclean.finishing.loudness import measure_loudness_and_peaks
@@ -45,6 +53,15 @@ CHECK_LIMITATION = (
     "Automatic acoustic and quality estimates are experimental. "
     "Technical checks do not prove every word or speaker trait was preserved."
 )
+TREATMENT_NAMES = {
+    "studio": "Speech noise reduction",
+    "studio_pro": "Speech noise reduction",
+    "production": "Gentle noise reduction",
+    "dereverb": "Room echo reduction",
+    "lowband": "Low-band speech cleanup",
+    "delivery": "Listening level adjustment",
+    "restore_source": "Optional source reconstruction",
+}
 
 
 def _offline() -> dict[str, str]:
@@ -215,12 +232,51 @@ def _core(
     if "device" in inspect.signature(registration.enhancer_class).parameters:
         kwargs["device"] = contract.provider
     enhancer = registration.enhancer_class(**kwargs)
-    working = resample_audio(audio, sr, 48000)
-    channels = [enhancer.enhance(channel, 48000).waveform for channel in working]
+    working = audio if route == "studio" else resample_audio(audio, sr, 48000)
+    channels = []
+    unit_count = 0
+    for channel_index, channel in enumerate(working):
+        if route == "studio":
+            # The owner-preferred native Studio route uses contextual speech
+            # units. Feeding a whole take through DFN3 at once changes its
+            # recurrent adaptation and is not the same rendering strategy.
+            rendered = channel.copy()
+            units = plan["studio_units"][channel_index]
+            origin = int(plan.get("render_origin", 0))
+            for unit in units:
+                if not unit["is_speech"]:
+                    continue
+                context_start = unit["context_start_sample"] - origin
+                context_end = unit["context_end_sample"] - origin
+                # Preview inputs contain the complete original context of
+                # every source unit that contributes to their scored passage.
+                # Partial neighboring units lie outside that scored passage.
+                if context_start < 0 or context_end > len(channel):
+                    continue
+                context = channel[context_start:context_end]
+                model_input = resample_audio(context, sr, 48000)
+                enhanced = enhancer.enhance(model_input, 48000)
+                if enhanced.sample_rate != 48000 or enhanced.waveform.shape != model_input.shape:
+                    raise ValueError("Speech core changed the contextual source timeline.")
+                native = resample_audio(enhanced.waveform, 48000, sr, len(context))
+                start = unit["start_sample"] - unit["context_start_sample"]
+                rendered[unit["start_sample"] - origin : unit["end_sample"] - origin] = native[
+                    start : start + unit["end_sample"] - unit["start_sample"]
+                ]
+                unit_count += 1
+            channels.append(rendered)
+        else:
+            enhanced = enhancer.enhance(channel, 48000)
+            if enhanced.sample_rate != 48000 or enhanced.waveform.shape != channel.shape:
+                raise ValueError("Enhancement core changed the source timeline.")
+            channels.append(enhanced.waveform)
+    if route == "studio" and unit_count == 0:
+        raise ValueError("No reliable speech unit was rendered; neural cleanup was not applied.")
     result = np.stack(channels)
     if not np.isfinite(result).all():
         raise ValueError("Enhancement returned invalid samples.")
-    result = resample_audio(result, 48000, sr, audio.shape[-1])
+    if route != "studio":
+        result = resample_audio(result, 48000, sr, audio.shape[-1])
     if route == "production":
         # The phase-coherent Wiener route permits conservative source blending.
         strength = float(plan.get("strength", 0.6))
@@ -231,6 +287,13 @@ def _core(
         "lock_sha256": contract.core_lock_sha256,
         "contract_sha256": contract.manifest_sha256,
         "config_sha256": contract.config.compute_hash(),
+        "rendering": {
+            "method": "contextual_speech_units" if route == "studio" else "native_core",
+            "speech_units": unit_count if route == "studio" else None,
+            "context_seconds": contract.config.segmentation.context_duration_s
+            if route == "studio"
+            else None,
+        },
     }
 
 
@@ -323,11 +386,23 @@ def _analysis_copy(
 
 
 def _child(
-    source: Path, output: Path, plan_path: Path, route: str, gains_path: Path, *, preview: bool
+    source: Path,
+    output: Path,
+    plan_path: Path,
+    route: str,
+    gains_path: Path,
+    *,
+    preview: bool,
+    preview_index: int = 0,
 ) -> None:
     started = time.monotonic()
     audio, sr = _read(source)
     plan = json.loads(plan_path.read_text())
+    window = plan
+    if preview and "comparison_windows" in plan:
+        if not 0 <= preview_index < len(plan["comparison_windows"]):
+            raise ValueError("Unknown immutable comparison window.")
+        window = plan["comparison_windows"][preview_index]
     gains = np.load(gains_path, allow_pickle=False)
     if gains.shape != audio.shape:
         raise ValueError("Fixed gain plan does not match source timeline.")
@@ -337,19 +412,30 @@ def _child(
         ("preview_pcm_sha256" if preview else "source_pcm_sha256", source_digest),
         ("preview_rider_sha256" if preview else "source_rider_sha256", rider_digest),
     ):
-        if plan.get(key) is not None and plan[key] != actual:
+        expected = window.get(key) if preview else plan.get(key)
+        if expected is not None and expected != actual:
             raise ValueError("Candidate input changed after its immutable plan was frozen.")
     if plan.get("sample_rate", sr) != sr or len(plan["channel_stages"]) != audio.shape[0]:
         raise ValueError("Candidate input changed the source sample rate or channel layout.")
     if not preview:
         _json(output.parent / "phase.json", {"phase": "processing"})
-    rendered, provenance = _core(audio, sr, route, plan)
+    rendered, provenance = _core(
+        audio,
+        sr,
+        route,
+        {**plan, "render_origin": window.get("preview_context_start", 0) if preview else 0},
+    )
     core_finished = time.monotonic()
     if not preview:
         _json(output.parent / "phase.json", {"phase": "balancing"})
     analysis_gains = np.ones_like(audio)
     rendered, finishing = _finish(
-        rendered, sr, plan, gains, preview=preview, gain_output=analysis_gains
+        rendered,
+        sr,
+        {**plan, "preview_context_start": window.get("preview_context_start", 0)},
+        gains,
+        preview=preview,
+        gain_output=analysis_gains,
     )
     finishing_finished = time.monotonic()
     _wav(output, rendered, sr, "FLOAT" if preview else "PCM_24")
@@ -358,7 +444,12 @@ def _child(
     if not preview:
         _json(output.parent / "phase.json", {"phase": "checking"})
     analysis_final = _analysis_copy(final, analysis_gains, audio.shape)
-    passed, reason = _guard(audio, analysis_final, final_sr, route, plan["cutoff_hz"])
+    guard_audio, guard_final = audio, analysis_final
+    if preview:
+        start = window.get("preview_score_start", 0)
+        end = window.get("preview_score_end", audio.shape[-1])
+        guard_audio, guard_final = audio[:, start:end], analysis_final[:, start:end]
+    passed, reason = _guard(guard_audio, guard_final, final_sr, route, plan["cutoff_hz"])
     physical = _measure(final, final_sr)
     peak = physical["true_peak_dbtp"]
     if final_sr != sr:
@@ -370,13 +461,33 @@ def _child(
     # ranking rather than splice unrelated audio through the model state.
     scored_audio, scored_final = audio, final
     if preview:
-        start = plan.get("preview_score_start", 0)
-        end = plan.get("preview_score_end", audio.shape[-1])
+        start = window.get("preview_score_start", 0)
+        end = window.get("preview_score_end", audio.shape[-1])
         scored_audio, scored_final = audio[:, start:end], final[:, start:end]
     candidate_quality = (
         _quality(_matched(scored_final, scored_audio), sr) if preview and passed else None
     )
     baseline_quality = _quality(scored_audio, sr) if preview else None
+    final_windows = []
+    if not preview and passed:
+        for bounds in plan.get("verification_windows", []):
+            start, end = bounds["score_start"], bounds["score_end"]
+            before, after = audio[:, start:end], final[:, start:end]
+            local_pass, local_reason = _guard(
+                before, analysis_final[:, start:end], sr, route, plan["cutoff_hz"]
+            )
+            final_windows.append(
+                {
+                    "score_start": start,
+                    "score_end": end,
+                    "passed": local_pass,
+                    "reason": local_reason,
+                    "quality": _quality(_matched(after, before), sr) if local_pass else None,
+                    "baseline_quality": _quality(before, sr),
+                }
+            )
+        if final_windows and not all(item["passed"] for item in final_windows):
+            passed, reason = False, "A full-output comparison window failed technical checks."
     _json(
         output.with_suffix(".json"),
         {
@@ -387,6 +498,7 @@ def _child(
             "measurements": physical,
             "quality": candidate_quality,
             "baseline_quality": baseline_quality,
+            "final_windows": final_windows,
             "output_sha256": hash_file(output),
             "input_pcm_sha256": source_digest,
             "source_rider_sha256": rider_digest,
@@ -410,6 +522,7 @@ def _run_candidate(
     preview: bool,
     deadline: float,
     check_cancel: Callable[[], None],
+    preview_index: int = 0,
 ) -> dict[str, Any]:
     command = [
         sys.executable,
@@ -427,7 +540,7 @@ def _run_candidate(
         str(gains),
     ]
     if preview:
-        command.append("--preview")
+        command.extend(["--preview", "--preview-index", str(preview_index)])
     process = subprocess.Popen(
         command, env=_offline(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
     )
@@ -484,7 +597,9 @@ def _shortlist(reports: list[StreamingAcousticReport], plan: dict[str, Any]) -> 
     if lowband:
         return ["lowband", "production"]
     if reverb > 0.50:
-        return ["dereverb", "production"]
+        # A slow energy decay is weak evidence, not a diagnosis. Compare
+        # genuine speech denoising too; it must not be excluded by this proxy.
+        return ["studio", "dereverb"]
     if noise > 0.45:
         return ["studio", "studio_pro"]
     if noise > 0.15 or any(
@@ -500,6 +615,15 @@ def _candidate_value(evidence: dict[str, Any]) -> float | None:
     if not evidence.get("passed") or not evidence.get("quality"):
         return None
     after, before = evidence["quality"], evidence["baseline_quality"]
+    windows = evidence.get("windows", [evidence])
+    if any(
+        not item.get("passed")
+        or not item.get("quality")
+        or not item.get("baseline_quality")
+        or quality_regression(item["quality"], item["baseline_quality"])
+        for item in windows
+    ):
+        return None
     if after["backend"] not in ("nisqa_v2", "dnsmos") or before["backend"] != after["backend"]:
         return None
     if (
@@ -718,29 +842,67 @@ def run_auto_clean(
     }
     if manual:
         plan["strength"] = manual["strength"]
-    from hawavoclean.smart_safe.preview import _select_representative_windows
+    from hawavoclean.config import load_config
+    from hawavoclean.paths import profile_config_path
+    from hawavoclean.segmentation.utterances import build_speech_units
 
-    energetic = audio[int(np.argmax(np.mean(audio.astype(np.float64) ** 2, axis=1)))]
-    windows, _ = _select_representative_windows(energetic, sr, min(len(energetic), 10 * sr))
-    peak_start, peak_end = max(
-        windows, key=lambda bounds: float(np.mean(energetic[bounds[0] : bounds[1]] ** 2))
-    )
-    score_frames = min(audio.shape[-1], sr * 10)
-    score_start = max(
-        0, min(audio.shape[-1] - score_frames, (peak_start + peak_end - score_frames) // 2)
-    )
-    score_end = score_start + score_frames
-    context_start, context_end = (
-        max(0, score_start - sr // 2),
-        min(audio.shape[-1], score_end + sr // 2),
-    )
+    segmentation = load_config(
+        profile_config_path("studio"), is_production=False, activate=False
+    ).segmentation
+    studio_units = [
+        [
+            {
+                key: getattr(unit, key)
+                for key in (
+                    "start_sample",
+                    "end_sample",
+                    "context_start_sample",
+                    "context_end_sample",
+                    "is_speech",
+                )
+            }
+            for unit in build_speech_units(
+                channel, sr, index, segmentation, retain_speech_mask=False
+            )
+        ]
+        for index, channel in enumerate(audio)
+    ]
     plan.update(
-        preview_context_start=context_start,
-        preview_context_end=context_end,
-        preview_score_start=score_start - context_start,
-        preview_score_end=score_end - context_start,
-        preview_pcm_sha256=hash_bytes(audio[:, context_start:context_end].tobytes()),
-        preview_rider_sha256=hash_bytes(gains[:, context_start:context_end].tobytes()),
+        studio_units=studio_units,
+        segmentation_sha256=hash_json_canonical(segmentation.model_dump()),
+    )
+    comparison_windows = []
+    for score_start, score_end in select_comparison_windows(audio, sr):
+        context_start = max(0, score_start - sr // 2)
+        context_end = min(audio.shape[-1], score_end + sr // 2)
+        for units in studio_units:
+            for unit in units:
+                if (
+                    unit["is_speech"]
+                    and unit["start_sample"] < score_end
+                    and unit["end_sample"] > score_start
+                ):
+                    context_start = min(context_start, unit["context_start_sample"])
+                    context_end = max(context_end, unit["context_end_sample"])
+        comparison_windows.append(
+            {
+                "score_start": score_start,
+                "score_end": score_end,
+                "preview_context_start": context_start,
+                "preview_context_end": context_end,
+                "preview_score_start": score_start - context_start,
+                "preview_score_end": score_end - context_start,
+                "preview_pcm_sha256": hash_bytes(audio[:, context_start:context_end].tobytes()),
+                "preview_rider_sha256": hash_bytes(gains[:, context_start:context_end].tobytes()),
+            }
+        )
+    plan.update(
+        strategy_revision=STRATEGY_REVISION,
+        comparison_windows=comparison_windows,
+        verification_windows=[
+            {"score_start": start, "score_end": end}
+            for start, end in verification_windows(audio.shape[-1], sr)
+        ],
     )
     plan["plan_sha256"] = hash_json_canonical(plan)
     plan_path, gains_path = output_directory / "plan.json", output_directory / "gains.npy"
@@ -783,28 +945,55 @@ def run_auto_clean(
     result_path = reference_path
     if routes:
         phase("comparing")
-        preview = audio[:, context_start:context_end]
-        preview_gains = gains[:, context_start:context_end]
-        preview_source = output_directory / "preview.wav"
-        _wav(preview_source, preview, sr)
-        np.save(output_directory / "preview-gains.npy", preview_gains)
+        preview_sources = []
+        for index, window in enumerate(comparison_windows):
+            start, end = window["preview_context_start"], window["preview_context_end"]
+            preview_source = output_directory / f"preview-{index}.wav"
+            preview_gain_path = output_directory / f"preview-gains-{index}.npy"
+            _wav(preview_source, audio[:, start:end], sr)
+            np.save(preview_gain_path, gains[:, start:end], allow_pickle=False)
+            preview_sources.append((preview_source, preview_gain_path))
         ranked = []
         for route in routes:
             check()
-            try:
-                evidence = _run_candidate(
-                    preview_source,
-                    output_directory / f"preview-{route}.wav",
-                    plan_path,
-                    route,
-                    output_directory / "preview-gains.npy",
-                    preview=True,
-                    deadline=min(
-                        deadline - 12,
-                        time.monotonic() + max(5, (deadline - time.monotonic() - 25) / len(routes)),
-                    ),
-                    check_cancel=check,
+            selection_reason = "Shortlisted from the source acoustic evidence."
+            if (
+                route == "dereverb"
+                and candidates
+                and prefer_denoiser_comparison(candidates[0].get("evidence", {}))
+            ):
+                route = "studio_pro"
+                selection_reason = (
+                    "Source noise predictions justified comparing two speech denoisers; "
+                    "the low-confidence echo proxy did not exclude that comparison."
                 )
+            try:
+                route_deadline = min(
+                    deadline - 25,
+                    time.monotonic() + max(5, (deadline - time.monotonic() - 40) / len(routes)),
+                )
+                window_evidence = []
+                for index, (preview_source, preview_gain_path) in enumerate(preview_sources):
+                    check()
+                    item = _run_candidate(
+                        preview_source,
+                        output_directory / f"preview-{route}-{index}.wav",
+                        plan_path,
+                        route,
+                        preview_gain_path,
+                        preview=True,
+                        preview_index=index,
+                        deadline=route_deadline,
+                        check_cancel=check,
+                    )
+                    item.update(
+                        score_start=comparison_windows[index]["score_start"],
+                        score_end=comparison_windows[index]["score_end"],
+                    )
+                    window_evidence.append(item)
+                    if not item["passed"]:
+                        break
+                evidence = aggregate_window_evidence(window_evidence)
                 value = _candidate_value(evidence)
                 if manual and evidence["passed"]:
                     value = 0.02
@@ -823,6 +1012,7 @@ def run_auto_clean(
                         ),
                         "accepted": value is not None,
                         "evidence": evidence,
+                        "selection_reason": selection_reason,
                     }
                 )
                 if value is not None:
@@ -851,6 +1041,23 @@ def run_auto_clean(
                 if not evidence["passed"]:
                     entry["reason"] = "Full recording rejected: " + evidence["reason"]
                     continue
+                full_windows = evidence.get("final_windows", [])
+                expected_bounds = [
+                    (w["score_start"], w["score_end"]) for w in plan["verification_windows"]
+                ]
+                actual_bounds = [(w.get("score_start"), w.get("score_end")) for w in full_windows]
+                if actual_bounds != expected_bounds:
+                    entry["reason"] = (
+                        "Full recording rejected: chronological quality checks are missing."
+                    )
+                    continue
+                if not manual and route != "delivery":
+                    full_preference = aggregate_window_evidence(full_windows)
+                    if _candidate_value(full_preference) is None:
+                        entry["reason"] = (
+                            "Full recording rejected: improvement did not hold across the checked passages."
+                        )
+                        continue
                 # Re-open/recheck exact final bytes and dimensions in the broker as well.
                 final_audio, final_sr = _read(destination)
                 physical = _measure(final_audio, final_sr)
@@ -903,8 +1110,13 @@ def run_auto_clean(
         [
             {
                 "kind": selected,
+                "name": TREATMENT_NAMES[selected],
                 "status": "applied",
-                "reason": "Selected after measured preview and final-output checks.",
+                "reason": (
+                    "Applied after checking the requested treatment across the recording."
+                    if manual
+                    else "Chosen by comparing real passages, then checked again in the final recording."
+                ),
             }
         ]
         if selected != "preserve"
@@ -914,6 +1126,7 @@ def run_auto_clean(
         treatments.append(
             {
                 "kind": "level",
+                "name": "Voice level balancing",
                 "status": "applied",
                 "reason": "Bounded source-derived speech gain riding.",
             }
@@ -939,7 +1152,7 @@ def run_auto_clean(
         treatments.append({"kind": "clicks", "status": "skipped", "reason": reason})
     limitations = [
         CHECK_LIMITATION,
-        "A bounded representative excerpt can miss changing conditions elsewhere in the recording.",
+        "Bounded chronological comparisons can miss conditions between the checked passages.",
     ]
     if selected != "preserve" and delivery == "podcast":
         treatments.append(
@@ -982,6 +1195,27 @@ def run_auto_clean(
                 "summary": "Possible background noise was considered.",
             }
         )
+    compared = [entry["candidate"] for entry in candidates]
+    if compared:
+        findings.append(
+            {
+                "kind": "comparison",
+                "evidence": "measured",
+                "summary": (
+                    f"Compared {len(compared)} treatment{'s' if len(compared) != 1 else ''} "
+                    f"across {len(comparison_windows)} real passage{'s' if len(comparison_windows) != 1 else ''}."
+                ),
+            }
+        )
+    if "dereverb" in compared and selected != "dereverb":
+        treatments.append(
+            {
+                "kind": "dereverb",
+                "name": "Room echo reduction",
+                "status": "skipped",
+                "reason": "The separate echo treatment did not show a sufficiently clear, checked benefit.",
+            }
+        )
     summary = {
         "version": 1,
         "policyRevision": "manual-clean-v1" if manual else POLICY,
@@ -989,6 +1223,15 @@ def run_auto_clean(
         "qualification": "experimental",
         "sourceDigest": source_digest,
         "selector_maturity": "experimental",
+        "analysis": {
+            "strategy_revision": STRATEGY_REVISION,
+            "comparison_windows": [
+                {"start_seconds": w["score_start"] / sr, "end_seconds": w["score_end"] / sr}
+                for w in comparison_windows
+            ],
+            "full_recording_checked": selected != "preserve",
+            "selection_basis": "Speech-preserving treatment comparisons with per-passage regression checks.",
+        },
         "canonicalDigest": hash_file(reference_path),
         "mode": "manual" if manual else "auto",
         "outcome": outcome,
@@ -1027,6 +1270,7 @@ def run_auto_clean(
         "decisionEvidence": [
             {
                 "candidate": entry["candidate"],
+                "selection_reason": entry.get("selection_reason"),
                 "accepted": entry["accepted"],
                 "scorer": entry.get("evidence", {}).get("quality", {}).get("backend")
                 if entry.get("evidence", {}).get("quality")
@@ -1035,11 +1279,28 @@ def run_auto_clean(
                 "provenance": entry.get("evidence", {}).get("provenance"),
                 "timings": entry.get("evidence", {}).get("timings"),
                 "artifact_sha256": entry.get("evidence", {}).get("output_sha256"),
+                "window_checks": [
+                    {
+                        key: w.get(key)
+                        for key in (
+                            "score_start",
+                            "score_end",
+                            "passed",
+                            "reason",
+                            "quality",
+                            "baseline_quality",
+                            "output_sha256",
+                            "provenance",
+                        )
+                    }
+                    for w in entry.get("evidence", {}).get("windows", [])
+                ],
                 "full_render": {
                     "technical_checks_passed": bool(entry["final_evidence"].get("passed")),
                     "provenance": entry["final_evidence"].get("provenance"),
                     "timings": entry["final_evidence"].get("timings"),
                     "artifact_sha256": entry["final_evidence"].get("output_sha256"),
+                    "window_checks": entry["final_evidence"].get("final_windows", []),
                 }
                 if entry.get("final_evidence")
                 else None,
@@ -1240,6 +1501,7 @@ def main() -> None:
     parser.add_argument("--candidate-plan", type=Path)
     parser.add_argument("--candidate-gains", type=Path)
     parser.add_argument("--preview", action="store_true")
+    parser.add_argument("--preview-index", type=int, default=0)
     args = parser.parse_args()
     os.environ.update(
         {
@@ -1269,6 +1531,7 @@ def main() -> None:
             args.render_candidate,
             args.candidate_gains,
             preview=args.preview,
+            preview_index=args.preview_index,
         )
     else:
         if args.output_directory is None:

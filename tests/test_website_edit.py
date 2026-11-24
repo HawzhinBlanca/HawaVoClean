@@ -12,7 +12,13 @@ import soundfile as sf
 from numpy.typing import NDArray
 
 from hawavoclean import website_edit as edit
-from hawavoclean.assistant import AssistantError, AudioPlan, AudioPlanRequest, ChatMessage
+from hawavoclean.assistant import (
+    AssistantError,
+    AssistantUnavailableError,
+    AudioPlan,
+    AudioPlanRequest,
+    ChatMessage,
+)
 from hawavoclean.auto_clean import _measure, _read, run_auto_clean
 from hawavoclean.hashing import hash_file
 
@@ -343,21 +349,33 @@ def test_history_local_ai_translation_and_environment_restoration(
 
 
 @pytest.mark.parametrize(
-    "message",
+    "message, operation, target, profile",
     [
-        "keep the flute",
-        "remove traffic",
-        "clean noise",
-        "clean noise gently",
-        "i want the flute on its own",
+        ("keep the flute", "extract", "flute", None),
+        ("remove traffic", "remove", "traffic", None),
+        ("clean noise", "smart_safe", None, None),
+        ("clean noise gently", "clean", None, "production"),
+        ("i want the flute on its own", "extract", "flute", None),
     ],
 )
 def test_simple_english_rules_are_truthful_fallback(
-    monkeypatch: pytest.MonkeyPatch, message: str
+    monkeypatch: pytest.MonkeyPatch,
+    message: str,
+    operation: str,
+    target: str | None,
+    profile: str | None,
 ) -> None:
     fallback = "Local AI is unavailable; this plan uses limited common English commands."
     monkeypatch.setattr(
-        edit, "_plan", lambda _r: planned(provider="rules", fallback_reason=fallback)
+        edit,
+        "_plan",
+        lambda _r: planned(
+            provider="rules",
+            fallback_reason=fallback,
+            operation=operation,
+            target=target,
+            cleanup_profile=profile,
+        ),
     )
     plan = edit.resolve_plan(message)
     assert plan.provider == "rules"
@@ -532,6 +550,111 @@ def test_clean_passes_typed_profile_strength_without_reparsing(
     }
 
 
+def test_natural_cleanup_instruction_uses_the_real_automatic_selector(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, configured: list[str]
+) -> None:
+    assert configured == []
+    source, original = recording(tmp_path)
+    monkeypatch.setattr(
+        edit,
+        "_plan",
+        lambda _: planned(
+            operation="smart_safe",
+            target=None,
+            cleanup_profile=None,
+            strength=1,
+        ),
+    )
+    calls = []
+
+    def clean(src: Path, out: Path, **kwargs: Any) -> dict[str, Any]:
+        calls.append(kwargs)
+        assert kwargs["manual_plan"] is None and kwargs["allow_reconstruction"] is False
+        return run_auto_clean(src, out, **kwargs)
+
+    monkeypatch.setattr(edit, "run_auto_clean", clean)
+    out = tmp_path / "out"
+    manifest = edit.run_website_edit(
+        source, out, instruction="Reduce the background hiss and keep the voice natural."
+    )
+    assert len(calls) == 1 and manifest["operation"] == "clean"
+    assert np.array_equal(_read(out / "reference.wav")[0], original)
+    summary = json.loads((out / "summary.json").read_text())
+    assert summary["requested_cleanup"]["profile"] == "auto"
+    assert not summary["cloud_ai"] and not summary["reconstruction_applied"]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "analyze and clean this recording and remove guitar",
+        "reduce hiss and keep the flute natural",
+    ],
+)
+def test_automatic_wording_does_not_authorize_other_sound_operations(message: str) -> None:
+    with pytest.raises(edit.NeedsClarification):
+        edit.resolve_plan(message)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"cleanup_profile": "studio"},
+        {"strength": 0.5},
+    ],
+)
+def test_automatic_chat_cannot_smuggle_fixed_processing_controls(
+    monkeypatch: pytest.MonkeyPatch, overrides: dict[str, Any]
+) -> None:
+    monkeypatch.setattr(
+        edit,
+        "_plan",
+        lambda _: planned(
+            operation="smart_safe",
+            target=None,
+            **overrides,
+        ),
+    )
+    with pytest.raises(edit.NeedsClarification, match="chooses its own"):
+        edit.resolve_plan("auto clean this recording")
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Analyze and clean this recording.",
+        "Reduce the background hiss and keep the voice natural.",
+    ],
+)
+def test_exact_automatic_request_survives_local_chat_outage_without_cloud(
+    monkeypatch: pytest.MonkeyPatch, message: str
+) -> None:
+    def unavailable() -> Any:
+        raise AssistantUnavailableError("Local chat is unavailable")
+
+    monkeypatch.setattr(edit, "_chat_runtime_config", unavailable)
+    plan = edit.resolve_plan(message)
+    assert plan.operation == "clean" and plan.cleanup_profile == "auto"
+    assert plan.provider == "rules" and plan.fallback_reason
+
+
+@pytest.mark.parametrize("message", ["Keep all speech.", "Remove the voices."])
+def test_clear_sound_selection_cannot_silently_turn_into_cleanup(
+    monkeypatch: pytest.MonkeyPatch, message: str
+) -> None:
+    monkeypatch.setattr(
+        edit,
+        "_plan",
+        lambda _: planned(
+            operation="smart_safe",
+            target=None,
+            cleanup_profile=None,
+        ),
+    )
+    with pytest.raises(edit.NeedsClarification, match="safely match"):
+        edit.resolve_plan(message)
+
+
 @pytest.mark.parametrize(
     "value",
     [
@@ -649,6 +772,7 @@ def test_closed_local_planner_uses_existing_loopback_transport_only(
         branches = body["format"]["anyOf"]
         assert {branch["properties"]["operation"]["const"] for branch in branches} == {
             "clean",
+            "smart_safe",
             "extract",
             "remove",
             "clarify",

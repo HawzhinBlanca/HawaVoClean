@@ -1,0 +1,242 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, cast
+
+import numpy as np
+import pytest
+import soundfile as sf
+
+from hawavoclean import auto_clean as auto
+from hawavoclean.auto_strategy import (
+    aggregate_window_evidence,
+    prefer_denoiser_comparison,
+    select_comparison_windows,
+    verification_windows,
+)
+from hawavoclean.hashing import hash_file
+from hawavoclean.smart_safe.analyzer import StreamingAcousticReport
+
+
+def score(mos: float, *, color: float = 4.0) -> dict[str, Any]:
+    return {
+        "mos": mos,
+        "noisiness": mos,
+        "discontinuity": 4.0,
+        "coloration": color,
+        "backend": "nisqa_v2",
+        "calibrated": True,
+    }
+
+
+def evidence(mos: float, *, color: float = 4.0) -> dict[str, Any]:
+    return {
+        "passed": True,
+        "reason": "checked",
+        "quality": score(mos, color=color),
+        "baseline_quality": score(3.0),
+    }
+
+
+@pytest.mark.parametrize("seconds", [0.25, 3, 10, 10.1, 45, 120])
+def test_comparisons_cover_chronological_thirds_with_bounded_native_samples(seconds: float) -> None:
+    sr = 8000
+    length = round(seconds * sr)
+    t = np.arange(length) / sr
+    x = np.asarray(0.1 * np.sin(2 * np.pi * 180 * t), np.float32)
+    # Identical choices for anti-phase stereo: never analyze a cancelling mono sum.
+    mono = select_comparison_windows(x[None, :], sr)
+    stereo = select_comparison_windows(np.stack([x, -x]), sr)
+    assert mono == stereo
+    assert sum(end - start for start, end in mono) <= 10 * sr
+    assert all(0 <= start < end <= length for start, end in mono)
+    if seconds <= 10:
+        assert mono == [(0, length)]
+    else:
+        assert len(mono) == 3
+        boundaries = np.linspace(0, length, 4, dtype=int)
+        assert all(boundaries[i] <= a < b <= boundaries[i + 1] for i, (a, b) in enumerate(mono))
+
+
+@pytest.mark.parametrize("axis", ["mos", "coloration", "discontinuity", "noisiness"])
+def test_a_bad_passage_cannot_be_hidden_by_better_average_scores(axis: str) -> None:
+    windows = [evidence(4.5), evidence(4.5), evidence(4.5)]
+    windows[-1]["quality"][axis] = windows[-1]["baseline_quality"][axis] - 0.25
+    aggregate = aggregate_window_evidence(windows)
+    assert aggregate["quality"]["mos"] > 3.0
+    assert auto._candidate_value(aggregate) is None
+
+
+def test_missing_or_failed_window_does_not_become_a_good_average() -> None:
+    changes: list[dict[str, Any]] = [{"passed": False}, {"quality": None}]
+    for change in changes:
+        windows = [evidence(4.5), {**evidence(4.5), **change}]
+        assert auto._candidate_value(aggregate_window_evidence(windows)) is None
+    assert auto._candidate_value(aggregate_window_evidence([evidence(3.04)])) is None
+
+
+def test_second_trial_uses_source_noise_evidence_without_authorizing_delivery() -> None:
+    noisy = aggregate_window_evidence([evidence(3.02)])
+    assert prefer_denoiser_comparison(noisy)
+    assert auto._candidate_value(noisy) is None
+    clean = evidence(4.5)
+    clean["baseline_quality"]["noisiness"] = 4.5
+    assert not prefer_denoiser_comparison(aggregate_window_evidence([clean]))
+    assert not prefer_denoiser_comparison({"windows": [{"baseline_quality": None}]})
+
+
+@pytest.mark.parametrize("late_regression", [False, True])
+def test_whole_job_rechecks_real_final_windows_before_publish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, late_regression: bool
+) -> None:
+    sr = 8000
+    t = np.arange(sr * 30) / sr
+    x = np.asarray(
+        0.1 * (1 + 0.5 * np.sin(2 * np.pi * t)) * np.sin(2 * np.pi * 180 * t), np.float32
+    )
+    source = tmp_path / "source.wav"
+    sf.write(source, x, sr, subtype="FLOAT")
+    monkeypatch.setattr(auto, "_eligible", lambda *_: (True, ""))
+    monkeypatch.setattr(auto, "_shortlist", lambda *_: ["studio"])
+    preview_indices = []
+
+    def render(
+        src: Path,
+        output: Path,
+        plan_path: Path,
+        route: str,
+        gains_path: Path,
+        *,
+        preview: bool,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        plan = json.loads(plan_path.read_text())
+        assert route == "studio"
+        data, rate = auto._read(src)
+        assert np.load(gains_path).shape == data.shape
+        if preview:
+            index = kwargs["preview_index"]
+            preview_indices.append(index)
+            bounds = plan["comparison_windows"][index]
+            assert np.array_equal(
+                data[0], x[bounds["preview_context_start"] : bounds["preview_context_end"]]
+            )
+        sf.write(output, 0.99 * data.T, rate, subtype="PCM_24")
+        result = {**evidence(4.5), "provenance": {}, "output_sha256": hash_file(output)}
+        if not preview:
+            result["final_windows"] = [
+                {**evidence(4.5), "score_start": w["score_start"], "score_end": w["score_end"]}
+                for w in plan["verification_windows"]
+            ]
+            if late_regression:
+                result["final_windows"][-1]["quality"]["coloration"] = 3.5
+        return result
+
+    monkeypatch.setattr(auto, "_run_candidate", render)
+    manifest = auto.run_auto_clean(source, tmp_path / "output")
+    summary = json.loads((tmp_path / "output/summary.json").read_text())
+    assert preview_indices == [0, 1, 2]
+    assert manifest["outcome"] == ("preserved_original" if late_regression else "processed")
+    assert len(summary["analysis"]["comparison_windows"]) == 3
+    if late_regression:
+        assert "improvement did not hold" in summary["declinedCandidates"][0]["reason"]
+    else:
+        assert summary["selectedCandidate"] == "studio"
+
+
+def test_weak_echo_proxy_must_not_exclude_speech_denoising() -> None:
+    from types import SimpleNamespace
+
+    reports = [
+        SimpleNamespace(
+            reverberation_risk=SimpleNamespace(value=0.74),
+            noise_risk=SimpleNamespace(value=0.03),
+            bandwidth_shape="fullband",
+        )
+    ]
+    assert auto._shortlist(cast(list[StreamingAcousticReport], reports), {}) == [
+        "studio",
+        "dereverb",
+    ]
+
+
+@pytest.mark.parametrize("seconds", [1, 12, 13, 25, 94.613, 120])
+def test_final_verification_leaves_no_unchecked_gap_or_tiny_tail(seconds: float) -> None:
+    sr = 8000
+    length = round(seconds * sr)
+    windows = verification_windows(length, sr)
+    assert windows[0][0] == 0 and windows[-1][1] == length
+    assert all(windows[i][1] == windows[i + 1][0] for i in range(len(windows) - 1))
+    if seconds >= 3:
+        assert all(b - a >= 3 * sr for a, b in windows)
+    else:
+        assert len(windows) == 1
+
+
+def test_studio_preview_replays_exact_native_source_unit_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from hawavoclean import natural_contract
+    from hawavoclean.config import load_config
+    from hawavoclean.enhancement import factory
+    from hawavoclean.enhancement.protocol import EnhancementResult, EnhancerMetadata
+    from hawavoclean.paths import profile_config_path
+
+    sr = 44100
+    rng = np.random.default_rng(91)
+    audio = np.asarray(rng.normal(0, 0.01, (1, 40 * sr)), np.float32)
+    calls = []
+
+    class ContextSensitiveCore:
+        metadata = EnhancerMetadata("studio-test", "1", "fixture", 48000, False)
+
+        def enhance(self, waveform: np.ndarray, sample_rate: int) -> EnhancementResult:
+            calls.append(len(waveform))
+            result = np.asarray(0.8 * waveform + float(np.mean(waveform)), np.float32)
+            return EnhancementResult(result, sample_rate, 1, len(waveform), len(result))
+
+    cfg = load_config(profile_config_path("studio"), is_production=False, activate=False)
+    monkeypatch.setattr(
+        natural_contract,
+        "load_natural_route_contract",
+        lambda _: SimpleNamespace(
+            config=cfg, provider="cpu", core_lock_sha256="fixture", manifest_sha256="fixture"
+        ),
+    )
+    monkeypatch.setattr(
+        factory, "resolve_core", lambda _: SimpleNamespace(enhancer_class=ContextSensitiveCore)
+    )
+    plan = {
+        "studio_units": [
+            [
+                {
+                    "start_sample": 0,
+                    "end_sample": 20 * sr,
+                    "context_start_sample": 0,
+                    "context_end_sample": 21 * sr,
+                    "is_speech": True,
+                },
+                {
+                    "start_sample": 20 * sr,
+                    "end_sample": 40 * sr,
+                    "context_start_sample": 19 * sr,
+                    "context_end_sample": 40 * sr,
+                    "is_speech": True,
+                },
+            ]
+        ]
+    }
+    full, proof = auto._core(audio, sr, "studio", plan)
+    preview, _ = auto._core(audio[:, 19 * sr :], sr, "studio", {**plan, "render_origin": 19 * sr})
+    assert full.shape == audio.shape and len(calls) == 3
+    assert np.array_equal(full[:, 22 * sr : 25 * sr], preview[:, 3 * sr : 6 * sr])
+    assert proof["rendering"]["method"] == "contextual_speech_units"
+    no_speech = {
+        "studio_units": [[{**unit, "is_speech": False} for unit in plan["studio_units"][0]]]
+    }
+    with pytest.raises(ValueError, match="not applied"):
+        auto._core(audio, sr, "studio", no_speech)
+    assert len(calls) == 3

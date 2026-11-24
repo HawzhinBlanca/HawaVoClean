@@ -60,21 +60,30 @@ FloatAudio = NDArray[np.float32]
 _PROFILE_PATH = Path(__file__).resolve().parents[2] / ".local-ai/website-edit-profile.json"
 _WEB_SYSTEM = """You interpret instructions for a local audio editor. Return only the requested JSON.
 The recording has NOT been listened to or analyzed. Never claim a sound exists or an edit has succeeded.
-Choose exactly one whole-recording operation: clean speech noise, extract one described sound,
+Choose exactly one whole-recording operation: automatically assess and clean speech (smart_safe),
+apply an explicitly requested basic cleanup (clean), extract one described sound,
 remove one described sound, or clarify. Do not invent extra treatments or ignore requested changes.
 Always write a short meaningful sentence in explanation; never leave it blank or use only spaces.
 extract keeps the described target by itself. remove returns the other sounds without that target.
 'Keep the flute' => extract, target 'flute'. 'Remove the voices' => remove, target 'speech'.
 'I want the voices on their own' => extract, target 'speech'.
+'Keep all speech' => extract, target 'speech'. A bare keep/extract/isolate/separate request
+always selects a sound, including voices. It does not authorize smart_safe cleanup.
 Translate a non-English instruction into a concise English target, preserving meaningful speaker,
 sound and language qualifiers. Never replace a specific speaker with all voices.
 Use common English acoustic names rather than transliterations: Kurdish شمشاڵ means flute,
 and دەنگی قسەکردن means speech. A request to keep تەنها دەنگی شمشاڵ is extract, target 'flute'.
-clean supports only basic noise reduction: production for gentle cleanup, studio for neural cleanup.
+Use smart_safe by default for 'clean this recording', noise/hiss cleanup without a specified
+strength, cleanup qualified with 'keep the voice natural', and requests to analyze what the sound needs. The engine,
+not this text planner, measures the audio and compares treatments. smart_safe has target=null,
+cleanup_profile=null, strength=1. It preserves uncertain music/background and never reconstructs.
+clean is for an explicit gentle/strength choice or explicit neural cleanup:
+production for gentle cleanup, studio for neural cleanup.
 production strength is 0.1..1 (default 0.6); studio strength must be 1. Do not apply cleanup to extraction.
 For extract/remove set cleanup_profile=null and strength=1. For clarify set target=null,
 cleanup_profile=null and strength=1, and ask one short useful question in explanation.
-Time ranges, regions, multiple targets, multiple changes, dereverb, reconstruction, mastering,
+For an automatic assessment of possible echo use smart_safe; do not promise echo removal.
+Time ranges, regions, multiple targets, multiple changes, fixed dereverb, reconstruction, mastering,
 playback, exporting and other tools are unavailable here: clarify rather than silently dropping them.
 For 'keep flute and guitar' ask which one. For 'remove flute then clean speech' ask which change first.
 For 'one of the voices' ask what distinguishes the voice. A name alone is not an audible identity.
@@ -91,6 +100,23 @@ _UNSUPPORTED_SCOPE = re.compile(
 _COMPOUND = re.compile(
     r"\b(?:and|then|also|plus|but|while)\s+(?:(?:please|just|only)\s+)?"
     r"(?:keep|extract|isolate|separate|remove|delete|eliminate|clean|denoise|reduce|preserv\w*)\b",
+    re.IGNORECASE,
+)
+_AUTO_REQUEST = re.compile(
+    r"\s*(?:please\s+)?(?:analy[sz]e(?:\s+and\s+(?:auto\s+)?clean)?|auto\s*clean)"
+    r"(?:\s+(?:the|this))?(?:\s+(?:audio|recording|sound))?[.!?]?\s*",
+    re.IGNORECASE,
+)
+_NATURAL_CLEANUP = re.compile(
+    r"\s*(?:please\s+)?(?:clean|reduce|remove|denoise)\s+(?:the\s+)?"
+    r"(?:background\s+)?(?:noise|hiss)\s+(?:and\s+keep|while\s+keeping)\s+"
+    r"(?:the\s+)?voice\s+natural[.!?]?\s*",
+    re.IGNORECASE,
+)
+_BASIC_AUTO_CLEAN = re.compile(
+    r"\s*(?:please\s+)?(?:clean|reduce|denoise)\s+(?:(?:the|this)\s+)?"
+    r"(?:background\s+)?(?:noise|hiss|audio|recording|sound)"
+    r"(?:\s+(?:naturally|automatically))?[.!?]?\s*",
     re.IGNORECASE,
 )
 _MODIFIERS = (
@@ -206,7 +232,9 @@ def resolve_plan(instruction: str, history: list[dict[str, Any]] | None = None) 
         raise NeedsClarification(
             "This request processes the whole recording. Please name one sound to keep or remove without a time range."
         )
-    if _COMPOUND.search(request.message):
+    if _COMPOUND.search(request.message) and not (
+        _AUTO_REQUEST.fullmatch(request.message) or _NATURAL_CLEANUP.fullmatch(request.message)
+    ):
         raise NeedsClarification(
             "Please choose one change for this pass: clean the speech, keep one sound, or remove one sound."
         )
@@ -216,7 +244,40 @@ def resolve_plan(instruction: str, history: list[dict[str, Any]] | None = None) 
         raise NeedsClarification(str(exc)) from None
     if plan.needs_clarification or plan.operation == "clarify":
         raise NeedsClarification(plan.explanation)
-    if plan.operation not in {"clean", "extract", "remove"}:
+    # A model's well-formed JSON is not permission to change the requested
+    # operation. Keep/remove speech must never silently turn into denoising.
+    selection = re.match(
+        r"\s*(?:please\s+)?(keep|extract|isolate|separate|remove|delete|eliminate)\b",
+        request.message,
+        re.IGNORECASE,
+    )
+    noise_cleanup = bool(
+        _NATURAL_CLEANUP.fullmatch(request.message)
+        or re.fullmatch(
+            r"\s*(?:please\s+)?(?:clean|reduce|remove|denoise)\s+(?:the\s+)?"
+            r"(?:background\s+)?(?:noise|hiss)(?:\s+(?:gently|lightly|naturally|automatically))?[.!?]?\s*",
+            request.message,
+            re.IGNORECASE,
+        )
+    )
+    if selection and not noise_cleanup:
+        expected = (
+            "extract"
+            if selection[1].lower() in {"keep", "extract", "isolate", "separate"}
+            else "remove"
+        )
+        if plan.operation != expected:
+            raise NeedsClarification(
+                "Please restate the sound to keep or remove; I could not safely match that request."
+            )
+    if plan.operation not in {"clean", "smart_safe"} and any(
+        pattern.fullmatch(request.message)
+        for pattern in (_AUTO_REQUEST, _NATURAL_CLEANUP, _BASIC_AUTO_CLEAN)
+    ):
+        raise NeedsClarification(
+            "Please restate the cleanup request; I could not safely match that operation."
+        )
+    if plan.operation not in {"clean", "extract", "remove", "smart_safe"}:
         raise NeedsClarification(
             "This request can clean speech or keep/remove one sound. Please describe one of those changes."
         )
@@ -227,6 +288,14 @@ def resolve_plan(instruction: str, history: list[dict[str, Any]] | None = None) 
     if plan.time_range is not None or any(getattr(plan, name) is not None for name in _MODIFIERS):
         raise NeedsClarification(
             "Those extra editing options are not supported in this request. Please describe one whole-recording change."
+        )
+    if plan.operation == "smart_safe":
+        if plan.target is not None or plan.cleanup_profile is not None or plan.strength != 1:
+            raise NeedsClarification(
+                "Automatic cleanup chooses its own checked treatments and strength."
+            )
+        return EditPlan(
+            "clean", None, "auto", 1, plan.provider, plan.explanation, plan.fallback_reason
         )
     if plan.operation == "clean":
         if plan.cleanup_profile not in {"production", "studio"}:
@@ -265,6 +334,11 @@ def resolve_plan(instruction: str, history: list[dict[str, Any]] | None = None) 
 def _clear_english_fallback(message: str) -> bool:
     """Never turn an arbitrary message into an edit using keyword recognition."""
     text = message.strip().rstrip(".!?").strip()
+    if any(
+        pattern.fullmatch(message)
+        for pattern in (_AUTO_REQUEST, _NATURAL_CLEANUP, _BASIC_AUTO_CLEAN)
+    ):
+        return True
     if not text.isascii() or re.search(
         r"\b(?:not|never|don't|dont|except|instead|without|and|then|also|but|while|or)\b",
         text,
@@ -294,7 +368,7 @@ def _clear_english_fallback(message: str) -> bool:
 
 def _web_schema() -> dict[str, Any]:
     branches = []
-    for operation in ("clean", "extract", "remove", "clarify"):
+    for operation in ("clean", "smart_safe", "extract", "remove", "clarify"):
         properties: dict[str, Any] = {
             "operation": {"type": "string", "const": operation},
             "target": (
@@ -350,6 +424,20 @@ def _plan(request: AudioPlanRequest) -> AudioPlan:
             {},
         )
     except AssistantUnavailableError:
+        if any(
+            pattern.fullmatch(request.message)
+            for pattern in (_AUTO_REQUEST, _NATURAL_CLEANUP, _BASIC_AUTO_CLEAN)
+        ):
+            return AudioPlan(
+                operation="smart_safe",
+                target=None,
+                cleanup_profile=None,
+                strength=1,
+                provider="rules",
+                needs_clarification=False,
+                explanation="Analyze the recording and compare suitable speech-cleaning treatments.",
+                fallback_reason="Local instruction AI is unavailable; a limited exact English cleanup command was recognized.",
+            )
         previous = os.environ.get("HAWAVOCLEAN_CHAT_PROVIDER")
         os.environ["HAWAVOCLEAN_CHAT_PROVIDER"] = "rules"
         try:
@@ -383,6 +471,10 @@ def _plan(request: AudioPlanRequest) -> AudioPlan:
             if value["operation"] in ("extract", "remove"):
                 action = "Keep" if value["operation"] == "extract" else "Remove"
                 value["explanation"] = f"{action} the described sound: {value['target']}."
+            elif value["operation"] == "smart_safe":
+                value["explanation"] = (
+                    "Analyze the recording and compare suitable speech-cleaning treatments."
+                )
             elif value["operation"] == "clean":
                 value["explanation"] = "Apply the requested basic speech noise cleanup."
         return AudioPlan.model_validate(
@@ -612,7 +704,11 @@ def _clean(
             child_out,
             delivery="natural",
             allow_reconstruction=False,
-            manual_plan={"profile": plan.cleanup_profile, "strength": plan.strength},
+            manual_plan=(
+                None
+                if plan.cleanup_profile == "auto"
+                else {"profile": plan.cleanup_profile, "strength": plan.strength}
+            ),
             timeout_s=min(300, deadline - time.monotonic()),
             check_cancel=cancel_and_phase,
         )

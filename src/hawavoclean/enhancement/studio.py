@@ -1,10 +1,10 @@
-"""Studio voice restoration core: WPE dereverberation + DeepFilterNet3 denoising.
+"""Studio speech core: DeepFilterNet3 with optional locked room-tail stages.
 
 This core contains a REAL neural model — DeepFilterNet3 (MIT OR Apache-2.0,
 https://github.com/Rikorose/DeepFilterNet), whose weights are vendored in
 ``hawavoclean/resources/models/deepfilternet3/`` and hash-locked in
-``studio-core.lock.toml``. It is preceded by single-channel WPE
-dereverberation (nara_wpe, MIT).
+``studio-core.lock.toml``. Optional WPE and late-tail suppression are disabled
+in the current lock; their presence in this module is not an applied treatment.
 
 Scope, honestly: DeepFilterNet3 is a *speech* enhancer. It attenuates
 everything it does not classify as speech — including sustained musical
@@ -137,7 +137,7 @@ def run_deepfilternet3(
 
 
 class StudioVoiceCore(Enhancer):
-    """WPE dereverberation followed by DeepFilterNet3 speech enhancement."""
+    """DeepFilterNet3 speech enhancement with explicitly locked optional stages."""
 
     def __init__(
         self,
@@ -170,8 +170,9 @@ class StudioVoiceCore(Enhancer):
             core_id=core_id,
             version="1.0.0",
             algorithm=(
-                "single-channel WPE dereverberation + DeepFilterNet3 neural "
-                "speech enhancement (vendored weights)"
+                "DeepFilterNet3 neural speech enhancement (vendored weights; "
+                f"WPE {'on' if STUDIO_PARAMS['wpe_dereverb'] else 'off'}; "
+                f"late-tail suppression {'on' if STUDIO_PARAMS['tail_suppress'] else 'off'})"
             ),
             sample_rate=self._sample_rate,
             phase_coherent=False,  # deep filtering modifies phase
