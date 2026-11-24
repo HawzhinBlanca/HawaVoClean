@@ -419,5 +419,13 @@
     "Exact stationary mains only; ambiguous,drifting or intermittent tones stay conservative."
   ],
   "private_evidence": ".local-ai/auto-quality-v2/qualified-followup/",
-  "live_verification": "pending"
+  "live_verification": "pending",
+  "release_registration_fix": {
+    "reason": "The source-only functional receipt has a 1 MiB file bound; the 2.24 MiB JIT belongs to pinned runtime model verification,not the source-file list.",
+    "before_website_worker_sha256": "0439a11558cbf5db9b7f48a6720b97ce0e61e802e3c654bff41ec3a9318e2dae",
+    "after_website_worker_sha256": "97b47bbf048dcad0fb6be0c51a70b6d1816c0bcfa0fca1645d5f83a55647243d",
+    "audio_processing_implementation_unchanged_since_final_pilots": true,
+    "source_file_size_guard_unchanged": true,
+    "runtime_model_sha256_verification_unchanged": true
+  }
 }

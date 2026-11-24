@@ -325,3 +325,25 @@ def test_v3_job_requires_current_receipt_before_download(
     )
     assert not worker._edit_job_active
     worker.client.close()
+
+
+def test_receipt_accepts_real_packaged_implementation_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil
+
+    repository = Path(__file__).resolve().parents[1]
+    source, output = environment(tmp_path, monkeypatch)
+    # Exercise the real packaged source sizes, not just tiny fake filenames.
+    # Neural assets retain their pinned runtime verification; the source-only
+    # receipt must stay compatible with its deliberately small-file bound.
+    for relative in website_worker._IMPLEMENTATION_FILES:
+        if relative.startswith("src/"):
+            shutil.copyfile(repository / relative, tmp_path / relative)
+    receipt = create_validation_receipt(source, output, elapsed_seconds=1.0)
+    assert receipt["passed"] and read_validation_receipt(PROFILE)["passed"]
+    path = tmp_path / "src/hawavoclean/auto_voice.py"
+    path.write_bytes(path.read_bytes() + b"\n# changed source\n")
+    with pytest.raises(ValueError, match="out of date"):
+        read_validation_receipt(PROFILE)

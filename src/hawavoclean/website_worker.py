@@ -43,7 +43,6 @@ _IMPLEMENTATION_FILES = (
     "src/hawavoclean/auto_strategy.py",
     "src/hawavoclean/auto_voice.py",
     "src/hawavoclean/auto_defects.py",
-    "src/hawavoclean/resources/models/silero-vad/silero_vad.jit",
     ".local-ai/audioghost-ai/backend/workers/__init__.py",
     ".local-ai/audioghost-ai/backend/workers/compat.py",
     ".local-ai/audioghost-ai/backend/workers/sam_lite.py",
