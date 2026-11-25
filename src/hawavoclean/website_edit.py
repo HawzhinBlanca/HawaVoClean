@@ -103,8 +103,13 @@ _COMPOUND = re.compile(
     re.IGNORECASE,
 )
 _AUTO_REQUEST = re.compile(
-    r"\s*(?:please\s+)?(?:analy[sz]e(?:\s+and\s+(?:auto\s+)?clean)?|auto\s*clean)"
-    r"(?:\s+(?:the|this))?(?:\s+(?:audio|recording|sound))?[.!?]?\s*",
+    r"\s*(?:please\s+)?(?:"
+    r"(?:analy[sz]e(?:\s+and\s+(?:auto\s+)?clean)?|auto\s*clean)"
+    r"(?:\s+(?:the|this))?(?:\s+(?:audio|recording|sound))?"
+    r"|analy[sz]e\s+(?:(?:the|this|my)\s+)?(?:audio|recording|sound)"
+    r"\s+and\s+(?:auto\s+)?clean(?:\s+it)?"
+    r"(?:\s+(?:only\s+what\s+needs\s+(?:fixing|cleaning)|automatically))?"
+    r")[.!?]?\s*",
     re.IGNORECASE,
 )
 _NATURAL_CLEANUP = re.compile(
@@ -449,7 +454,13 @@ def _plan(request: AudioPlanRequest) -> AudioPlan:
                 os.environ["HAWAVOCLEAN_CHAT_PROVIDER"] = previous
         return fallback.model_copy(
             update={
-                "fallback_reason": "Local AI is unavailable; this plan uses limited common English commands."
+                "fallback_reason": "Local AI is unavailable; this plan uses limited common English commands.",
+                "explanation": (
+                    "The local instruction AI is unavailable. Please describe one whole-recording change: "
+                    "clean speech, keep one sound, or remove one sound."
+                    if fallback.needs_clarification or fallback.operation == "clarify"
+                    else fallback.explanation
+                ),
             }
         )
     try:

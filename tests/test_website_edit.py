@@ -550,8 +550,15 @@ def test_clean_passes_typed_profile_strength_without_reparsing(
     }
 
 
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        "Reduce the background hiss and keep the voice natural.",
+        "Analyze this recording and clean only what needs fixing.",
+    ],
+)
 def test_natural_cleanup_instruction_uses_the_real_automatic_selector(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, configured: list[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, configured: list[str], instruction: str
 ) -> None:
     assert configured == []
     source, original = recording(tmp_path)
@@ -574,9 +581,7 @@ def test_natural_cleanup_instruction_uses_the_real_automatic_selector(
 
     monkeypatch.setattr(edit, "run_auto_clean", clean)
     out = tmp_path / "out"
-    manifest = edit.run_website_edit(
-        source, out, instruction="Reduce the background hiss and keep the voice natural."
-    )
+    manifest = edit.run_website_edit(source, out, instruction=instruction)
     assert len(calls) == 1 and manifest["operation"] == "clean"
     assert np.array_equal(_read(out / "reference.wav")[0], original)
     summary = json.loads((out / "summary.json").read_text())
@@ -588,6 +593,9 @@ def test_natural_cleanup_instruction_uses_the_real_automatic_selector(
     "message",
     [
         "analyze and clean this recording and remove guitar",
+        "Analyze this recording and clean only what needs fixing and remove guitar",
+        "Analyze my recording and clean it then keep only the flute",
+        "Analyze this recording and clean it at 50% strength",
         "reduce hiss and keep the flute natural",
     ],
 )
@@ -623,6 +631,9 @@ def test_automatic_chat_cannot_smuggle_fixed_processing_controls(
     "message",
     [
         "Analyze and clean this recording.",
+        "Analyze this recording and clean only what needs fixing.",
+        "Analyse my audio and clean it automatically.",
+        "Analyze the sound and clean it.",
         "Reduce the background hiss and keep the voice natural.",
     ],
 )
@@ -1038,3 +1049,18 @@ def test_real_silent_extraction_is_valid_with_advisory_not_rejection(
     assert not np.any(result) and result.shape == original.shape and rate == 44100
     assert summary["findings"][0]["kind"] == "quiet_selection"
     assert summary["cloud_ai"] is False and summary["reconstruction_applied"] is False
+
+
+def test_unavailable_chat_does_not_advertise_unsupported_desktop_tools(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unavailable() -> Any:
+        raise AssistantUnavailableError("Local chat is unavailable")
+
+    monkeypatch.setattr(edit, "_chat_runtime_config", unavailable)
+    with pytest.raises(edit.NeedsClarification) as error:
+        edit.resolve_plan("Make it less processed than that.")
+    question = str(error.value).lower()
+    assert "whole-recording change" in question
+    assert "keep one sound" in question
+    assert all(word not in question for word in ("undo", "export", "flac", "podcast", "playback"))
