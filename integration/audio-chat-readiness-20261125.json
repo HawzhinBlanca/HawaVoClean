@@ -1,15 +1,17 @@
 {
   "date": "2026-11-25",
-  "status": "local_validation_passed_pending_release",
+  "status": "deployed_worker_restored",
   "cloud_ai": false,
   "scope": "Real local text planner audit and narrow correction; no broader conversational-audio feature added.",
   "implementation_sha256": "912b65e6001395f72e871f7e4c19eec0ee5d9cde92521b0ca048e5c0c3cbff08",
   "checks": {
     "related_regressions_passed": 157,
-    "actual_local_model_requests": 9,
     "automatic_assessment_phrase_fixed": true,
     "extra_operations_still_clarify": true,
-    "offline_fallback_does_not_offer_unsupported_desktop_tools": true
+    "offline_fallback_does_not_offer_unsupported_desktop_tools": true,
+    "instruction_cases_checked": 9,
+    "confirmed_successful_local_model_plans": 5,
+    "clarifications_of_unsupported_or_ambiguous_requests": 4
   },
   "actual_model_cases": [
     {
@@ -108,6 +110,31 @@
     "No general multi-step/region editor,conversational edit-strength revision or word-fidelity qualification.",
     "Echo estimates and sound separation remain experimental."
   ],
-  "engine_pilot": "pending",
-  "functional_self_test": "pending"
+  "engine_pilot": {
+    "source": "Approved Lamo first20s",
+    "instruction": "Analyze this recording and clean only what needs fixing.",
+    "operation": "clean",
+    "outcome": "processed",
+    "cleanup_profile": "auto",
+    "local_planner_provider": "ollama",
+    "frames": 960000,
+    "sample_rate": 48000,
+    "channels": 1,
+    "cloud_ai": false,
+    "reconstruction_applied": false,
+    "result_sha256": "e4da04f669648ba3d70e26618dac7fa788d7c689eadb33920d8652aaf3514872"
+  },
+  "functional_self_test": {
+    "passed": true,
+    "seconds": 51.250133583991555,
+    "operation": "extract",
+    "provider": "mps",
+    "cloud_ai": false,
+    "reconstruction_applied": false,
+    "engine_commit": "1b2e2be49d4e660426ae791c8c09506210a1fa5f"
+  },
+  "engine_source_commit": "1b2e2be49d4e660426ae791c8c09506210a1fa5f",
+  "worker_running": true,
+  "source_bound_receipt_valid": true,
+  "frontend_database_and_permissions_unchanged": true
 }

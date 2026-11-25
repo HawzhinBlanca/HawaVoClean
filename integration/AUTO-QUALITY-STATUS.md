@@ -1,5 +1,9 @@
 # Speech evidence and finishing follow-up — 25 November 2026
 
+Later chat wording and fallback clarification fixes are recorded in
+CHAT-READINESS.md and audio-chat-readiness-20261125.json. The audio-processing
+strategy below is unchanged; that later receipt records the current worker check.
+
 Local validation complete: 233 related checks, strict typing/style and 13 frozen
 source-bound pilots passed. Hiss false rejection is fixed with verified local
 speech evidence. Speech-only,stereo-linked level planning avoids noise-floor
