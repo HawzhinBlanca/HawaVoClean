@@ -163,6 +163,8 @@ class AcousticContext(_ClosedModel):
     )
     units_enhanced: int | None = Field(default=None, ge=0, le=100000, strict=True)
     units_reverted: int | None = Field(default=None, ge=0, le=100000, strict=True)
+    defect_timeline: tuple[dict[str, Any], ...] = Field(default=(), max_length=24)
+    listener_summary: str | None = Field(default=None, max_length=400)
 
     @field_validator(
         "duration_s",
@@ -186,6 +188,145 @@ class AcousticContext(_ClosedModel):
         if isinstance(value, bool):
             raise ValueError("Telemetry numbers must not be booleans")
         return value
+
+    @field_validator("listener_summary")
+    @classmethod
+    def validate_listener_summary(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if any(ord(ch) < 32 for ch in value):
+            raise ValueError("listener_summary must not contain control characters")
+        if re.search(r"(?:^|[\s\"])~?/\S|file://|[A-Za-z]:\\", value):
+            raise ValueError("listener_summary must not contain file paths")
+        return value
+
+    @field_validator("defect_timeline", mode="before")
+    @classmethod
+    def validate_defect_timeline(cls, value: Any) -> Any:
+        if value is None:
+            return ()
+        if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+            raise ValueError("defect_timeline must be a sequence of span dicts")
+        if len(value) > 24:
+            raise ValueError("defect_timeline accepts at most 24 spans")
+        allowed_keys = {
+            "kind",
+            "start_s",
+            "end_s",
+            "severity",
+            "status",
+            "method",
+            "confidence",
+            "summary",
+        }
+        cleaned: list[dict[str, Any]] = []
+        for item in value:
+            if not isinstance(item, dict) or not item or set(item).difference(allowed_keys):
+                raise ValueError("defect_timeline entries must contain only allowed span fields")
+            span: dict[str, Any] = {}
+            for key, raw in item.items():
+                if key in {"start_s", "end_s", "confidence"}:
+                    if (
+                        isinstance(raw, bool)
+                        or not isinstance(raw, (int, float))
+                        or not math.isfinite(float(raw))
+                    ):
+                        raise ValueError(f"defect_timeline {key} must be a finite number")
+                    num = float(raw)
+                    if key == "confidence" and not 0.0 <= num <= 1.0:
+                        raise ValueError("defect_timeline confidence must be within [0, 1]")
+                    if key in {"start_s", "end_s"} and not 0.0 <= num <= 86400.0:
+                        raise ValueError(f"defect_timeline {key} must be within [0, 86400]")
+                    span[key] = num
+                else:
+                    if not isinstance(raw, str):
+                        raise ValueError(f"defect_timeline {key} must be a string")
+                    text = " ".join(raw.strip().split())
+                    if any(ord(ch) < 32 for ch in text) or re.search(
+                        r"(?:^|[\s\"])~?/\S|file://|[A-Za-z]:\\", text
+                    ):
+                        raise ValueError(
+                            f"defect_timeline {key} must not contain control characters or paths"
+                        )
+                    span[key] = text[:200]
+            if (
+                "start_s" in span
+                and "end_s" in span
+                and float(span["end_s"]) <= float(span["start_s"])
+            ):
+                raise ValueError("defect_timeline end_s must be greater than start_s")
+            cleaned.append(span)
+        return tuple(cleaned)
+
+    def to_prompt_block(self) -> str:
+        """Render bounded numeric/enum telemetry and optional timeline/listener cues."""
+        lines = [
+            "Measured acoustic telemetry for the loaded recording "
+            "(bounded numeric/enum summary only; no raw audio, paths, or transcripts):"
+        ]
+        if self.duration_s is not None:
+            lines.append(f"- duration_s: {self.duration_s:.2f}")
+        if self.sample_rate is not None:
+            lines.append(f"- sample_rate_hz: {self.sample_rate}")
+        if self.channels is not None:
+            lines.append(f"- channels: {self.channels}")
+        for field_name in (
+            "noise_risk",
+            "reverberation_risk",
+            "music_risk",
+            "hum_confidence",
+            "rumble_confidence",
+            "clipping_risk",
+        ):
+            value = getattr(self, field_name)
+            if value is not None:
+                lines.append(f"- {field_name}: {value:.2f}")
+        if self.bandwidth_shape is not None:
+            lines.append(f"- bandwidth_shape: {self.bandwidth_shape}")
+        if self.estimated_cutoff_hz is not None:
+            lines.append(f"- estimated_cutoff_hz: {self.estimated_cutoff_hz:.0f}")
+        if self.noise_floor_db is not None:
+            lines.append(f"- noise_floor_db: {self.noise_floor_db:.1f}")
+        if self.integrated_lufs is not None:
+            lines.append(f"- integrated_lufs: {self.integrated_lufs:.1f}")
+        if self.available_profiles:
+            lines.append(f"- available_profiles: {', '.join(self.available_profiles)}")
+        if self.separation_available is not None:
+            lines.append(
+                f"- separation_available: {'true' if self.separation_available else 'false'}"
+            )
+        if self.current_profile is not None:
+            lines.append(f"- current_profile: {self.current_profile}")
+        if self.current_strength is not None:
+            lines.append(f"- current_strength: {self.current_strength:.2f}")
+        if self.current_hpf_hz is not None:
+            lines.append(f"- current_hpf_hz: {self.current_hpf_hz:.0f}")
+        if self.current_delivery_preset is not None:
+            lines.append(f"- current_delivery_preset: {self.current_delivery_preset}")
+        if self.output_lufs is not None:
+            lines.append(f"- last_output_lufs: {self.output_lufs:.1f}")
+        if self.output_true_peak_dbtp is not None:
+            lines.append(f"- last_output_true_peak_dbtp: {self.output_true_peak_dbtp:.1f}")
+        if self.units_enhanced is not None:
+            lines.append(f"- last_units_enhanced: {self.units_enhanced}")
+        if self.units_reverted is not None:
+            lines.append(f"- last_units_reverted: {self.units_reverted}")
+        if self.defect_timeline:
+            spans: list[str] = []
+            for span in self.defect_timeline[:8]:
+                kind = str(span.get("kind") or "defect")[:32]
+                status = str(span.get("status") or "estimated")[:20]
+                start_s = span.get("start_s")
+                end_s = span.get("end_s")
+                if isinstance(start_s, (int, float)) and isinstance(end_s, (int, float)):
+                    spans.append(f"{kind} {start_s:.2f}-{end_s:.2f}s ({status})")
+                else:
+                    spans.append(f"{kind} ({status})")
+            if spans:
+                lines.append(f"- defect_timeline: {'; '.join(spans)}")
+        if self.listener_summary:
+            lines.append(f"- listener_summary (model_heard): {self.listener_summary}")
+        return "\n".join(lines)
 
 
 class AudioPlanRequest(_ClosedModel):
@@ -500,56 +641,7 @@ plain, and in the user's language (English or Kurdish/Sorani).
 def _format_acoustic_context(ctx: AcousticContext) -> str:
     """Render bounded numeric/enum telemetry for the local model prompt."""
 
-    lines = [
-        "Measured acoustic telemetry for the loaded recording "
-        "(bounded numeric/enum summary only; no raw audio, paths, or transcripts):"
-    ]
-    if ctx.duration_s is not None:
-        lines.append(f"- duration_s: {ctx.duration_s:.2f}")
-    if ctx.sample_rate is not None:
-        lines.append(f"- sample_rate_hz: {ctx.sample_rate}")
-    if ctx.channels is not None:
-        lines.append(f"- channels: {ctx.channels}")
-    for field_name in (
-        "noise_risk",
-        "reverberation_risk",
-        "music_risk",
-        "hum_confidence",
-        "rumble_confidence",
-        "clipping_risk",
-    ):
-        value = getattr(ctx, field_name)
-        if value is not None:
-            lines.append(f"- {field_name}: {value:.2f}")
-    if ctx.bandwidth_shape is not None:
-        lines.append(f"- bandwidth_shape: {ctx.bandwidth_shape}")
-    if ctx.estimated_cutoff_hz is not None:
-        lines.append(f"- estimated_cutoff_hz: {ctx.estimated_cutoff_hz:.0f}")
-    if ctx.noise_floor_db is not None:
-        lines.append(f"- noise_floor_db: {ctx.noise_floor_db:.1f}")
-    if ctx.integrated_lufs is not None:
-        lines.append(f"- integrated_lufs: {ctx.integrated_lufs:.1f}")
-    if ctx.available_profiles:
-        lines.append(f"- available_profiles: {', '.join(ctx.available_profiles)}")
-    if ctx.separation_available is not None:
-        lines.append(f"- separation_available: {'true' if ctx.separation_available else 'false'}")
-    if ctx.current_profile is not None:
-        lines.append(f"- current_profile: {ctx.current_profile}")
-    if ctx.current_strength is not None:
-        lines.append(f"- current_strength: {ctx.current_strength:.2f}")
-    if ctx.current_hpf_hz is not None:
-        lines.append(f"- current_hpf_hz: {ctx.current_hpf_hz:.0f}")
-    if ctx.current_delivery_preset is not None:
-        lines.append(f"- current_delivery_preset: {ctx.current_delivery_preset}")
-    if ctx.output_lufs is not None:
-        lines.append(f"- last_output_lufs: {ctx.output_lufs:.1f}")
-    if ctx.output_true_peak_dbtp is not None:
-        lines.append(f"- last_output_true_peak_dbtp: {ctx.output_true_peak_dbtp:.1f}")
-    if ctx.units_enhanced is not None:
-        lines.append(f"- last_units_enhanced: {ctx.units_enhanced}")
-    if ctx.units_reverted is not None:
-        lines.append(f"- last_units_reverted: {ctx.units_reverted}")
-    return "\n".join(lines)
+    return ctx.to_prompt_block()
 
 
 def _schema() -> dict[str, Any]:

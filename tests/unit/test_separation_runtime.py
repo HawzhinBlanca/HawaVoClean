@@ -724,3 +724,215 @@ def test_roformer_worker_silence_fast_path(tmp_path: Path, monkeypatch: pytest.M
     assert out_sr == 48000
     assert out_data.shape == (4800, 2)
     assert float(np.max(np.abs(out_data))) == 0.0
+
+
+@pytest.mark.parametrize(
+    "bad_anchors",
+    [
+        [("*", 0.0, 0.2)],
+        [("", 0.0, 0.2)],
+        [("+", 0.1, 0.14)],  # < 0.05s
+        [("+", -0.1, 0.2)],  # < 0.0
+        [("+", 0.2, 0.2)],  # start == end
+        [("+", 0.3, 0.1)],  # start > end
+        [("+", 0.1, 1.5)],  # > duration_s (1.0s)
+        [("+", float("nan"), 0.2)],
+        [("+", 0.1, float("inf"))],
+        [("+", True, 0.2)],
+        [("+", 0.0, 0.1)] * 9,  # > 8 anchors
+        [("+", 0.1)],  # wrong length
+        "not-a-list",
+    ],
+)
+def test_separate_audio_rejects_invalid_anchors_before_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_anchors: Any
+) -> None:
+    src = tmp_path / "one_sec.wav"
+    sf.write(src, np.full((16000, 1), 0.1, dtype=np.float32), 16000, subtype="FLOAT")
+
+    def forbidden(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("worker must not run for invalid anchors")
+
+    monkeypatch.setattr(runtime, "_run_worker", forbidden)
+    with pytest.raises(runtime.SeparationError):
+        runtime.separate_audio(
+            src,
+            tmp_path / "out.wav",
+            prompt="flute",
+            operation="extract",
+            anchors=bad_anchors,
+        )
+
+
+def test_separate_audio_anchors_bypass_roformer_and_roundtrip_stdin_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = tmp_path / "two_sec.wav"
+    sf.write(src, np.full((32000, 2), 0.1, dtype=np.float32), 16000, subtype="FLOAT")
+
+    monkeypatch.setattr(
+        roformer,
+        "probe_roformer_runtime",
+        lambda: runtime.RuntimeStatus(True, "roformer ready", ("mlx",)),
+    )
+    monkeypatch.setattr(
+        roformer,
+        "separate_roformer",
+        lambda *_a, **_k: pytest.fail("Anchors must bypass RoFormer and route to SAM-Audio"),
+    )
+
+    seen_requests: list[dict[str, Any]] = []
+
+    def fake_worker(request: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+        seen_requests.append(request)
+        data, sr = sf.read(request["input"], dtype="float32", always_2d=True)
+        sf.write(request["output"], data * 0.5, sr, subtype="FLOAT")
+        return {"device": "cpu", "selected_stem": "residual", "anchors": request["anchors"]}
+
+    monkeypatch.setattr(runtime, "_run_worker", fake_worker)
+    out = tmp_path / "out.wav"
+    meta = runtime.separate_audio(
+        src,
+        out,
+        prompt="background music",
+        operation="remove",
+        device="auto",
+        anchors=[("+", 0.25, 0.75), ("-", 1.0, 1.5)],
+    )
+    assert len(seen_requests) == 1
+    assert seen_requests[0]["anchors"] == [["+", 0.25, 0.75], ["-", 1.0, 1.5]]
+    assert meta["engine"] == "audioghost-sam-audio-lite"
+    assert meta["anchors"] == [["+", 0.25, 0.75], ["-", 1.0, 1.5]]
+
+
+def test_worker_run_validates_and_forwards_anchors_to_sam_lite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib.metadata
+    import io
+
+    import torch
+
+    import hawavoclean.separation.worker as worker
+
+    buf = io.StringIO()
+    monkeypatch.setattr(sys, "__stdout__", buf)
+
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"text_encoder": {"name": "t5-base"}}))
+    ckpt = tmp_path / "checkpoint.pt"
+    ckpt.write_bytes(b"ckpt")
+    txt_w = tmp_path / "model.safetensors"
+    txt_w.write_bytes(b"txt")
+    txt_cfg = tmp_path / "t5_config.json"
+    txt_cfg.write_text("{}")
+
+    cache_map: dict[tuple[str, str], str | None] = {
+        ("facebook/sam-audio-small", "config.json"): str(cfg),
+        ("facebook/sam-audio-small", "checkpoint.pt"): str(ckpt),
+        ("t5-base", "model.safetensors"): str(txt_w),
+        ("t5-base", "config.json"): str(txt_cfg),
+    }
+    fake_hf = types.ModuleType("huggingface_hub")
+    fake_hf.try_to_load_from_cache = lambda repo, fname: cache_map.get((repo, fname))  # type: ignore[attr-defined]
+    fake_tf = types.ModuleType("transformers")
+    fake_tf.AutoTokenizer = types.SimpleNamespace(  # type: ignore[attr-defined]
+        from_pretrained=lambda *_a, **_k: object()
+    )
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
+
+    import scipy.signal
+
+    _ = scipy.signal.resample_poly
+    real_distribution = importlib.metadata.distribution
+    monkeypatch.setattr(
+        importlib.metadata,
+        "version",
+        lambda pkg: "2.9.0" if pkg in {"torch", "torchaudio"} else "1.0.0",
+    )
+    monkeypatch.setattr(np, "__version__", "1.26.4")
+    fake_dist = types.SimpleNamespace(
+        read_text=lambda _n: json.dumps({"vcs_info": {"commit_id": worker.SAM_AUDIO_COMMIT}})
+    )
+    monkeypatch.setattr(
+        importlib.metadata,
+        "distribution",
+        lambda name: fake_dist if name == "sam-audio" else real_distribution(name),
+    )
+
+    class _FakeLite:
+        sample_rate = 16000
+        precision = "fp32"
+        load_seconds = 0.01
+        device = "cpu"
+
+    forwarded_anchors: list[Any] = []
+
+    def fake_separate(
+        _lite: Any,
+        audio_t: torch.Tensor,
+        _prompt: str,
+        *,
+        progress: Any,
+        decode_target: bool,
+        decode_residual: bool,
+        anchors: Any = None,
+        **_kwargs: Any,
+    ) -> Any:
+        forwarded_anchors.append(anchors)
+        progress(1.0, "done")
+        return types.SimpleNamespace(
+            target=audio_t * 0.5 if decode_target else None,
+            residual=audio_t * 0.25 if decode_residual else None,
+            steps=4,
+            chunks=1,
+        )
+
+    fake_sam_lite = types.ModuleType("workers.sam_lite")
+    fake_sam_lite.QUALITY_STEPS = {"high": 16}  # type: ignore[attr-defined]
+    fake_sam_lite.model_repo_id = lambda size: f"facebook/sam-audio-{size}"  # type: ignore[attr-defined]
+    fake_sam_lite.load_lite_model = lambda *_a, **_k: _FakeLite()  # type: ignore[attr-defined]
+    fake_sam_lite.separate = fake_separate  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "workers.sam_lite", fake_sam_lite)
+    monkeypatch.setitem(sys.modules, "sam_audio", types.ModuleType("sam_audio"))
+
+    in_wav = tmp_path / "in.wav"
+    out_wav = tmp_path / "out.wav"
+    sf.write(in_wav, np.full((16000, 1), 0.1, dtype=np.float32), 16000, subtype="FLOAT")
+
+    meta = worker.run(
+        {
+            "action": "separate",
+            "input": str(in_wav),
+            "output": str(out_wav),
+            "prompt": "flute",
+            "operation": "extract",
+            "model_size": "small",
+            "quality": "high",
+            "seed": 0,
+            "device": "cpu",
+            "root": str(tmp_path),
+            "anchors": [["+", 0.1, 0.6], ["-", 0.7, 0.9]],
+        }
+    )
+    assert forwarded_anchors == [[("+", 0.1, 0.6), ("-", 0.7, 0.9)]]
+    assert meta["anchors"] == [["+", 0.1, 0.6], ["-", 0.7, 0.9]]
+
+    # Invalid anchor in worker fails fast with invalid_audio
+    with pytest.raises(RuntimeError, match="invalid_audio"):
+        worker.run(
+            {
+                "action": "separate",
+                "input": str(in_wav),
+                "output": str(tmp_path / "bad.wav"),
+                "prompt": "flute",
+                "operation": "extract",
+                "model_size": "small",
+                "quality": "high",
+                "seed": 0,
+                "device": "cpu",
+                "root": str(tmp_path),
+                "anchors": [["+", 0.1, 5.0]],
+            }
+        )

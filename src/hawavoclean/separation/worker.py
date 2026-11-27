@@ -23,6 +23,8 @@ from typing import Any
 SENTINEL = "HAWAVOCLEAN_SEPARATION_V1="
 SAM_AUDIO_COMMIT = "bb4c6999d2677c7402360e426afc01ddfad6dce0"
 WORKER_MAX_DURATION_S = 120.0
+MAX_ANCHORS = 8
+MIN_ANCHOR_DURATION_S = 0.05
 ROFORMER_SAMPLE_RATE = 44100
 _ROFORMER_OVERLAP = {"fast": 2, "balanced": 4, "high": 8}
 _PUBLIC_WEIGHT_SHA256 = {
@@ -84,6 +86,43 @@ def sha256(path: Path) -> str:
         for block in iter(lambda: file.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def _normalize_request_anchors(
+    raw_anchors: Any, *, duration_s: float
+) -> list[tuple[str, float, float]] | None:
+    if raw_anchors is None:
+        return None
+    if not isinstance(raw_anchors, list) or len(raw_anchors) > MAX_ANCHORS:
+        raise RuntimeError("invalid_audio")
+    if not raw_anchors:
+        return None
+    normalized: list[tuple[str, float, float]] = []
+    for item in raw_anchors:
+        if not isinstance(item, (list, tuple)) or len(item) != 3:
+            raise RuntimeError("invalid_audio")
+        token, raw_start, raw_end = item
+        if not isinstance(token, str) or token not in {"+", "-"}:
+            raise RuntimeError("invalid_audio")
+        if (
+            isinstance(raw_start, bool)
+            or isinstance(raw_end, bool)
+            or not isinstance(raw_start, (int, float))
+            or not isinstance(raw_end, (int, float))
+        ):
+            raise RuntimeError("invalid_audio")
+        start_s, end_s = float(raw_start), float(raw_end)
+        if (
+            not math.isfinite(start_s)
+            or not math.isfinite(end_s)
+            or start_s < 0.0
+            or end_s <= start_s
+            or end_s > duration_s
+            or (end_s - start_s) < MIN_ANCHOR_DURATION_S - 1e-9
+        ):
+            raise RuntimeError("invalid_audio")
+        normalized.append((token, start_s, end_s))
+    return normalized
 
 
 def _resolve_torch_device(requested: str, torch: Any) -> str:
@@ -202,6 +241,9 @@ def run(request: dict[str, Any]) -> dict[str, Any]:
         audio = source.read(dtype="float32", always_2d=True).T
     if not np.isfinite(audio).all() or np.max(np.abs(audio)) > 10:
         raise RuntimeError("invalid_audio")
+    anchors = _normalize_request_anchors(
+        request.get("anchors"), duration_s=source_frames / source_sr
+    )
     started = time.monotonic()
     emit(
         {"kind": "progress", "fraction": 0.0, "message": "Loading the local sound-separation model"}
@@ -258,6 +300,7 @@ def run(request: dict[str, Any]) -> dict[str, Any]:
         progress=progress,
         decode_target=extracting or companion_output is not None,
         decode_residual=not extracting or companion_output is not None,
+        **({"anchors": anchors} if anchors is not None else {}),
     )
     sample_memory()
     if sys.platform != "win32":
@@ -320,6 +363,7 @@ def run(request: dict[str, Any]) -> dict[str, Any]:
         "runtime_resources": memory,
         "steps": result.steps,
         "chunks": result.chunks,
+        **({"anchors": [[tok, s, e] for tok, s, e in anchors]} if anchors is not None else {}),
     }
 
 

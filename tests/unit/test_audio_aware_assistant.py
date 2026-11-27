@@ -887,3 +887,56 @@ def test_universal_chat_controls_all_studio_operations_and_modifiers(
     assert ckb_delta.operation == "playback" and ckb_delta.playback_action == "hear_removed"
     ckb_undo = plan_audio(AudioPlanRequest(message="گەڕانەوە"))
     assert ckb_undo.operation == "undo"
+
+
+def test_acoustic_context_defect_timeline_and_listener_summary_prompt_block() -> None:
+    # Default backward compatibility: empty timeline & None listener summary omitted
+    base_ctx = AcousticContext(duration_s=12.5, noise_risk=0.42)
+    assert base_ctx.defect_timeline == ()
+    assert base_ctx.listener_summary is None
+    base_block = base_ctx.to_prompt_block()
+    assert base_block == assistant._format_acoustic_context(base_ctx)
+    assert "defect_timeline" not in base_block
+    assert "listener_summary" not in base_block
+
+    # Enriched context renders compact summary lines
+    enriched = AcousticContext(
+        duration_s=12.5,
+        noise_risk=0.65,
+        defect_timeline=(
+            {
+                "kind": "clipping",
+                "start_s": 1.25,
+                "end_s": 1.75,
+                "severity": "warning",
+                "status": "measured",
+                "confidence": 1.0,
+            },
+            {
+                "kind": "hum",
+                "start_s": 0.0,
+                "end_s": 12.5,
+                "severity": "info",
+                "status": "measured",
+                "confidence": 0.92,
+            },
+        ),
+        listener_summary="Male speech with 50 Hz hum and brief siren.",
+    )
+    block = enriched.to_prompt_block()
+    assert block == assistant._format_acoustic_context(enriched)
+    assert "defect_timeline: clipping 1.25-1.75s (measured); hum 0.00-12.50s (measured)" in block
+    assert "listener_summary (model_heard): Male speech with 50 Hz hum and brief siren." in block
+
+    # Privacy & schema bounds reject paths, control chars, and invalid timeline entries
+    for bad in (
+        {"listener_summary": "Heard file /Users/private/clip.wav"},
+        {"listener_summary": "Bad\x00control"},
+        {"defect_timeline": [{"kind": "hum", "start_s": 2.0, "end_s": 1.0}]},
+        {"defect_timeline": [{"kind": "hum", "path": "/tmp/a.wav"}]},
+        {"defect_timeline": [{"kind": "hum", "start_s": 0.0, "end_s": 1.0}] * 25},
+        {"defect_timeline": [{"kind": "hum", "confidence": 1.5}]},
+        {"defect_timeline": [{"kind": "hum", "summary": "See /tmp/x.wav"}]},
+    ):
+        with pytest.raises(ValidationError):
+            AcousticContext.model_validate(bad)

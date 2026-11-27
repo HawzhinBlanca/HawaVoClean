@@ -1789,3 +1789,413 @@ def test_cli_main_supports_regional_and_parent_followup_request_payloads(
     reg_summary = json.loads((reg_out / "summary.json").read_text())
     assert "parent_job_id" not in reg_summary
     assert reg_summary["time_range"] == {"start_s": 0.1, "end_s": 0.4}
+
+
+def test_build_audio_evidence_summary_enriches_defect_timeline_and_observation() -> None:
+    report = _sample_engine_report(hum_hz=50.0)
+    timeline = [
+        {
+            "kind": "clipping",
+            "start_s": 0.25,
+            "end_s": 0.75,
+            "severity": "warning",
+            "status": "measured",
+            "method": "peak_scan",
+            "confidence": 1.0,
+            "summary": "Clipped peak in /Users/private/secret.wav",
+        },
+        {
+            "kind": "click",
+            "start_s": 1.2,
+            "end_s": 1.35,
+            "severity": "info",
+            "status": "model_detected",
+            "method": "aadd",
+            "confidence": 0.88,
+            "summary": "Short transient click.",
+        },
+        # Invalid span must be dropped cleanly
+        {"kind": "bad", "start_s": 2.0, "end_s": 1.0, "status": "measured"},
+    ]
+    observation = {
+        "available": True,
+        "model": "gemma-4-e4b",
+        "clip_start_s": 0.0,
+        "clip_end_s": 5.0,
+        "summary": "Male speech with faint 50 Hz hum and a distant dog bark.",
+        "sounds_heard": ["speech", "dog barking", "hum"],
+        "speech_present": True,
+        "target_queried": None,
+        "target_present": None,
+        "confidence": 0.84,
+        "status": "model_heard",
+    }
+    summary = edit.build_audio_evidence_summary(
+        report, defect_timeline=timeline, audio_observation=observation
+    )
+    assert len(summary["defect_timeline"]) == 2
+    assert summary["defect_timeline"][0]["status"] == "measured"
+    assert summary["defect_timeline"][1]["status"] == "model_detected"
+    assert "/Users/" not in json.dumps(summary)
+    assert summary["audio_observation"]["status"] == "model_heard"
+    assert summary["audio_observation"]["sounds_heard"] == ["speech", "dog barking", "hum"]
+    assert any("model-heard" in note.lower() for note in summary["uncertainty"])
+    # Idempotent round-trip & <= 16 KiB bound
+    assert edit.build_audio_evidence_summary(summary) == summary
+    assert len(json.dumps(summary, sort_keys=True).encode()) <= 16384
+
+
+def test_explain_enriches_with_defect_timeline_and_local_audio_listener(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source, _ = recording(tmp_path)
+    report = _sample_engine_report(hum_hz=50.0, spread_db=6.53)
+    listener_calls: list[dict[str, Any]] = []
+    timeline_calls: list[Path] = []
+
+    def fake_timeline(audio_path: Path) -> list[dict[str, Any]]:
+        timeline_calls.append(audio_path)
+        return [
+            {
+                "kind": "hum",
+                "start_s": 0.0,
+                "end_s": 0.6,
+                "severity": "warning",
+                "status": "measured",
+                "method": "narrowband_50hz",
+                "confidence": 0.95,
+                "summary": "Steady 50 Hz mains hum across the clip.",
+            }
+        ]
+
+    def fake_listener(
+        audio_path: Path,
+        *,
+        question: str,
+        target_sound: str | None = None,
+        region: tuple[float, float] | None = None,
+    ) -> dict[str, Any]:
+        listener_calls.append(
+            {"path": audio_path, "question": question, "target": target_sound, "region": region}
+        )
+        return {
+            "available": True,
+            "model": "gemma-4-e4b",
+            "clip_start_s": 0.1,
+            "clip_end_s": 0.4,
+            "summary": "Clear speech with steady electrical hum and a brief click.",
+            "sounds_heard": ["speech", "electrical hum", "click"],
+            "speech_present": True,
+            "target_queried": target_sound,
+            "target_present": None,
+            "confidence": 0.86,
+            "status": "model_heard",
+        }
+
+    monkeypatch.setattr(edit, "_plan", lambda *_, **__: pytest.fail("Explain skips LLM planner"))
+    out = tmp_path / "explain-enriched"
+    manifest = edit.run_website_edit(
+        source,
+        out,
+        instruction="What needs fixing?",
+        audio_evidence=report,
+        region={"start_s": 0.1, "end_s": 0.4},
+        timeline_fn=fake_timeline,
+        listener_fn=fake_listener,
+    )
+    assert manifest["outcome"] == "explain"
+    assert len(timeline_calls) == 1
+    assert len(listener_calls) == 1
+    assert listener_calls[0]["region"] == (0.1, 0.4)
+    summary = json.loads((out / "summary.json").read_text())
+    assert "50 Hz" in summary["explanation"]
+    assert "What the local audio listener heard:" in summary["explanation"]
+    assert "steady electrical hum" in summary["explanation"]
+    assert len(summary["defect_timeline"]) == 1
+    assert summary["audio_observation"]["status"] == "model_heard"
+    assert summary["evidence_summary"]["audio_observation"]["status"] == "model_heard"
+
+
+def test_absent_event_guard_clarifies_instead_of_fabricating_separation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, configured: list[str]
+) -> None:
+    del configured
+    source, _ = recording(tmp_path)
+    monkeypatch.setattr(edit, "_plan", lambda _r: planned(operation="remove", target="dog barking"))
+    monkeypatch.setattr(
+        edit,
+        "separate_audio",
+        lambda *_a, **_k: pytest.fail("Must refuse bogus separation when target is absent"),
+    )
+
+    def absent_listener(
+        _path: Path,
+        *,
+        question: str,
+        target_sound: str | None = None,
+        region: tuple[float, float] | None = None,
+    ) -> dict[str, Any]:
+        assert "dog barking" in question
+        assert target_sound == "dog barking"
+        assert region is None
+        return {
+            "available": True,
+            "model": "gemma-4-e4b",
+            "clip_start_s": 0.0,
+            "clip_end_s": 0.6,
+            "summary": "Only clean speech and soft room tone are heard.",
+            "sounds_heard": ["speech", "room tone"],
+            "speech_present": True,
+            "target_queried": "dog barking",
+            "target_present": False,
+            "confidence": 0.85,
+            "status": "model_heard",
+        }
+
+    out = tmp_path / "absent-guard"
+    result = edit.run_website_edit(
+        source,
+        out,
+        instruction="remove dog barking",
+        listener_fn=absent_listener,
+    )
+    assert result["outcome"] == "needs_clarification"
+    assert result["needs_clarification"] is True
+    assert "dog barking" in result["question"]
+    assert "speech" in result["question"]
+    assert "time region" in result["question"].lower() or "force" in result["question"].lower()
+    assert not (out / "manifest.json").exists()
+    assert {p.name for p in out.iterdir()} == {"phase.json", "summary.json"}
+
+
+def test_absent_event_guard_allows_low_confidence_or_explicit_span_anchor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, configured: list[str]
+) -> None:
+    del configured
+    source, _ = recording(tmp_path)
+    monkeypatch.setattr(edit, "_plan", lambda _r: planned(operation="remove", target="dog barking"))
+    sep_calls: list[dict[str, Any]] = []
+
+    def fake_sep(src: Path, output: Path, **kwargs: Any) -> dict[str, Any]:
+        sep_calls.append(kwargs)
+        audio, sr = _read(src)
+        sf.write(output, (audio * 0.5).T, sr, subtype="FLOAT")
+        sf.write(kwargs["companion_output_path"], (audio * 0.5).T, sr, subtype="FLOAT")
+        return provenance("remove")
+
+    monkeypatch.setattr(edit, "separate_audio", fake_sep)
+
+    # 1) Low confidence (< 0.7) does NOT block separation
+    out_low = tmp_path / "low-conf"
+    manifest_low = edit.run_website_edit(
+        source,
+        out_low,
+        instruction="remove dog barking",
+        listener_fn=lambda *_a, **_k: {
+            "available": True,
+            "target_present": False,
+            "confidence": 0.55,
+            "sounds_heard": ["speech"],
+            "status": "model_heard",
+        },
+    )
+    assert manifest_low["outcome"] == "processed"
+    assert len(sep_calls) == 1
+    assert "anchors" not in sep_calls[0]
+
+    # 2) Explicit span anchor overrides absent-event guard AND passes anchors to separate_audio
+    out_anchor = tmp_path / "anchored"
+    manifest_anchor = edit.run_website_edit(
+        source,
+        out_anchor,
+        instruction="remove dog barking",
+        region={"start_s": 0.1, "end_s": 0.4},
+        listener_fn=lambda *_a, **_k: pytest.fail(
+            "Explicit user span anchor should override absent-event guard"
+        ),
+    )
+    assert manifest_anchor["outcome"] == "processed"
+    assert len(sep_calls) == 2
+    assert sep_calls[1]["anchors"] == [("+", 0.1, 0.4)]
+    summary_anchor = json.loads((out_anchor / "summary.json").read_text())
+    assert summary_anchor["anchors"] == [["+", 0.1, 0.4]]
+    assert summary_anchor["time_range"] == {"start_s": 0.1, "end_s": 0.4}
+
+
+def test_span_prompted_and_deictic_regional_separation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, configured: list[str]
+) -> None:
+    del configured
+    source, _ = recording(tmp_path)
+    sep_calls: list[dict[str, Any]] = []
+
+    def fake_sep(src: Path, output: Path, **kwargs: Any) -> dict[str, Any]:
+        sep_calls.append(kwargs)
+        audio, sr = _read(src)
+        sf.write(output, (audio * 0.5).T, sr, subtype="FLOAT")
+        sf.write(kwargs["companion_output_path"], (audio * 0.5).T, sr, subtype="FLOAT")
+        return provenance(kwargs["operation"])
+
+    monkeypatch.setattr(edit, "separate_audio", fake_sep)
+
+    # 1) Text span "Keep the flute at 0:00.10–0:00.40" when allow_span_separation=True
+    monkeypatch.setattr(edit, "_plan", lambda _r: planned(operation="extract", target="flute"))
+    out_text = tmp_path / "text-span"
+    manifest_text = edit.run_website_edit(
+        source,
+        out_text,
+        instruction="Keep the flute at 0:00.10–0:00.40",
+        allow_span_separation=True,
+    )
+    assert manifest_text["outcome"] == "processed"
+    assert sep_calls[0]["prompt"] == "flute"
+    assert sep_calls[0]["anchors"] == [("+", 0.1, 0.4)]
+    assert json.loads((out_text / "summary.json").read_text())["anchors"] == [["+", 0.1, 0.4]]
+
+    # 2) Deictic "Remove this sound here" with region + listener identifying clear non-speech target
+    monkeypatch.setattr(
+        edit, "_plan", lambda *_a, **_k: pytest.fail("Deictic listener match skips text LLM")
+    )
+    out_deictic = tmp_path / "deictic-ok"
+    manifest_deictic = edit.run_website_edit(
+        source,
+        out_deictic,
+        instruction="Remove this sound here",
+        region={"start_s": 0.15, "end_s": 0.45},
+        listener_fn=lambda *_a, **kw: {
+            "available": True,
+            "model": "gemma-4-e4b",
+            "clip_start_s": kw["region"][0],
+            "clip_end_s": kw["region"][1],
+            "summary": "A loud siren over speech.",
+            "sounds_heard": ["speech", "siren"],
+            "speech_present": True,
+            "confidence": 0.9,
+            "status": "model_heard",
+        },
+    )
+    assert manifest_deictic["outcome"] == "processed"
+    assert sep_calls[1]["prompt"] == "siren"
+    assert sep_calls[1]["operation"] == "remove"
+    assert sep_calls[1]["anchors"] == [("+", 0.15, 0.45)]
+    deictic_summary = json.loads((out_deictic / "summary.json").read_text())
+    assert deictic_summary["anchors"] == [["+", 0.15, 0.45]]
+    assert deictic_summary["target"] == "siren"
+
+    # 3) Deictic "Keep this sound" with no listener -> clarifies concisely naming the region
+    out_deictic_clarify = tmp_path / "deictic-clarify"
+    res_clarify = edit.run_website_edit(
+        source,
+        out_deictic_clarify,
+        instruction="Keep this sound",
+        region={"start_s": 0.15, "end_s": 0.45},
+        listener_fn=lambda *_a, **_k: {"available": False, "status": "unavailable"},
+    )
+    assert res_clarify["outcome"] == "needs_clarification"
+    assert "0:00.15–0:00.45" in res_clarify["question"]
+    assert len(sep_calls) == 2
+
+    # 4) Deictic with multiple non-speech sounds -> clarifies asking which one
+    out_deictic_multi = tmp_path / "deictic-multi"
+    res_multi = edit.run_website_edit(
+        source,
+        out_deictic_multi,
+        instruction="Remove this sound",
+        region={"start_s": 0.15, "end_s": 0.45},
+        listener_fn=lambda *_a, **_k: {
+            "available": True,
+            "sounds_heard": ["speech", "dog barking", "siren"],
+            "confidence": 0.9,
+            "status": "model_heard",
+        },
+    )
+    assert res_multi["outcome"] == "needs_clarification"
+    assert "dog barking" in res_multi["question"]
+    assert "siren" in res_multi["question"]
+    assert "0:00.15–0:00.45" in res_multi["question"]
+    assert len(sep_calls) == 2
+
+
+def test_explain_without_prior_report_uses_timeline_and_listener_and_cli_span_separation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, configured: list[str]
+) -> None:
+    import sys
+
+    del configured
+    source, _ = recording(tmp_path)
+
+    # 1) Fresh diagnosis without prior audio_evidence succeeds via timeline_fn + listener_fn
+    out_diag = tmp_path / "fresh-diag"
+    manifest_diag = edit.run_website_edit(
+        source,
+        out_diag,
+        instruction="What needs fixing?",
+        timeline_fn=lambda _p: [
+            {
+                "kind": "clipping",
+                "start_s": 0.1,
+                "end_s": 0.3,
+                "severity": "warning",
+                "status": "measured",
+                "confidence": 1.0,
+                "summary": "Peak clipping detected.",
+            }
+        ],
+        listener_fn=lambda *_a, **_k: {
+            "available": True,
+            "model": "gemma-4-e4b",
+            "clip_start_s": 0.0,
+            "clip_end_s": 0.6,
+            "summary": "Loud distorted speech with brief clipping.",
+            "sounds_heard": ["speech"],
+            "speech_present": True,
+            "confidence": 0.88,
+            "status": "model_heard",
+        },
+    )
+    assert manifest_diag["outcome"] == "explain"
+    diag_summary = json.loads((out_diag / "summary.json").read_text())
+    assert "What the local audio listener heard:" in diag_summary["explanation"]
+    assert len(diag_summary["defect_timeline"]) == 1
+
+    # 2) Hosted CLI main() with region + separation instruction wires anchors end-to-end
+    sep_calls: list[dict[str, Any]] = []
+
+    def fake_sep(src: Path, output: Path, **kwargs: Any) -> dict[str, Any]:
+        sep_calls.append(kwargs)
+        audio, sr = _read(src)
+        sf.write(output, (audio * 0.5).T, sr, subtype="FLOAT")
+        sf.write(kwargs["companion_output_path"], (audio * 0.5).T, sr, subtype="FLOAT")
+        return provenance("extract")
+
+    monkeypatch.setattr(edit, "_plan", lambda _r: planned(operation="extract", target="flute"))
+    monkeypatch.setattr(edit, "separate_audio", fake_sep)
+    monkeypatch.setattr(signal, "signal", lambda *_: None)
+    req_file = tmp_path / "span-sep-req.json"
+    req_file.write_text(
+        json.dumps(
+            {
+                "instruction": "Keep the flute",
+                "region": {"start_s": 0.1, "end_s": 0.4},
+            }
+        )
+    )
+    out_cli = tmp_path / "cli-span-sep"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "website_edit",
+            "--source",
+            str(source),
+            "--output-directory",
+            str(out_cli),
+            "--request-file",
+            str(req_file),
+        ],
+    )
+    edit.main()
+    assert len(sep_calls) == 1
+    assert sep_calls[0]["anchors"] == [("+", 0.1, 0.4)]
+    cli_summary = json.loads((out_cli / "summary.json").read_text())
+    assert cli_summary["anchors"] == [["+", 0.1, 0.4]]

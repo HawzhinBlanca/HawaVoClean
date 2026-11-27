@@ -24,7 +24,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -41,6 +41,9 @@ MAX_DURATION_S = 3600.0
 MAX_FILE_SIZE_BYTES = 4 * 1024**3
 WORKER_MAX_DURATION_S = 120.0
 MAX_CHANNELS = 2
+MAX_ANCHORS = 8
+MIN_ANCHOR_DURATION_S = 0.05
+Anchor = tuple[Literal["+", "-"], float, float]
 PYTHON_ENV = "HAWAVOCLEAN_AUDIOGHOST_PYTHON"
 ROOT_ENV = "HAWAVOCLEAN_AUDIOGHOST_ROOT"
 _ENGINE_BLOBS = {
@@ -458,6 +461,9 @@ def _run_supervised_worker(
         return metadata
     finally:
         supervisor.close()
+        if process.poll() is None:
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                process.wait(timeout=1.0)
         for stream in (process.stdin, process.stdout, process.stderr):
             with contextlib.suppress(OSError):
                 stream.close()
@@ -687,6 +693,48 @@ def _validate_output_stem(
                 raise SeparationError("The separated stem contains invalid sample values.")
 
 
+def _validate_anchors(
+    anchors: Sequence[Anchor] | None, *, duration_s: float
+) -> list[list[Any]] | None:
+    """Validate optional SAM-Audio temporal span anchors strictly against source duration."""
+    if anchors is None:
+        return None
+    if isinstance(anchors, (str, bytes)) or not isinstance(anchors, Sequence):
+        raise SeparationError("Separation anchors must be a sequence of (token, start_s, end_s).")
+    items = list(anchors)
+    if not items:
+        return None
+    if len(items) > MAX_ANCHORS:
+        raise SeparationError(f"Provide at most {MAX_ANCHORS} separation time anchors.")
+    normalized: list[list[Any]] = []
+    for item in items:
+        if not isinstance(item, (tuple, list)) or len(item) != 3:
+            raise SeparationError("Each separation anchor must be (token, start_s, end_s).")
+        token, raw_start, raw_end = item
+        if not isinstance(token, str) or token not in {"+", "-"}:
+            raise SeparationError("Separation anchor tokens must be '+' or '-'.")
+        if (
+            isinstance(raw_start, bool)
+            or isinstance(raw_end, bool)
+            or not isinstance(raw_start, (int, float))
+            or not isinstance(raw_end, (int, float))
+        ):
+            raise SeparationError("Separation anchor timestamps must be finite numbers.")
+        start_s, end_s = float(raw_start), float(raw_end)
+        if not (math.isfinite(start_s) and math.isfinite(end_s)):
+            raise SeparationError("Separation anchor timestamps must be finite numbers.")
+        if start_s < 0.0 or end_s <= start_s or end_s > duration_s:
+            raise SeparationError(
+                "Separation anchors must satisfy 0.0 <= start_s < end_s <= duration_s."
+            )
+        if (end_s - start_s) < MIN_ANCHOR_DURATION_S - 1e-9:
+            raise SeparationError(
+                f"Each separation anchor must span at least {MIN_ANCHOR_DURATION_S:g} seconds."
+            )
+        normalized.append([token, start_s, end_s])
+    return normalized
+
+
 def separate_audio(
     input_path: Path | str,
     output_path: Path | str,
@@ -702,13 +750,15 @@ def separate_audio(
     timeout_s: float = 1800.0,
     companion_output_path: Path | str | None = None,
     engine: Literal["auto", "sam"] = "auto",
+    anchors: Sequence[tuple[Literal["+", "-"], float, float]] | None = None,
 ) -> dict[str, Any]:
     """Write one validated selected stem; refuse overwrite and silent fallback.
 
     Routes clear vocal/music prompts to local MIT Mel-Band RoFormer (MLX) when
     available, and routes open-vocabulary SFX (or vocal fallback when RoFormer
-    is not installed) to AudioGhost SAM-Audio. Input is decoded WAV up to
-    ``WORKER_MAX_DURATION_S`` per pass (longer clips stream via ``audio_edit``).
+    is not installed, or any request with temporal ``anchors``) to AudioGhost
+    SAM-Audio. Input is decoded WAV up to ``WORKER_MAX_DURATION_S`` per pass
+    (longer clips stream via ``audio_edit``).
     """
     from hawavoclean.separation import roformer
 
@@ -731,11 +781,14 @@ def separate_audio(
         raise SeparationError("Choose distinct new files for the separated sounds.")
     with validate_audio_file(source, max_duration_s=WORKER_MAX_DURATION_S) as audio:
         expected = (audio.samplerate, audio.channels, audio.frames)
+        duration_s = audio.frames / audio.samplerate
+    validated_anchors = _validate_anchors(anchors, duration_s=duration_s)
 
     target_stem = roformer.classify_vocal_music_prompt(prompt, operation)
     if (
         engine == "auto"
         and companion is None
+        and not validated_anchors
         and target_stem is not None
         and device != "cuda"
         and roformer.probe_roformer_runtime().available
@@ -770,6 +823,7 @@ def separate_audio(
                 "seed": seed,
                 "device": device,
                 **({"complement_output": str(other_candidate)} if companion is not None else {}),
+                **({"anchors": validated_anchors} if validated_anchors is not None else {}),
             },
             timeout_s=timeout_s,
             progress=progress,
@@ -815,4 +869,5 @@ def separate_audio(
         "channels": expected[1],
         "samples": expected[2],
         "qualification": "experimental_unqualified",
+        **({"anchors": validated_anchors} if validated_anchors is not None else {}),
     }

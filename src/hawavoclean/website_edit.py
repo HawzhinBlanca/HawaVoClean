@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib
 import inspect
 import json
 import math
@@ -17,7 +18,7 @@ import signal
 import tempfile
 import time
 import urllib.request
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -262,8 +263,47 @@ _PROVENANCE = frozenset(
         "model_format",
         "qualification",
         "operation",
+        "anchors",
     }
 )
+_DEICTIC_SEPARATION_RE = re.compile(
+    r"^\s*(?:please\s+)?(?P<verb>keep|extract|isolate|separate|remove|delete|eliminate)\s+"
+    r"(?:(?:this|that)\s+(?:sound|instrument|effect)"
+    r"|the\s+sound(?:\s+(?:right\s+)?here|\s+(?:in|from|at|on)\s+(?:this|that|the|selected)\s+(?:region|section|spot|part|passage))"
+    r"|(?:this|that)\s+(?:right\s+)?here)"
+    r"(?:\s+(?:right\s+)?here)?"
+    r"(?:\s+(?:in|from|at|on)\s+(?:this|that|the|selected)\s+(?:region|section|spot|part|passage))?"
+    r"(?:\s+(?:right\s+)?here)?[.!?]?\s*$",
+    re.IGNORECASE,
+)
+_SPEECH_LABELS = frozenset(
+    {
+        "speech",
+        "voice",
+        "voices",
+        "speaking",
+        "talking",
+        "dialogue",
+        "dialog",
+        "human voice",
+        "human speech",
+        "person speaking",
+        "man speaking",
+        "woman speaking",
+        "narration",
+        "narrator",
+        "silence",
+        "none",
+        "unknown",
+    }
+)
+_DEFECT_STATUSES = frozenset({"measured", "estimated", "model_detected"})
+_OBSERVATION_STATUSES = frozenset({"model_heard", "unavailable", "error"})
+_ABSENT_GUARD_CONFIDENCE_THRESHOLD = 0.7
+_LISTENER_UNCERTAINTY_NOTE = (
+    "Local audio listener observations are model-heard cues, not exact DSP measurements."
+)
+Anchor = tuple[Literal["+", "-"], float, float]
 
 
 class NeedsClarification(ValueError):
@@ -282,6 +322,8 @@ class EditPlan:
     time_range: dict[str, float] | None = None
     evidence_summary: dict[str, Any] | None = None
     revision_of: dict[str, Any] | None = None
+    anchors: tuple[Anchor, ...] = ()
+    audio_observation: dict[str, Any] | None = None
 
 
 def _safe_text(value: Any, *, max_len: int = 300) -> str | None:
@@ -321,10 +363,260 @@ def _format_timestamp(seconds: float) -> str:
     return f"{minutes}:{remainder:05.2f}"
 
 
-def build_audio_evidence_summary(report: dict[str, Any]) -> dict[str, Any]:
+def _load_audio_listener_module() -> Any | None:
+    try:
+        return importlib.import_module("hawavoclean.audio_listener")
+    except ImportError:
+        return None
+
+
+def _sanitize_defect_timeline(
+    items: Sequence[Mapping[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    if items is None or isinstance(items, (str, bytes)):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in list(items)[:24]:
+        if not isinstance(item, Mapping):
+            continue
+        kind = _safe_text(item.get("kind"), max_len=40)
+        start_s = _safe_float(item.get("start_s"), digits=3)
+        end_s = _safe_float(item.get("end_s"), digits=3)
+        if not kind or start_s is None or end_s is None or start_s < 0.0 or end_s <= start_s:
+            continue
+        raw_status = item.get("status")
+        status = (
+            raw_status
+            if isinstance(raw_status, str) and raw_status in _DEFECT_STATUSES
+            else "estimated"
+        )
+        severity = "warning" if item.get("severity") == "warning" else "info"
+        method = _safe_text(item.get("method"), max_len=60) or "dsp"
+        raw_conf = _safe_float(item.get("confidence"), digits=3)
+        confidence = raw_conf if (raw_conf is not None and 0.0 <= raw_conf <= 1.0) else None
+        summary = _safe_text(item.get("summary"), max_len=200)
+        record: dict[str, Any] = {
+            "kind": kind,
+            "start_s": start_s,
+            "end_s": end_s,
+            "severity": severity,
+            "status": status,
+            "method": method,
+            "confidence": confidence,
+            "summary": summary,
+        }
+        out.append(record)
+    return out
+
+
+def _observation_to_dict(obs: Any) -> dict[str, Any] | None:
+    if obs is None:
+        return None
+    raw: Mapping[str, Any]
+    if isinstance(obs, Mapping):
+        raw = obs
+    elif hasattr(obs, "to_dict") and callable(obs.to_dict):
+        converted = obs.to_dict()
+        if not isinstance(converted, Mapping):
+            return None
+        raw = converted
+    else:
+        raw = {
+            "available": getattr(obs, "available", False),
+            "model": getattr(obs, "model", None),
+            "clip_start_s": getattr(obs, "clip_start_s", None),
+            "clip_end_s": getattr(obs, "clip_end_s", None),
+            "summary": getattr(obs, "summary", None),
+            "sounds_heard": getattr(obs, "sounds_heard", ()),
+            "speech_present": getattr(obs, "speech_present", None),
+            "target_queried": getattr(obs, "target_queried", None),
+            "target_present": getattr(obs, "target_present", None),
+            "confidence": getattr(obs, "confidence", None),
+            "status": getattr(obs, "status", None),
+            "reason": getattr(obs, "reason", None),
+        }
+    available = bool(raw.get("available"))
+    raw_status = raw.get("status")
+    status = (
+        raw_status
+        if isinstance(raw_status, str) and raw_status in _OBSERVATION_STATUSES
+        else ("model_heard" if available else "unavailable")
+    )
+    sounds_raw = raw.get("sounds_heard")
+    sounds_heard: list[str] = []
+    if isinstance(sounds_raw, (list, tuple)):
+        for s in sounds_raw[:12]:
+            clean = _safe_text(s, max_len=60)
+            if clean and clean not in sounds_heard:
+                sounds_heard.append(clean)
+    raw_conf = _safe_float(raw.get("confidence"), digits=3)
+    confidence = raw_conf if (raw_conf is not None and 0.0 <= raw_conf <= 1.0) else None
+    speech_present = raw.get("speech_present")
+    target_present = raw.get("target_present")
+    clip_start_s = _safe_float(raw.get("clip_start_s"), digits=3)
+    clip_end_s = _safe_float(raw.get("clip_end_s"), digits=3)
+    if clip_start_s is not None and clip_start_s < 0.0:
+        clip_start_s = None
+    if clip_end_s is not None and (
+        clip_end_s < 0.0 or (clip_start_s is not None and clip_end_s < clip_start_s)
+    ):
+        clip_end_s = None
+    return {
+        "available": available,
+        "model": _safe_text(raw.get("model"), max_len=80),
+        "clip_start_s": clip_start_s,
+        "clip_end_s": clip_end_s,
+        "summary": _safe_text(raw.get("summary"), max_len=400),
+        "sounds_heard": sounds_heard,
+        "speech_present": speech_present if isinstance(speech_present, bool) else None,
+        "target_queried": _safe_text(raw.get("target_queried"), max_len=120),
+        "target_present": target_present if isinstance(target_present, bool) else None,
+        "confidence": confidence,
+        "status": status,
+    }
+
+
+def _compute_defect_timeline(
+    source: Path,
+    *,
+    timeline_fn: Callable[..., Sequence[Mapping[str, Any]]] | None = None,
+) -> list[dict[str, Any]] | None:
+    if timeline_fn is not None:
+        try:
+            return _sanitize_defect_timeline(timeline_fn(source))
+        except (OSError, RuntimeError, ValueError):
+            return None
+    mod = _load_audio_listener_module()
+    if mod is None or not hasattr(mod, "build_defect_timeline"):
+        return None
+    try:
+        return _sanitize_defect_timeline(mod.build_defect_timeline(source))
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _listen_to_audio(
+    source: Path,
+    *,
+    question: str,
+    target_sound: str | None = None,
+    region: tuple[float, float] | None = None,
+    listener_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any] | None:
+    if listener_fn is not None:
+        try:
+            raw = listener_fn(
+                source,
+                question=question,
+                target_sound=target_sound,
+                region=region,
+            )
+        except (OSError, RuntimeError, ValueError):
+            return None
+        return _observation_to_dict(raw)
+    mod = _load_audio_listener_module()
+    if (
+        mod is None
+        or not hasattr(mod, "probe_audio_listener_runtime")
+        or not hasattr(mod, "listen_to_audio_clip")
+    ):
+        return None
+    try:
+        status = mod.probe_audio_listener_runtime()
+        if not getattr(status, "available", False):
+            return None
+        raw = mod.listen_to_audio_clip(
+            source,
+            question=question,
+            target_sound=target_sound,
+            region=region,
+        )
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return _observation_to_dict(raw)
+
+
+def _pick_deictic_non_speech_targets(
+    observation: Mapping[str, Any] | None,
+) -> list[str]:
+    obs = _observation_to_dict(observation)
+    if obs is None or not obs["available"] or obs["status"] != "model_heard":
+        return []
+    if obs["confidence"] is not None and obs["confidence"] < 0.5:
+        return []
+    candidates: list[str] = []
+    for sound in obs["sounds_heard"]:
+        lowered = sound.strip().lower()
+        if not lowered or lowered in _SPEECH_LABELS:
+            continue
+        if any(char.isalpha() and not char.isascii() for char in sound):
+            continue
+        if re.search(r"\b(?:and|or|plus|then|except|but)\b|[,;]", sound, re.IGNORECASE):
+            continue
+        if sound not in candidates:
+            candidates.append(sound)
+    return candidates
+
+
+def _format_listener_note(obs: Mapping[str, Any]) -> str | None:
+    if not obs.get("available") or obs.get("status") != "model_heard":
+        return None
+    summary = _safe_text(obs.get("summary"), max_len=240)
+    sounds = [
+        clean
+        for item in (obs.get("sounds_heard") or [])[:6]
+        if (clean := _safe_text(item, max_len=50)) is not None
+    ]
+    if summary:
+        if sounds and not any(s.lower() in summary.lower() for s in sounds):
+            return f"What the local audio listener heard: {summary} (sounds: {', '.join(sounds)})."
+        return f"What the local audio listener heard: {summary}"
+    if sounds:
+        return f"What the local audio listener heard: {', '.join(sounds)}."
+    return None
+
+
+def _bounded_evidence_summary(summary: dict[str, Any]) -> dict[str, Any]:
+    encoded = json.dumps(summary, sort_keys=True, allow_nan=False)
+    if len(encoded.encode()) > 16384 and isinstance(summary.get("defect_timeline"), list):
+        timeline = list(summary["defect_timeline"])
+        while timeline and len(encoded.encode()) > 16384:
+            timeline.pop()
+            summary["defect_timeline"] = timeline
+            encoded = json.dumps(summary, sort_keys=True, allow_nan=False)
+    if len(encoded.encode()) > 16384 or _contains_path(encoded):
+        raise ValueError("Audio evidence summary exceeded safety bounds.")
+    return summary
+
+
+def build_audio_evidence_summary(
+    report: dict[str, Any],
+    *,
+    defect_timeline: Sequence[Mapping[str, Any]] | None = None,
+    audio_observation: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Build a bounded, path-free structured evidence summary from an engine report."""
     if not isinstance(report, dict):
         raise ValueError("Audio evidence report must be a JSON object.")
+
+    effective_timeline_raw: Sequence[Mapping[str, Any]] | None = (
+        defect_timeline
+        if defect_timeline is not None
+        else (
+            report.get("defect_timeline")
+            if isinstance(report.get("defect_timeline"), list)
+            else None
+        )
+    )
+    effective_obs_raw: Mapping[str, Any] | None = (
+        audio_observation
+        if audio_observation is not None
+        else (
+            report.get("audio_observation")
+            if isinstance(report.get("audio_observation"), Mapping)
+            else None
+        )
+    )
 
     # Idempotent sanitization if an already-built evidence summary is passed in.
     if (
@@ -333,7 +625,11 @@ def build_audio_evidence_summary(report: dict[str, Any]) -> dict[str, Any]:
         and isinstance(report.get("decisions"), dict)
         and isinstance(report.get("timestamps"), dict)
     ):
-        return _sanitize_existing_evidence_summary(report)
+        return _sanitize_existing_evidence_summary(
+            report,
+            defect_timeline=effective_timeline_raw,
+            audio_observation=effective_obs_raw,
+        )
 
     raw_outcome = report.get("outcome") or report.get("selectedOutcome")
     outcome = raw_outcome if raw_outcome in ("processed", "preserved_original") else "unknown"
@@ -607,6 +903,22 @@ def build_audio_evidence_summary(report: dict[str, Any]) -> dict[str, Any]:
         if safe_lim and safe_lim not in uncertainty:
             uncertainty.append(safe_lim)
 
+    sanitized_timeline = (
+        _sanitize_defect_timeline(effective_timeline_raw)
+        if effective_timeline_raw is not None
+        else None
+    )
+    sanitized_obs = (
+        _observation_to_dict(effective_obs_raw) if effective_obs_raw is not None else None
+    )
+    if (
+        sanitized_obs is not None
+        and sanitized_obs["available"]
+        and sanitized_obs["status"] == "model_heard"
+        and _LISTENER_UNCERTAINTY_NOTE not in uncertainty
+    ):
+        uncertainty.append(_LISTENER_UNCERTAINTY_NOTE)
+
     evidence_sufficient = bool(
         outcome != "unknown"
         or compared
@@ -618,6 +930,12 @@ def build_audio_evidence_summary(report: dict[str, Any]) -> dict[str, Any]:
         or noise_info["flagged"]
         or echo_info["flagged"]
         or any(v is not None for v in loudness_info.values())
+        or bool(sanitized_timeline)
+        or (
+            sanitized_obs is not None
+            and sanitized_obs["available"]
+            and sanitized_obs["status"] == "model_heard"
+        )
     )
     if not evidence_sufficient:
         uncertainty.append("No measured audio findings are available for this recording yet.")
@@ -663,13 +981,19 @@ def build_audio_evidence_summary(report: dict[str, Any]) -> dict[str, Any]:
         "uncertainty": uncertainty[:10],
         "evidence_sufficient": evidence_sufficient,
     }
-    encoded = json.dumps(summary, sort_keys=True, allow_nan=False)
-    if len(encoded.encode()) > 16384 or _contains_path(encoded):
-        raise ValueError("Audio evidence summary exceeded safety bounds.")
-    return summary
+    if sanitized_timeline is not None:
+        summary["defect_timeline"] = sanitized_timeline
+    if sanitized_obs is not None:
+        summary["audio_observation"] = sanitized_obs
+    return _bounded_evidence_summary(summary)
 
 
-def _sanitize_existing_evidence_summary(report: dict[str, Any]) -> dict[str, Any]:
+def _sanitize_existing_evidence_summary(
+    report: dict[str, Any],
+    *,
+    defect_timeline: Sequence[Mapping[str, Any]] | None = None,
+    audio_observation: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Re-validate and scrub an already-constructed audio evidence summary."""
     raw_outcome = report.get("outcome")
     outcome = raw_outcome if raw_outcome in ("processed", "preserved_original") else "unknown"
@@ -836,10 +1160,23 @@ def _sanitize_existing_evidence_summary(report: dict[str, Any]) -> dict[str, Any
         "uncertainty": uncertainty,
         "evidence_sufficient": bool(report.get("evidence_sufficient")),
     }
-    encoded = json.dumps(summary, sort_keys=True, allow_nan=False)
-    if len(encoded.encode()) > 16384 or _contains_path(encoded):
-        raise ValueError("Audio evidence summary exceeded safety bounds.")
-    return summary
+    sanitized_timeline = (
+        _sanitize_defect_timeline(defect_timeline) if defect_timeline is not None else None
+    )
+    sanitized_obs = (
+        _observation_to_dict(audio_observation) if audio_observation is not None else None
+    )
+    if sanitized_timeline is not None:
+        summary["defect_timeline"] = sanitized_timeline
+        if sanitized_timeline:
+            summary["evidence_sufficient"] = True
+    if sanitized_obs is not None:
+        summary["audio_observation"] = sanitized_obs
+        if sanitized_obs["available"] and sanitized_obs["status"] == "model_heard":
+            summary["evidence_sufficient"] = True
+            if _LISTENER_UNCERTAINTY_NOTE not in summary["uncertainty"]:
+                summary["uncertainty"] = [*summary["uncertainty"], _LISTENER_UNCERTAINTY_NOTE][:10]
+    return _bounded_evidence_summary(summary)
 
 
 def _is_compound_cleanup(message: str) -> bool:
@@ -973,6 +1310,25 @@ def _compose_explanation(
             parts.append(f"Outcome: original preserved ({reason}).")
         elif decisions["selected"]:
             parts.append(f"Outcome: processed with {decisions['selected']}.")
+
+    timeline = _as_list(summary.get("defect_timeline"))
+    if timeline:
+        span_bits = [
+            f"{item['kind']} ({_format_timestamp(item['start_s'])}–{_format_timestamp(item['end_s'])}, {item.get('status', 'estimated')})"
+            for item in timeline[:3]
+            if isinstance(item, dict)
+            and isinstance(item.get("kind"), str)
+            and isinstance(item.get("start_s"), (int, float))
+            and isinstance(item.get("end_s"), (int, float))
+        ]
+        if span_bits:
+            parts.append("Localized defect spans: " + "; ".join(span_bits) + ".")
+
+    obs = summary.get("audio_observation")
+    if isinstance(obs, Mapping):
+        listener_note = _format_listener_note(obs)
+        if listener_note:
+            parts.append(listener_note)
 
     if not parts:
         parts.append("Available audio evidence is inconclusive; no specific finding was recorded.")
@@ -1248,6 +1604,8 @@ def resolve_plan(
     previous_result: dict[str, Any] | None = None,
     time_range: dict[str, float] | None = None,
     allow_regional_cleanup: bool = False,
+    allow_span_separation: bool = False,
+    audio_observation: Mapping[str, Any] | None = None,
 ) -> EditPlan:
     """Use installed local AI or clearly labelled narrow English rules only."""
     request = AudioPlanRequest(
@@ -1257,12 +1615,15 @@ def resolve_plan(
     explain_intent = _classify_explain_intent(request.message)
     if explain_intent is not None:
         source_report = audio_evidence if audio_evidence is not None else previous_result
-        if source_report is None:
+        if source_report is None and audio_observation is None:
             raise NeedsClarification(
                 "No measured audio report is available yet. Run Analyze & Auto Clean first, "
                 "then ask what was found or changed."
             )
-        evidence_summary = build_audio_evidence_summary(source_report)
+        evidence_summary = build_audio_evidence_summary(
+            source_report if source_report is not None else {},
+            audio_observation=audio_observation,
+        )
         if not evidence_summary["evidence_sufficient"]:
             raise NeedsClarification(
                 "No measured audio findings are available for this recording yet. "
@@ -1276,27 +1637,76 @@ def resolve_plan(
             provider="evidence",
             explanation=_compose_explanation(explain_intent, evidence_summary),
             fallback_reason=None,
+            time_range=validated_region,
             evidence_summary=evidence_summary,
+            audio_observation=evidence_summary.get("audio_observation"),
         )
 
     plan_message = request.message
     span, stripped, problem = _extract_time_range(request.message, None)
-    if allow_regional_cleanup:
+    allow_regions = allow_regional_cleanup or allow_span_separation
+    if allow_regions:
         if problem:
             raise NeedsClarification(problem)
         if span is not None:
             text_region = _validated_time_range({"start_s": span.start_s, "end_s": span.end_s})
             if validated_region is not None and validated_region != text_region:
                 raise NeedsClarification(
-                    "Please provide a single consistent start and end time for regional cleanup."
+                    "Please provide a single consistent start and end time for regional editing."
                 )
             validated_region = text_region
             plan_message = stripped.strip() or "clean noise"
         elif validated_region is not None:
+            deictic_match = _DEICTIC_SEPARATION_RE.fullmatch(request.message)
+            if deictic_match:
+                verb = deictic_match.group("verb").lower()
+                deictic_op: Literal["extract", "remove"] = (
+                    "extract" if verb in {"keep", "extract", "isolate", "separate"} else "remove"
+                )
+                if not allow_span_separation:
+                    raise NeedsClarification(
+                        "Time-range editing is currently supported for speech cleanup only, not sound separation."
+                    )
+                region_label = (
+                    f"{_format_timestamp(validated_region['start_s'])}–"
+                    f"{_format_timestamp(validated_region['end_s'])}"
+                )
+                candidates = _pick_deictic_non_speech_targets(audio_observation)
+                if len(candidates) == 1:
+                    chosen = candidates[0]
+                    action_word = "Keep" if deictic_op == "extract" else "Remove"
+                    return EditPlan(
+                        operation=deictic_op,
+                        target=chosen,
+                        cleanup_profile=None,
+                        strength=1.0,
+                        provider="audio_listener",
+                        explanation=f"{action_word} '{chosen}' anchored to {region_label}.",
+                        fallback_reason=None,
+                        time_range=validated_region,
+                        anchors=(("+", validated_region["start_s"], validated_region["end_s"]),),
+                        audio_observation=_observation_to_dict(audio_observation),
+                    )
+                action_lower = "keep" if deictic_op == "extract" else "remove"
+                if len(candidates) > 1:
+                    raise NeedsClarification(
+                        f"Multiple non-speech sounds were heard in {region_label} "
+                        f"({', '.join(candidates[:4])}). Which one sound should I {action_lower}?"
+                    )
+                raise NeedsClarification(
+                    f"Please name the sound you want to {action_lower} in {region_label} "
+                    "(for example, 'dog barking', 'flute', or 'siren')."
+                )
             cleaned_region_msg = re.sub(
-                r"\b(?:in|on|for|of)?\s*(?:this|the|that|selected)\s+(?:region|section)\b",
+                r"\b(?:in|on|for|of|from|at)?\s*(?:this|the|that|selected)\s+(?:region|section|spot|part|passage)\b",
                 "",
                 request.message,
+                flags=re.IGNORECASE,
+            ).strip()
+            cleaned_region_msg = re.sub(
+                r"\b(?:right\s+)?here\b",
+                "",
+                cleaned_region_msg,
                 flags=re.IGNORECASE,
             ).strip()
             cleaned_region_msg = re.sub(r"\s{2,}", " ", cleaned_region_msg).strip(" .,!?")
@@ -1428,7 +1838,7 @@ def resolve_plan(
                 "Use gentle cleanup for adjustable strength, or request full neural noise cleanup."
             )
     else:
-        if validated_region is not None:
+        if validated_region is not None and not allow_span_separation:
             raise NeedsClarification(
                 "Time-range editing is currently supported for speech cleanup only, not sound separation."
             )
@@ -1445,6 +1855,15 @@ def resolve_plan(
             raise NeedsClarification(
                 "Separate one sound first. Speech cleanup and blending are separate choices."
             )
+    plan_anchors: tuple[Anchor, ...] = (
+        (("+", validated_region["start_s"], validated_region["end_s"]),)
+        if (
+            plan.operation in {"extract", "remove"}
+            and validated_region is not None
+            and allow_span_separation
+        )
+        else ()
+    )
     return EditPlan(
         plan.operation,
         plan.target,
@@ -1454,6 +1873,7 @@ def resolve_plan(
         plan.explanation,
         plan.fallback_reason,
         time_range=validated_region,
+        anchors=plan_anchors,
     )
 
 
@@ -1762,14 +2182,35 @@ def run_website_edit(
     audio_evidence: dict[str, Any] | None = None,
     previous_result: dict[str, Any] | None = None,
     time_range: dict[str, float] | None = None,
+    region: dict[str, float] | None = None,
     allow_regional_cleanup: bool = False,
+    allow_span_separation: bool | None = None,
     parent_job_id: str | None = None,
+    listener_fn: Callable[..., Any] | None = None,
+    timeline_fn: Callable[..., Sequence[Mapping[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Produce immutable native-rate artifacts, a read-only explanation, or a bounded clarification."""
     if not isinstance(instruction, str) or not 1 <= len(instruction.strip()) <= 2000:
         raise ValueError("Describe a change using 1–2000 characters.")
     if isinstance(timeout_s, bool) or not math.isfinite(timeout_s) or not 0 < timeout_s <= 3600:
         raise ValueError("Invalid processing deadline.")
+    validated_time_range = _validated_time_range(time_range)
+    validated_region_arg = _validated_time_range(region)
+    if (
+        validated_time_range is not None
+        and validated_region_arg is not None
+        and validated_time_range != validated_region_arg
+    ):
+        raise ValueError("Provide a single consistent region/time_range.")
+    effective_time_range = (
+        validated_time_range if validated_time_range is not None else validated_region_arg
+    )
+    effective_allow_regional_cleanup = allow_regional_cleanup or (validated_region_arg is not None)
+    effective_allow_span_separation = (
+        allow_span_separation
+        if allow_span_separation is not None
+        else (effective_time_range is not None)
+    )
     validated_parent_job_id: str | None = None
     if parent_job_id is not None:
         if not isinstance(parent_job_id, str):
@@ -1824,22 +2265,70 @@ def run_website_edit(
 
     phase("understanding")
     with _local_environment():
+        pre_observation: dict[str, Any] | None = None
+        effective_audio_evidence = audio_evidence
+        if (
+            effective_time_range is not None
+            and effective_allow_span_separation
+            and _DEICTIC_SEPARATION_RE.fullmatch(instruction)
+        ):
+            reg_tuple = (effective_time_range["start_s"], effective_time_range["end_s"])
+            pre_observation = _listen_to_audio(
+                source,
+                question=(
+                    f"What non-speech sound is heard between "
+                    f"{_format_timestamp(reg_tuple[0])} and {_format_timestamp(reg_tuple[1])}?"
+                ),
+                target_sound=None,
+                region=reg_tuple,
+                listener_fn=listener_fn,
+            )
+        elif (
+            effective_audio_evidence is None
+            and effective_previous_result is None
+            and _classify_explain_intent(instruction) == "diagnosis"
+            and (timeline_fn is not None or listener_fn is not None)
+        ):
+            reg_tuple_opt = (
+                (effective_time_range["start_s"], effective_time_range["end_s"])
+                if effective_time_range is not None
+                else None
+            )
+            pre_timeline = _compute_defect_timeline(source, timeline_fn=timeline_fn)
+            pre_observation = _listen_to_audio(
+                source,
+                question=instruction,
+                target_sound=None,
+                region=reg_tuple_opt,
+                listener_fn=listener_fn,
+            )
+            candidate_evidence = build_audio_evidence_summary(
+                {},
+                defect_timeline=pre_timeline,
+                audio_observation=pre_observation,
+            )
+            if candidate_evidence["evidence_sufficient"]:
+                effective_audio_evidence = candidate_evidence
         try:
             if (
-                audio_evidence is None
+                effective_audio_evidence is None
                 and effective_previous_result is None
-                and time_range is None
-                and not allow_regional_cleanup
+                and effective_time_range is None
+                and not effective_allow_regional_cleanup
+                and not effective_allow_span_separation
+                and pre_observation is None
             ):
                 plan = resolve_plan(instruction, history)
             else:
                 plan = resolve_plan(
                     instruction,
                     history,
-                    audio_evidence=audio_evidence,
+                    audio_evidence=effective_audio_evidence,
                     previous_result=effective_previous_result,
-                    time_range=time_range,
-                    allow_regional_cleanup=allow_regional_cleanup,
+                    time_range=effective_time_range,
+                    allow_regional_cleanup=effective_allow_regional_cleanup,
+                    allow_span_separation=effective_allow_span_separation,
+                    audio_observation=pre_observation,
                 )
         except NeedsClarification as exc:
             question = str(exc).strip()[:700]
@@ -1863,14 +2352,21 @@ def run_website_edit(
             raise ValueError("The source recording changed during planning.")
         if plan.operation == "explain":
             manifest = _explain(
-                output_directory, plan, check, parent_job_id=validated_parent_job_id
+                output_directory,
+                plan,
+                check,
+                parent_job_id=validated_parent_job_id,
+                source=source,
+                instruction=instruction,
+                listener_fn=listener_fn,
+                timeline_fn=timeline_fn,
             )
         else:
             if (
                 plan.operation != "clean"
                 or plan.provider == "ollama"
                 or (plan.provider != "revision" and plan.fallback_reason is None)
-            ):
+            ) and plan.provider != "audio_listener":
                 _unload_chat(check)
             if plan.operation == "clean":
                 manifest = _clean(
@@ -1891,7 +2387,13 @@ def run_website_edit(
                     check,
                     deadline,
                     parent_job_id=validated_parent_job_id,
+                    listener_fn=listener_fn,
                 )
+                if manifest.get("outcome") == "needs_clarification":
+                    if hash_file(source) != source_digest:
+                        raise ValueError("The source recording changed during processing.")
+                    check()
+                    return manifest
         if hash_file(source) != source_digest:
             raise ValueError("The source recording changed during processing.")
         check()
@@ -1905,9 +2407,78 @@ def _explain(
     check: Callable[[], None],
     *,
     parent_job_id: str | None = None,
+    source: Path | None = None,
+    instruction: str = "",
+    listener_fn: Callable[..., Any] | None = None,
+    timeline_fn: Callable[..., Sequence[Mapping[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     check()
-    explanation = plan.explanation.strip()[:700]
+    evidence_summary = plan.evidence_summary
+    computed_timeline: list[dict[str, Any]] | None = None
+    computed_obs: dict[str, Any] | None = None
+
+    if source is not None and source.is_file():
+        existing_timeline = (
+            evidence_summary.get("defect_timeline")
+            if isinstance(evidence_summary, Mapping)
+            else None
+        )
+        if existing_timeline is None:
+            computed_timeline = _compute_defect_timeline(source, timeline_fn=timeline_fn)
+        existing_obs = (
+            evidence_summary.get("audio_observation")
+            if isinstance(evidence_summary, Mapping)
+            else None
+        )
+        if existing_obs is None:
+            region_tuple = (
+                (plan.time_range["start_s"], plan.time_range["end_s"])
+                if plan.time_range is not None
+                else None
+            )
+            computed_obs = _listen_to_audio(
+                source,
+                question=instruction.strip()
+                or "Describe the sounds and audio defects heard in this recording.",
+                target_sound=None,
+                region=region_tuple,
+                listener_fn=listener_fn,
+            )
+        if computed_timeline is not None or computed_obs is not None:
+            base_report = dict(evidence_summary) if isinstance(evidence_summary, Mapping) else {}
+            evidence_summary = build_audio_evidence_summary(
+                base_report,
+                defect_timeline=computed_timeline,
+                audio_observation=computed_obs,
+            )
+
+    explanation_parts = [plan.explanation.strip()] if plan.explanation.strip() else []
+    if isinstance(evidence_summary, Mapping):
+        obs_for_text = evidence_summary.get("audio_observation")
+        if isinstance(obs_for_text, Mapping):
+            listener_note = _format_listener_note(obs_for_text)
+            if listener_note and "what the local audio listener heard:" not in (
+                " ".join(explanation_parts).lower()
+            ):
+                explanation_parts.append(listener_note)
+        timeline_for_text = evidence_summary.get("defect_timeline")
+        if (
+            isinstance(timeline_for_text, list)
+            and timeline_for_text
+            and "localized defect spans:" not in (" ".join(explanation_parts).lower())
+        ):
+            span_bits = [
+                f"{item['kind']} ({_format_timestamp(item['start_s'])}–{_format_timestamp(item['end_s'])}, {item.get('status', 'estimated')})"
+                for item in timeline_for_text[:3]
+                if isinstance(item, dict)
+                and isinstance(item.get("kind"), str)
+                and isinstance(item.get("start_s"), (int, float))
+                and isinstance(item.get("end_s"), (int, float))
+            ]
+            if span_bits:
+                explanation_parts.append("Localized defect spans: " + "; ".join(span_bits) + ".")
+
+    explanation = " ".join(explanation_parts).strip()[:1000]
     if not explanation or _contains_path(explanation):
         explanation = "Audio evidence summary prepared without modifying the recording."
     summary: dict[str, Any] = {
@@ -1919,11 +2490,16 @@ def _explain(
         "outcome": "explain",
         "explanation": explanation,
         "message": explanation,
-        "evidence_summary": plan.evidence_summary,
+        "evidence_summary": evidence_summary,
         "planner": {"provider": plan.provider, "fallback_reason": plan.fallback_reason},
         "cloud_ai": False,
         "reconstruction_applied": False,
     }
+    if isinstance(evidence_summary, Mapping):
+        if isinstance(evidence_summary.get("defect_timeline"), list):
+            summary["defect_timeline"] = evidence_summary["defect_timeline"]
+        if isinstance(evidence_summary.get("audio_observation"), Mapping):
+            summary["audio_observation"] = evidence_summary["audio_observation"]
     if parent_job_id is not None:
         summary["parent_job_id"] = parent_job_id
     _json(out / "summary.json", summary)
@@ -2048,7 +2624,64 @@ def _separate(
     deadline: float,
     *,
     parent_job_id: str | None = None,
+    listener_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
+    anchors: list[Anchor] = list(plan.anchors)
+    if not anchors and plan.time_range is not None:
+        anchors = [("+", plan.time_range["start_s"], plan.time_range["end_s"])]
+
+    listener_obs: dict[str, Any] | None = plan.audio_observation
+    if not anchors:
+        guard_obs = _listen_to_audio(
+            source,
+            question=f"Is '{plan.target}' present in this recording?",
+            target_sound=plan.target,
+            region=None,
+            listener_fn=listener_fn,
+        )
+        if guard_obs is not None:
+            listener_obs = guard_obs
+            conf = guard_obs.get("confidence")
+            if (
+                guard_obs.get("available") is True
+                and guard_obs.get("target_present") is False
+                and isinstance(conf, (int, float))
+                and not isinstance(conf, bool)
+                and float(conf) >= _ABSENT_GUARD_CONFIDENCE_THRESHOLD
+            ):
+                heard_list = [
+                    str(item)
+                    for item in (guard_obs.get("sounds_heard") or [])[:6]
+                    if isinstance(item, str) and item.strip()
+                ]
+                heard_desc = (
+                    ", ".join(heard_list)
+                    if heard_list
+                    else (_safe_text(guard_obs.get("summary"), max_len=160) or "no matching sound")
+                )
+                question = (
+                    f"The local audio listener did not detect '{plan.target}' in this recording "
+                    f"(detected instead: {heard_desc}). To avoid fabricating a false separation, "
+                    "please pick a specific time region where the sound occurs or confirm if you want to force separation."
+                )[:700]
+                if _contains_path(question):
+                    question = (
+                        f"The requested sound '{plan.target}' was not detected in this recording. "
+                        "Please select a time region where the sound occurs or confirm if you want to force separation."
+                    )[:700]
+                clarify_summary: dict[str, Any] = {
+                    "version": 1,
+                    "policy_revision": POLICY,
+                    "outcome": "needs_clarification",
+                    "needs_clarification": True,
+                    "question": question,
+                    "audio_observation": guard_obs,
+                    "cloud_ai": False,
+                    "reconstruction_applied": False,
+                }
+                _json(out / "summary.json", clarify_summary)
+                return clarify_summary
+
     profile = _profile()
     phase("loading")
     reference, rate = _decode(source, out, check, deadline - time.monotonic())
@@ -2063,21 +2696,22 @@ def _separate(
 
     with tempfile.TemporaryDirectory(prefix=".separation-", dir=out) as temporary:
         raw_result, raw_other = Path(temporary) / "selected.wav", Path(temporary) / "other.wav"
-        metadata = separate_audio(
-            out / "reference.wav",
-            raw_result,
-            prompt=cast(str, plan.target),
-            operation=cast(Literal["extract", "remove"], plan.operation),
-            model_size=profile["model_size"],
-            quality=profile["quality"],
-            seed=profile["seed"],
-            device=profile["device"],
-            engine="sam",
-            companion_output_path=raw_other,
-            progress=progress,
-            should_cancel=cancelled,
-            timeout_s=deadline - time.monotonic(),
-        )
+        sep_kwargs: dict[str, Any] = {
+            "prompt": cast(str, plan.target),
+            "operation": cast(Literal["extract", "remove"], plan.operation),
+            "model_size": profile["model_size"],
+            "quality": profile["quality"],
+            "seed": profile["seed"],
+            "device": profile["device"],
+            "engine": "sam",
+            "companion_output_path": raw_other,
+            "progress": progress,
+            "should_cancel": cancelled,
+            "timeout_s": deadline - time.monotonic(),
+        }
+        if anchors:
+            sep_kwargs["anchors"] = anchors
+        metadata = separate_audio(out / "reference.wav", raw_result, **sep_kwargs)
         check()
         if hash_file(out / "reference.wav") != reference_digest:
             raise ValueError("The separation worker changed its canonical input.")
@@ -2192,6 +2826,12 @@ def _separate(
             "The other-sounds track is generated by the model, not exact original-minus-result subtraction.",
         ],
     }
+    if anchors:
+        summary["anchors"] = [[tok, s, e] for tok, s, e in anchors]
+    if plan.time_range is not None:
+        summary["time_range"] = plan.time_range
+    if listener_obs is not None:
+        summary["audio_observation"] = listener_obs
     if parent_job_id is not None:
         summary["parent_job_id"] = parent_job_id
     _json(out / "summary.json", summary)
@@ -2294,6 +2934,7 @@ def main() -> None:
             previous_result=payload.get("previous_result"),
             time_range=payload.get("region"),
             allow_regional_cleanup=payload.get("region") is not None,
+            allow_span_separation=payload.get("region") is not None,
             parent_job_id=payload.get("parent_job_id"),
         )
     except KeyboardInterrupt:
