@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import json
 import logging
 import math
@@ -37,6 +38,26 @@ MIN_REGION_SECONDS = 0.05
 MAX_REQUEST_BYTES = 65536
 MAX_PREVIOUS_RESULT_BYTES = 32768
 MAX_AUDIO_EVIDENCE_BYTES = 16384
+MAX_DEFECT_TIMELINE_SPANS = 24
+MAX_ANCHORS = 8
+MAX_AUDIO_OBSERVATION_SOUNDS = 16
+_SENSITIVE_TEXT_MARKERS = (
+    "/Users/",
+    "/private/",
+    "/tmp/",
+    "/var/",
+    "/home/",
+    "/Volumes/",
+    "file://",
+    "http://",
+    "https://",
+    "sk-proj-",
+    "sk-ant-",
+    "ghp_",
+    "hf_",
+    "Bearer ",
+)
+_WINDOWS_PATH_RE = re.compile(r"[A-Za-z]:\\")
 MAX_GENERATED_BYTES = 64 * 1024 * 1024
 MAX_JOB_BYTES = 160 * 1024 * 1024
 MAX_SCRATCH_BYTES = 512 * 1024 * 1024
@@ -133,6 +154,148 @@ def validate_source(path: Path) -> None:
         raise ValueError("Use a recording up to two minutes long.")
 
 
+def _is_finite_number(value: object) -> bool:
+    return type(value) in (int, float) and math.isfinite(cast(int | float, value))
+
+
+def _sanitize_text(value: str, *, max_len: int) -> str:
+    if any(marker in value for marker in _SENSITIVE_TEXT_MARKERS) or _WINDOWS_PATH_RE.search(value):
+        return "Private diagnostic omitted"
+    return value[:max_len]
+
+
+def _sanitize_defect_timeline(value: object) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+    spans: list[dict[str, Any]] = []
+    for item in value:
+        if len(spans) >= MAX_DEFECT_TIMELINE_SPANS:
+            break
+        if not isinstance(item, dict):
+            continue
+        raw_start, raw_end = item.get("start_s"), item.get("end_s")
+        if not _is_finite_number(raw_start) or not _is_finite_number(raw_end):
+            continue
+        start_s = float(cast(int | float, raw_start))
+        end_s = float(cast(int | float, raw_end))
+        if not 0.0 <= start_s <= end_s <= float(MAX_SECONDS):
+            continue
+        span: dict[str, Any] = {
+            "start_s": round(start_s, 4),
+            "end_s": round(end_s, 4),
+        }
+        if "confidence" in item and item["confidence"] is not None:
+            raw_conf = item["confidence"]
+            if not _is_finite_number(raw_conf):
+                continue
+            conf = max(0.0, min(1.0, float(cast(int | float, raw_conf))))
+            span["confidence"] = round(conf, 4)
+        for text_key, limit in (
+            ("kind", 64),
+            ("severity", 32),
+            ("status", 32),
+            ("method", 64),
+            ("label", 120),
+            ("summary", 300),
+        ):
+            raw_text = item.get(text_key)
+            if isinstance(raw_text, str):
+                span[text_key] = _sanitize_text(raw_text, max_len=limit)
+        spans.append(span)
+    return spans
+
+
+def _sanitize_audio_observation(value: object) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    obs: dict[str, Any] = {}
+    if isinstance(value.get("available"), bool):
+        obs["available"] = value["available"]
+    if "model" in value:
+        raw_model = value["model"]
+        if raw_model is None:
+            obs["model"] = None
+        elif isinstance(raw_model, str):
+            obs["model"] = _sanitize_text(raw_model, max_len=120)
+    raw_start, raw_end = value.get("clip_start_s"), value.get("clip_end_s")
+    if _is_finite_number(raw_start) and _is_finite_number(raw_end):
+        c_start = float(cast(int | float, raw_start))
+        c_end = float(cast(int | float, raw_end))
+        if 0.0 <= c_start <= c_end <= float(MAX_SECONDS):
+            obs["clip_start_s"] = round(c_start, 4)
+            obs["clip_end_s"] = round(c_end, 4)
+    raw_summary = value.get("summary")
+    if isinstance(raw_summary, str):
+        obs["summary"] = _sanitize_text(raw_summary, max_len=500)
+    raw_sounds = value.get("sounds_heard")
+    if isinstance(raw_sounds, (list, tuple)):
+        sounds: list[str] = []
+        for item in raw_sounds:
+            if len(sounds) >= MAX_AUDIO_OBSERVATION_SOUNDS:
+                break
+            if isinstance(item, str) and item.strip():
+                sounds.append(_sanitize_text(item.strip(), max_len=80))
+        obs["sounds_heard"] = sounds
+    for bool_key in ("speech_present", "target_present"):
+        if bool_key in value:
+            raw_bool = value[bool_key]
+            if raw_bool is None or isinstance(raw_bool, bool):
+                obs[bool_key] = raw_bool
+    if "target_queried" in value:
+        raw_target = value["target_queried"]
+        if raw_target is None:
+            obs["target_queried"] = None
+        elif isinstance(raw_target, str):
+            obs["target_queried"] = _sanitize_text(raw_target, max_len=120)
+    if "confidence" in value:
+        raw_conf = value["confidence"]
+        if raw_conf is None:
+            obs["confidence"] = None
+        elif _is_finite_number(raw_conf):
+            obs["confidence"] = round(max(0.0, min(1.0, float(cast(int | float, raw_conf)))), 4)
+    raw_status = value.get("status")
+    if isinstance(raw_status, str):
+        obs["status"] = _sanitize_text(raw_status, max_len=32)
+    if "runtime_ms" in value:
+        raw_ms = value["runtime_ms"]
+        if raw_ms is None:
+            obs["runtime_ms"] = None
+        elif _is_finite_number(raw_ms) and float(cast(int | float, raw_ms)) >= 0.0:
+            obs["runtime_ms"] = round(float(cast(int | float, raw_ms)), 2)
+    if "reason" in value:
+        raw_reason = value["reason"]
+        if raw_reason is None:
+            obs["reason"] = None
+        elif isinstance(raw_reason, str):
+            obs["reason"] = _sanitize_text(raw_reason, max_len=300)
+    return obs
+
+
+def _sanitize_anchors(value: object) -> list[list[object]]:
+    if not isinstance(value, (list, tuple)):
+        return []
+    anchors: list[list[object]] = []
+    for item in value:
+        if len(anchors) >= MAX_ANCHORS:
+            break
+        if not isinstance(item, (list, tuple)) or len(item) != 3:
+            continue
+        token, raw_start, raw_end = item
+        if not isinstance(token, str) or token not in ("+", "-"):
+            continue
+        if not _is_finite_number(raw_start) or not _is_finite_number(raw_end):
+            continue
+        start_s = float(cast(int | float, raw_start))
+        end_s = float(cast(int | float, raw_end))
+        if (
+            not 0.0 <= start_s < end_s <= float(MAX_SECONDS)
+            or round(end_s - start_s, 9) < MIN_REGION_SECONDS
+        ):
+            continue
+        anchors.append([token, round(start_s, 4), round(end_s, 4)])
+    return anchors
+
+
 def sanitize_summary(summary: dict[str, Any]) -> dict[str, Any]:
     allowed = {
         "version",
@@ -161,36 +324,57 @@ def sanitize_summary(summary: dict[str, Any]) -> dict[str, Any]:
         "compared_windows",
         "parent_job_id",
         "revision",
+        "defect_timeline",
+        "audio_observation",
+        "anchors",
     }
 
     def clean(value: object, depth: int = 0) -> object:
         if depth > 8:
             return "Details omitted"
         if isinstance(value, dict):
-            return {
-                str(key)[:80]: clean(item, depth + 1)
-                for key, item in list(value.items())[:40]
-                if not any(
-                    word in str(key).lower()
+            cleaned_dict: dict[str, object] = {}
+            for key, item in list(value.items())[:40]:
+                key_str = str(key)[:80]
+                if any(
+                    word in key_str.lower()
                     for word in ("token", "password", "secret", "file_path", "traceback")
-                )
-            }
+                ):
+                    continue
+                if key_str == "defect_timeline":
+                    cleaned_dict[key_str] = _sanitize_defect_timeline(item)
+                elif key_str == "audio_observation":
+                    sanitized_obs = _sanitize_audio_observation(item)
+                    if sanitized_obs is not None:
+                        cleaned_dict[key_str] = sanitized_obs
+                elif key_str == "anchors":
+                    cleaned_dict[key_str] = _sanitize_anchors(item)
+                else:
+                    cleaned_dict[key_str] = clean(item, depth + 1)
+            return cleaned_dict
         if isinstance(value, list):
             return [clean(item, depth + 1) for item in value[:30]]
         if isinstance(value, str):
-            return (
-                "Private diagnostic omitted"
-                if any(
-                    part in value
-                    for part in ("/Users/", "/private/", "/tmp/", "file://", "sk-proj-")
-                )
-                else value[:1000]
-            )
+            return _sanitize_text(value, max_len=1000)
         if isinstance(value, float) and not np.isfinite(value):
             return None
         return value if value is None or isinstance(value, (bool, int, float)) else str(value)[:120]
 
-    return {key: clean(value) for key, value in summary.items() if key in allowed}
+    result: dict[str, Any] = {}
+    for key, value in summary.items():
+        if key not in allowed:
+            continue
+        if key == "defect_timeline":
+            result[key] = _sanitize_defect_timeline(value)
+        elif key == "audio_observation":
+            sanitized_obs = _sanitize_audio_observation(value)
+            if sanitized_obs is not None:
+                result[key] = sanitized_obs
+        elif key == "anchors":
+            result[key] = _sanitize_anchors(value)
+        else:
+            result[key] = clean(value)
+    return result
 
 
 def file_digest(path: Path) -> str:
@@ -431,6 +615,26 @@ def edit_runtime_capabilities() -> dict[str, Any]:
         }
     except (OSError, ValueError):
         pass
+    listener_cap: dict[str, Any] = {
+        "available": False,
+        "reason": "Optional local audio listener is unavailable.",
+    }
+    try:
+        listener_mod = importlib.import_module("hawavoclean.audio_listener")
+        probe_fn = getattr(listener_mod, "probe_audio_listener_runtime", None)
+        if callable(probe_fn):
+            listener_status = probe_fn()
+            listener_cap = {
+                "available": bool(getattr(listener_status, "available", False)),
+                "reason": str(getattr(listener_status, "reason", ""))[:500]
+                or "Optional local audio listener status unknown.",
+                "gemma_available": bool(getattr(listener_status, "gemma_available", False)),
+                "aadd_available": bool(getattr(listener_status, "aadd_available", False)),
+            }
+    except (ImportError, OSError, ValueError, RuntimeError):
+        pass
+    snapshot["audio_listener"] = listener_cap
+    snapshot["span_separation"] = True
     return snapshot
 
 
@@ -1052,8 +1256,22 @@ class Worker:
                     "available": False,
                     "reason": "The local sound-separation self-test is unavailable. Please contact the operator.",
                 }
-        self.edit_rpc("publish_capabilities", {"snapshot": snapshot})
-        self._edit_capability_snapshot = snapshot
+        published: dict[str, Any] = {
+            "version": snapshot["version"],
+            "cloud_ai": snapshot["cloud_ai"],
+            "chat": {
+                "available": snapshot["chat"]["available"] is True,
+                "reason": str(snapshot["chat"].get("reason", ""))[:500],
+            },
+            "separation": {
+                "available": snapshot["separation"]["available"] is True,
+                "reason": str(snapshot["separation"].get("reason", ""))[:500],
+            },
+        }
+        if isinstance(snapshot.get("engine_revision"), str):
+            published["engine_revision"] = snapshot["engine_revision"][:100]
+        self.edit_rpc("publish_capabilities", {"snapshot": published})
+        self._edit_capability_snapshot = published
         self._edit_capability_published_at = time.monotonic()
 
     def cleanup_expired(self) -> None:

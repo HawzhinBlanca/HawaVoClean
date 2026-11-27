@@ -641,3 +641,219 @@ if mode == "explain_with_wav":
         assert finish["summary"] == {}
         assert finish["manifest"] == {}
     worker.client.close()
+
+
+def test_sanitize_summary_audio_aware_fields_bounds_redaction_and_non_finite() -> None:
+    spans: list[Any] = [
+        {
+            "kind": "hum",
+            "start_s": 0.5,
+            "end_s": 2.25,
+            "severity": "warning",
+            "status": "measured",
+            "method": "narrowband_50_60hz",
+            "confidence": 0.92,
+            "summary": "50 Hz hum at /Users/hawzhin/secret.wav",
+            "file_path": "/private/var/audio.wav",
+            "secret_token": "drop-me",
+        },
+        {
+            "kind": "click",
+            "start_s": 3.0,
+            "end_s": 3.05,
+            "severity": "info",
+            "status": "measured",
+            "confidence": 1.5,
+            "summary": "x" * 500,
+        },
+        {"kind": "nan_start", "start_s": float("nan"), "end_s": 2.0, "confidence": 0.8},
+        {"kind": "inf_end", "start_s": 1.0, "end_s": float("inf"), "confidence": 0.8},
+        {"kind": "nan_conf", "start_s": 1.0, "end_s": 2.0, "confidence": float("nan")},
+        {"kind": "reversed", "start_s": 5.0, "end_s": 4.0, "confidence": 0.8},
+        {"kind": "negative", "start_s": -0.1, "end_s": 1.0, "confidence": 0.8},
+        {"kind": "too_long", "start_s": 1.0, "end_s": 121.0, "confidence": 0.8},
+        {"kind": "bool_time", "start_s": True, "end_s": 2.0, "confidence": 0.8},
+        "not-a-dict",
+    ]
+    for idx in range(30):
+        spans.append(
+            {
+                "kind": f"hiss_{idx}",
+                "start_s": float(idx),
+                "end_s": float(idx) + 0.5,
+                "confidence": 0.7,
+                "summary": f"span {idx} https://internal.local/audio",
+            }
+        )
+
+    raw_obs: dict[str, Any] = {
+        "available": True,
+        "model": "/Users/hawzhin/.local-ai/models/gemma.gguf",
+        "clip_start_s": 1.0,
+        "clip_end_s": 12.5,
+        "summary": "Heard speech and fan hum. " + ("y" * 600),
+        "sounds_heard": [
+            "speech",
+            "https://example.com/leak",
+            "Bearer abcdef",
+            "sk-proj-secret",
+            *[f"sound_{i}_" + ("z" * 100) for i in range(20)],
+        ],
+        "speech_present": True,
+        "target_queried": "flute",
+        "target_present": False,
+        "confidence": 0.88,
+        "status": "model_heard",
+        "runtime_ms": 412.5,
+        "reason": "C:\\Users\\private\\file.wav",
+        "file_path": "/tmp/clip.wav",
+        "api_token": "never-expose",
+    }
+
+    raw_anchors: list[Any] = [
+        ("+", 0.5, 2.0),
+        ["-", 3.0, 4.5],
+        ["x", 1.0, 2.0],
+        ["+", 1.0, 1.02],
+        ["+", 5.0, 4.0],
+        ["+", float("nan"), 2.0],
+        ["+", 0.0, float("inf")],
+        ["+", True, 2.0],
+        ["+", 1.0, 121.0],
+        ["+", 1.0],
+        *[["+", float(i), float(i) + 0.5] for i in range(1, 15)],
+    ]
+
+    sanitized = website_worker.sanitize_summary(
+        {
+            "version": 1,
+            "outcome": "explain",
+            "defect_timeline": spans,
+            "audio_observation": raw_obs,
+            "anchors": raw_anchors,
+            "evidence_summary": {
+                "defect_timeline": spans,
+                "audio_observation": {
+                    "model": "gemma-4-e4b",
+                    "clip_start_s": float("nan"),
+                    "clip_end_s": 5.0,
+                    "confidence": float("inf"),
+                    "speech_present": "yes",
+                    "target_present": None,
+                    "status": "model_heard",
+                    "summary": "Clear speech",
+                },
+            },
+        }
+    )
+
+    # Must serialize strictly without NaN/Inf.
+    json.dumps(sanitized, allow_nan=False)
+
+    timeline = sanitized["defect_timeline"]
+    assert len(timeline) == 24
+    assert timeline[0]["summary"] == "Private diagnostic omitted"
+    assert "file_path" not in timeline[0] and "secret_token" not in timeline[0]
+    assert timeline[1]["confidence"] == 1.0
+    assert len(timeline[1]["summary"]) == 300
+    assert timeline[2]["summary"] == "Private diagnostic omitted"
+    assert all(
+        span["kind"]
+        not in {"nan_start", "inf_end", "nan_conf", "reversed", "negative", "too_long", "bool_time"}
+        for span in timeline
+    )
+
+    obs = sanitized["audio_observation"]
+    assert obs["model"] == "Private diagnostic omitted"
+    assert obs["clip_start_s"] == 1.0 and obs["clip_end_s"] == 12.5
+    assert len(obs["summary"]) == 500
+    assert len(obs["sounds_heard"]) == 16
+    assert obs["sounds_heard"][0] == "speech"
+    assert obs["sounds_heard"][1] == "Private diagnostic omitted"
+    assert obs["sounds_heard"][2] == "Private diagnostic omitted"
+    assert obs["sounds_heard"][3] == "Private diagnostic omitted"
+    assert len(obs["sounds_heard"][4]) == 80
+    assert obs["speech_present"] is True and obs["target_present"] is False
+    assert obs["status"] == "model_heard"
+    assert obs["reason"] == "Private diagnostic omitted"
+    assert "file_path" not in obs and "api_token" not in obs
+
+    nested_obs = sanitized["evidence_summary"]["audio_observation"]
+    assert nested_obs["model"] == "gemma-4-e4b"
+    assert "clip_start_s" not in nested_obs and "clip_end_s" not in nested_obs
+    assert "confidence" not in nested_obs
+    assert "speech_present" not in nested_obs and nested_obs["target_present"] is None
+
+    anchors = sanitized["anchors"]
+    assert len(anchors) == 8
+    assert anchors[0] == ["+", 0.5, 2.0]
+    assert anchors[1] == ["-", 3.0, 4.5]
+    assert all(a[0] in ("+", "-") and 0.0 <= a[1] < a[2] <= 120.0 for a in anchors)
+
+
+def test_edit_runtime_capabilities_probes_optional_audio_listener_and_projects_publish(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    monkeypatch.setattr(
+        assistant, "_chat_runtime_config", lambda: ("qwen3:8b", "http://127.0.0.1:11435")
+    )
+
+    def _probe_tags(_base: str, *, timeout_s: float) -> tuple[bool, list[str]]:
+        assert timeout_s == 0.8
+        return True, ["qwen3:8b"]
+
+    monkeypatch.setattr(assistant, "_probe_ollama_tags", _probe_tags)
+    monkeypatch.setattr(website_edit, "_profile", lambda: dict(PROFILE))
+    monkeypatch.setattr(
+        runtime,
+        "offline_runtime_ready",
+        lambda _size, _device: runtime.RuntimeStatus(True, "fixture"),
+    )
+    monkeypatch.setattr(
+        website_worker, "read_validation_receipt", lambda _profile: {"passed": True}
+    )
+
+    fake_listener = types.ModuleType("hawavoclean.audio_listener")
+
+    class _Status:
+        available = True
+        reason = "Gemma 4 E4B listener verified."
+        gemma_available = True
+        aadd_available = False
+
+    fake_listener.probe_audio_listener_runtime = lambda: _Status()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "hawavoclean.audio_listener", fake_listener)
+
+    snapshot = edit_runtime_capabilities()
+    assert snapshot["version"] == 1
+    assert snapshot["cloud_ai"] is False
+    assert snapshot["chat"]["available"] is True
+    assert snapshot["separation"]["available"] is True
+    assert snapshot["span_separation"] is True
+    assert snapshot["audio_listener"] == {
+        "available": True,
+        "reason": "Gemma 4 E4B listener verified.",
+        "gemma_available": True,
+        "aadd_available": False,
+    }
+
+    worker = Worker("https://prototype.supabase.co", "test-only", "test-worker")
+    monkeypatch.setattr(
+        website_worker, "edit_runtime_capabilities", lambda: copy.deepcopy(snapshot)
+    )
+    monkeypatch.setattr(website_worker, "_validation_probe_key", lambda _profile: "fp-1")
+    monkeypatch.setattr(
+        runtime,
+        "probe_audioghost_runtime",
+        lambda _size, _device: runtime.RuntimeStatus(True, "fixture", ("cpu",)),
+    )
+    published: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        worker, "edit_rpc", lambda _name, payload: published.append(payload["snapshot"])
+    )
+    worker.publish_edit_capabilities()
+    assert len(published) == 1
+    assert set(published[0]) == {"version", "cloud_ai", "chat", "separation"}
+    worker.client.close()
