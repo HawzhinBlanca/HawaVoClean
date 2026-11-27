@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import signal
+import types
 from pathlib import Path
 from typing import Any, Literal
 
@@ -21,6 +23,27 @@ from hawavoclean.assistant import (
 )
 from hawavoclean.auto_clean import _measure, _read, run_auto_clean
 from hawavoclean.hashing import hash_file
+
+
+@pytest.fixture(autouse=True)
+def _disable_host_audio_listener(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep offline unit tests deterministic and fast even when host listener weights exist."""
+    try:
+        audio_listener = importlib.import_module("hawavoclean.audio_listener")
+    except ImportError:
+        return
+    status_cls = getattr(audio_listener, "ListenerRuntimeStatus", None)
+    unavailable: Any = (
+        status_cls(available=False, reason="disabled in unit tests")
+        if status_cls is not None
+        else types.SimpleNamespace(available=False, reason="disabled in unit tests")
+    )
+    monkeypatch.setattr(
+        audio_listener,
+        "probe_audio_listener_runtime",
+        lambda *_a, **_k: unavailable,
+        raising=False,
+    )
 
 
 def recording(
