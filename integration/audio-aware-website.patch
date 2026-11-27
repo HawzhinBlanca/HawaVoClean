@@ -1,3 +1,20 @@
+diff --git a/public/sw-private-cache-cleanup.v1.js b/public/sw-private-cache-cleanup.v1.js
+index 0f890f7..555fea6 100644
+--- a/public/sw-private-cache-cleanup.v1.js
++++ b/public/sw-private-cache-cleanup.v1.js
+@@ -9,7 +9,11 @@ const navigationTimeoutMs = 12000;
+ const appNavigationTimeoutMs = 4000;
+ self.addEventListener('fetch', (event) => {
+   const url = new URL(event.request.url);
+-  if (event.request.method !== 'GET' || url.origin !== self.location.origin) return;
++  if (
++    event.request.method !== 'GET' ||
++    url.protocol !== self.location.protocol ||
++    url.origin !== self.location.origin
++  ) return;
+   if (event.request.mode !== 'navigate') {
+     // W-05: a hashed /assets/ file is public. Answer it from the install cache, else from the
+     // network without cookies: the __dpl deployment pin makes a request that carries it 404 for
 diff --git a/src/features/audio-cleaner/RecordingPlayer.tsx b/src/features/audio-cleaner/RecordingPlayer.tsx
 index e185566..4c8544a 100644
 --- a/src/features/audio-cleaner/RecordingPlayer.tsx
@@ -445,7 +462,7 @@ index 9fff6b1..3fac25d 100644
 +  return new Blob([buffer], { type: 'audio/wav' });
 +}
 diff --git a/src/features/audio-cleaner/useAudioJob.ts b/src/features/audio-cleaner/useAudioJob.ts
-index 095e79c..458b886 100644
+index 095e79c..0686292 100644
 --- a/src/features/audio-cleaner/useAudioJob.ts
 +++ b/src/features/audio-cleaner/useAudioJob.ts
 @@ -1,30 +1,72 @@
@@ -668,7 +685,39 @@ index 095e79c..458b886 100644
        if (modern && (!referencePath || !resultPath)) throw new Error('Result manifest unavailable');
        const reference = await download(modern ? 'audio-generated' : 'audio-prototype', modern ? referencePath! : `${userId}/${job.id}/input.wav`, modern ? MAX_GENERATED_AUDIO_BYTES : MAX_AUDIO_BYTES);
        const result = referencePath && referencePath === resultPath ? reference : await download(modern ? 'audio-generated' : 'audio-prototype', modern ? resultPath! : `${userId}/${job.id}/output.wav`, MAX_GENERATED_AUDIO_BYTES);
-@@ -214,5 +307,5 @@ export function useAudioJob(enabled: boolean) {
+@@ -186,11 +279,19 @@ export function useAudioJob(enabled: boolean) {
+       revoke();
+       const originalUrl = URL.createObjectURL(reference); urls.current.push(originalUrl);
+       const cleanedUrl = result === reference ? originalUrl : URL.createObjectURL(result); if (cleanedUrl !== originalUrl) urls.current.push(cleanedUrl);
+-      const rawUrl = original === reference ? originalUrl : URL.createObjectURL(original); if (rawUrl !== originalUrl) urls.current.push(rawUrl);
+-      const downloadUrl = preserved ? rawUrl : cleanedUrl;
++      // Safari/WebKit can silently ignore or play inline when `<a download>` points to an
++      // `audio/wav` blob URL that is also bound to an `<audio>` element. Wrap download blobs as
++      // `application/octet-stream` so Safari always saves the file cleanly.
++      const toDownloadUrl = (blob: Blob) => {
++        const url = URL.createObjectURL(new Blob([blob], { type: 'application/octet-stream' }));
++        urls.current.push(url);
++        return url;
++      };
++      const rawDownloadUrl = toDownloadUrl(original);
++      const downloadUrl = preserved ? rawDownloadUrl : toDownloadUrl(result);
+       const name = recordingBasename(job.options?.original_name || 'recording.wav');
+       const suffix = resultOperation(job) === 'extract' ? 'kept-sound' : resultOperation(job) === 'remove' ? 'remaining-audio' : 'cleaned';
+-      setLoaded({ jobId: job.id, original: originalUrl, cleaned: cleanedUrl, download: downloadUrl, originalDownload: rawUrl, originalName: name, downloadName: preserved ? name : `${name.replace(/\.(?:wav|m4a|mp4)$/i, '').replace(/\.m4a$/i, '')}-${suffix}.wav`, preserved, ...(job.request_version === 3 && job.manifest?.complement?.path ? { complementPath: job.manifest.complement.path } : {}) });
++      setLoaded({ jobId: job.id, original: originalUrl, cleaned: cleanedUrl, download: downloadUrl, originalDownload: rawDownloadUrl, originalName: name, downloadName: preserved ? name : `${name.replace(/\.(?:wav|m4a|mp4)$/i, '').replace(/\.m4a$/i, '')}-${suffix}.wav`, preserved, ...(job.request_version === 3 && job.manifest?.complement?.path ? { complementPath: job.manifest.complement.path } : {}) });
+     } catch { if (scope.alive) setError('Could not load the result. It is available for 24 hours. Check your connection and retry.'); }
+     finally { if (scope.alive) { resultRequest.current = false; setLoadingResult(false); } }
+   }
+@@ -206,7 +307,7 @@ export function useAudioJob(enabled: boolean) {
+       const response = await api.storage.from('audio-generated').download(path);
+       if (!current() || currentJobId.current !== job.id) return null;
+       if (response.error || !response.data || !response.data.size || response.data.size > MAX_GENERATED_AUDIO_BYTES) throw new Error('Download unavailable');
+-      const url = URL.createObjectURL(response.data); urls.current.push(url);
++      const url = URL.createObjectURL(new Blob([response.data], { type: 'application/octet-stream' })); urls.current.push(url);
+       const role = job.summary?.complement_role || (resultOperation(job) === 'remove' ? 'target' : 'residual');
+       const artifact = { url, name: `${loaded.originalName.replace(/\.(?:wav|m4a|mp4)$/i, '').replace(/\.m4a$/i, '')}-${role === 'target' ? 'removed-sound' : 'other-sounds'}.wav` };
+       setLoaded(previous => previous?.jobId === job.id ? { ...previous, complement: artifact } : previous);
+@@ -214,5 +315,5 @@ export function useAudioJob(enabled: boolean) {
      } catch { if (scope.alive) setError('Could not prepare the other sound. Check your connection and retry.'); return null; }
      finally { if (scope.alive) { complementRequest.current = false; setLoadingComplement(false); } }
    }
@@ -676,7 +725,7 @@ index 095e79c..458b886 100644
 +  return { job, capabilities, editCapabilities, stage, error, clearError: () => setError(''), refreshError, refresh: async () => { await Promise.all([refresh(), refreshCapabilities()]); }, cancelling, cancel, start, loaded, previousAudio, clearPrevious, loadingResult, loadResult, loadingComplement, loadComplement };
  }
 diff --git a/src/pages/AudioCleaner.tsx b/src/pages/AudioCleaner.tsx
-index 9d4b19f..4d32849 100644
+index 9d4b19f..3061a83 100644
 --- a/src/pages/AudioCleaner.tsx
 +++ b/src/pages/AudioCleaner.tsx
 @@ -1,14 +1,23 @@
@@ -792,7 +841,7 @@ index 9d4b19f..4d32849 100644
    }
    useEffect(() => {
      const submitted = submittedEdit.current;
-@@ -92,7 +142,13 @@ function AudioCleanerWorkspace() {
+@@ -92,17 +142,38 @@ function AudioCleanerWorkspace() {
        const question = (job.summary.question || job.message).slice(0, 700);
        setHistory(previous => submitted.instruction.length <= 1000 ? [...previous, { role: 'user' as const, content: submitted.instruction }, { role: 'assistant' as const, content: question }].slice(-4) : []);
        setInstruction('');
@@ -805,9 +854,27 @@ index 9d4b19f..4d32849 100644
 +      }
 +    }
    }, [job]);
++  function triggerBlobDownload(artifact: { url: string; name: string }) {
++    const link = document.createElement('a');
++    link.href = artifact.url;
++    link.download = artifact.name;
++    link.rel = 'noopener';
++    link.style.display = 'none';
++    document.body.appendChild(link);
++    link.click();
++    link.remove();
++  }
    async function downloadComplement() {
++    if (loaded?.complement) {
++      // Trigger synchronously within the click gesture so Safari/WebKit never drops it.
++      triggerBlobDownload(loaded.complement);
++      return;
++    }
      const currentScope = scope.current, selection = selected.current;
-@@ -102,7 +158,7 @@ function AudioCleanerWorkspace() {
+     const artifact = await workflow.loadComplement();
+     if (!artifact || currentScope !== scope.current || selection !== selected.current) return;
+-    const link = document.createElement('a'); link.href = artifact.url; link.download = artifact.name; link.click();
++    triggerBlobDownload(artifact);
    }
    const { loadingResult, loadResult } = workflow;
    useEffect(() => {
@@ -816,7 +883,7 @@ index 9d4b19f..4d32849 100644
        autoLoadedJob.current = job.id;
        void loadResult();
      }
-@@ -113,7 +169,28 @@ function AudioCleanerWorkspace() {
+@@ -113,7 +184,28 @@ function AudioCleanerWorkspace() {
        previewRegion.current?.querySelector<HTMLButtonElement>('.audio-compare button[aria-pressed="true"]')?.focus();
      }
    }, [loaded]);
@@ -845,7 +912,7 @@ index 9d4b19f..4d32849 100644
    const displayMessage = (visibleJob?.message || '').replace(/\s*(?:Listen and compare|Compare the result) before downloading\.\s*$/i, '').slice(0, 700);
    const hasRecording = !!shownDraft || !!loaded;
    const preserved = loaded?.preserved || visibleJob?.manifest?.outcome === 'preserved_original';
-@@ -124,8 +201,18 @@ function AudioCleanerWorkspace() {
+@@ -124,8 +216,18 @@ function AudioCleanerWorkspace() {
    const clarificationQuestion = clarification ? (summary?.question || visibleJob.message).slice(0, 700) : '';
    const complementLabel = summary?.complement_role === 'target' || operation === 'remove' ? 'Download removed sound' : 'Download other sounds';
    const downloadLabel = loaded?.preserved ? 'Download original' : operation === 'extract' ? 'Download kept sound' : operation === 'remove' ? 'Download remaining audio' : 'Download cleaned WAV';
@@ -866,7 +933,7 @@ index 9d4b19f..4d32849 100644
  
    return <div className="audio-cleaner">
      <header className="audio-heading">
-@@ -142,8 +229,12 @@ function AudioCleanerWorkspace() {
+@@ -142,8 +244,12 @@ function AudioCleanerWorkspace() {
              <div className="audio-file-details"><strong title={shownDraft?.file.name}>{shownDraft?.file.name || visibleJob?.options?.original_name || 'Your recording'}</strong><span>{shownDraft ? `${shownDraft.info.duration === null ? 'Length checked by processor' : formatTime(shownDraft.info.duration)} · ${recordingFormat(shownDraft.file)} · ${(shownDraft.file.size / 1024 / 1024).toFixed(1)} MiB` : 'Restored from your latest job'}</span></div>
              <button type="button" className="audio-text-button" disabled={locked || checking} onClick={() => input.current?.click()}>{checking ? 'Checking…' : 'Replace'}</button>
            </div>
@@ -881,7 +948,7 @@ index 9d4b19f..4d32849 100644
            <Upload aria-hidden="true" />
            <strong>{checking ? 'Checking your recording…' : 'Choose a recording'}</strong>
            <span>{checking ? 'Checking format and length before upload.' : 'or drop your recording here'}</span>
-@@ -156,27 +247,108 @@ function AudioCleanerWorkspace() {
+@@ -156,27 +262,108 @@ function AudioCleanerWorkspace() {
          <div className="audio-mode" role="group" aria-label="Cleanup mode"><button type="button" aria-pressed={mode === 'auto'} disabled={locked} onClick={() => setMode('auto')}>Automatic</button><button type="button" aria-pressed={mode === 'edit'} disabled={locked} onClick={() => setMode('edit')}>Ask for a change</button></div>
          {mode === 'auto' ? <div className="audio-auto-description"><h2>Let the recording guide the cleanup.</h2><p>Automatic speech cleanup · preview before exporting. Music and background are preserved when the processor is uncertain.</p></div> : <>
            {clarification && <div className="audio-assistant-question" role="status"><h2>One detail before I continue</h2><p>{clarificationQuestion}</p>{!shownDraft && <p>Choose the recording again and restate your request to continue.</p>}</div>}
@@ -1063,7 +1130,7 @@ index a45ff4e..e49d115 100644
 +  });
  });
 diff --git a/src/test/audio-cleaner/prototype.test.tsx b/src/test/audio-cleaner/prototype.test.tsx
-index 7395d40..90be528 100644
+index 7395d40..b0a1de0 100644
 --- a/src/test/audio-cleaner/prototype.test.tsx
 +++ b/src/test/audio-cleaner/prototype.test.tsx
 @@ -8,7 +8,24 @@ const mocks = vi.hoisted(() => ({ rpc: vi.fn(), upload: vi.fn(), download: vi.fn
@@ -1092,7 +1159,7 @@ index 7395d40..90be528 100644
  vi.mock('@supabase/supabase-js', () => ({ createClient: (...args: unknown[]) => {
    mocks.client(...args);
    return { rpc: mocks.rpc, storage: { from: () => ({ upload: mocks.upload, download: mocks.download }) },
-@@ -462,4 +479,178 @@ describe('HawaVoClean complete workflow', () => {
+@@ -462,4 +479,201 @@ describe('HawaVoClean complete workflow', () => {
      expect(await inspectRecording(wav(2))).toEqual({ duration: 2, channels: 1, sampleRate: 8000 });
      await expect(inspectRecording(wav(1, 'test.mp3'))).rejects.toThrow('WAV, M4A');
    });
@@ -1269,5 +1336,28 @@ index 7395d40..90be528 100644
 +    fireEvent.click(screen.getByRole('button', { name: 'Target passage' }));
 +    expect(screen.getByLabelText('Region start (seconds)')).toHaveValue(1.2);
 +    expect(screen.getByLabelText('Region end (seconds)')).toHaveValue(1.5);
++  });
++  it('wraps downloadable blobs as application/octet-stream for Safari and attaches anchor to document.body', async () => {
++    mocks.query.mockResolvedValue({ data: [editJob('extract')], error: null });
++    mocks.download.mockResolvedValue({ data: wav(2), error: null });
++    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
++    try {
++      render(<AudioCleaner />);
++      fireEvent.click(await screen.findByRole('button', { name: 'Listen to result' }));
++      const keptLink = await screen.findByRole('link', { name: 'Download kept sound' });
++      const origLink = screen.getByRole('link', { name: 'Download original' });
++      expect(keptLink.getAttribute('href')).toMatch(/^blob:/);
++      expect(origLink.getAttribute('href')).toMatch(/^blob:/);
++      const createdBlobs = (URL.createObjectURL as unknown as ReturnType<typeof vi.fn>).mock.calls.map(c => c[0] as Blob);
++      expect(createdBlobs.filter(blob => blob.type === 'application/octet-stream').length).toBeGreaterThanOrEqual(2);
++
++      const complementBtn = screen.getByRole('button', { name: 'Download other sounds' });
++      fireEvent.click(complementBtn);
++      await waitFor(() => expect(click).toHaveBeenCalledTimes(1));
++      const allBlobs = (URL.createObjectURL as unknown as ReturnType<typeof vi.fn>).mock.calls.map(c => c[0] as Blob);
++      expect(allBlobs[allBlobs.length - 1].type).toBe('application/octet-stream');
++      fireEvent.click(complementBtn);
++      expect(click).toHaveBeenCalledTimes(2);
++    } finally { click.mockRestore(); }
 +  });
  });
