@@ -377,3 +377,214 @@ def test_v3_cancel_or_limits_reap_child_before_deleting_private_files(
         else "The local sound processor reached its resource limit. Your original is preserved."
     )
     worker.client.close()
+
+
+def test_sanitize_summary_passes_aware_evidence_and_preserves_redaction_caps() -> None:
+    deep: dict[str, Any] = {"leaf": "ok"}
+    for _ in range(10):
+        deep = {"nested": deep}
+    raw: dict[str, Any] = {
+        "version": 1,
+        "outcome": "explain",
+        "evidence_summary": {
+            "findings": [
+                {
+                    "kind": "hum_50hz",
+                    "status": "measured",
+                    "detail": "/Users/hawzhin/private.wav",
+                    "secret_token": "never-expose",
+                    "file_path": "/private/var/audio.wav",
+                    "url": "file:///Users/hawzhin/secret.wav",
+                    "score": float("nan"),
+                }
+            ],
+            "deep": deep,
+            "many_items": list(range(50)),
+            "long_text": "a" * 1500,
+        },
+        "compared_windows": [{"start_s": 0.9, "end_s": 4.23, "selected": "dfn3"}],
+        "parent_job_id": "10000000-0000-0000-0000-000000000001",
+        "revision": {"number": 2, "source": "canonical_original", "api_password": "drop"},
+        "disallowed_top_level": "dropped",
+    }
+    clean = website_worker.sanitize_summary(raw)
+    assert "disallowed_top_level" not in clean
+    assert clean["parent_job_id"] == "10000000-0000-0000-0000-000000000001"
+    assert clean["compared_windows"] == [{"start_s": 0.9, "end_s": 4.23, "selected": "dfn3"}]
+    assert clean["revision"] == {"number": 2, "source": "canonical_original"}
+    finding = clean["evidence_summary"]["findings"][0]
+    assert finding["detail"] == "Private diagnostic omitted"
+    assert finding["url"] == "Private diagnostic omitted"
+    assert finding["score"] is None
+    assert "secret_token" not in finding and "file_path" not in finding
+    assert len(clean["evidence_summary"]["many_items"]) == 30
+    assert len(clean["evidence_summary"]["long_text"]) == 1000
+    node: Any = clean["evidence_summary"]["deep"]
+    for _ in range(8):
+        node = node["nested"]
+    assert node == "Details omitted"
+
+
+def test_edit_request_accepts_parent_job_id_and_region_and_stays_backward_compatible() -> None:
+    baseline = edit_request(JOB["options"])
+    assert set(baseline) == {"instruction", "history"}
+
+    parent_upper = "10000000-0000-0000-0000-0000000000AA"
+    extended = edit_request(
+        {
+            **JOB["options"],
+            "version": 2,
+            "parent_job_id": parent_upper,
+            "region": {"start_s": 1.25, "end_s": 120},
+        }
+    )
+    assert extended["parent_job_id"] == parent_upper.lower()
+    assert extended["region"] == {"start_s": 1.25, "end_s": 120.0}
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"version": 3},
+        {"parent_job_id": None},
+        {"parent_job_id": "not-a-uuid"},
+        {"parent_job_id": "10000000000000000000000000000001"},
+        {"parent_job_id": 123},
+        {"region": None},
+        {"region": "0-10"},
+        {"region": {"start_s": 0}},
+        {"region": {"start_s": 0, "end_s": 10, "fade_s": 0.1}},
+        {"region": {"start_s": -0.1, "end_s": 10}},
+        {"region": {"start_s": 10, "end_s": 10}},
+        {"region": {"start_s": 12, "end_s": 10}},
+        {"region": {"start_s": 0, "end_s": 120.01}},
+        {"region": {"start_s": True, "end_s": 10}},
+        {"region": {"start_s": "0", "end_s": 10}},
+        {"region": {"start_s": float("nan"), "end_s": 10}},
+        {"region": {"start_s": 0, "end_s": float("inf")}},
+    ],
+)
+def test_edit_request_rejects_invalid_parent_and_region(extra: dict[str, Any]) -> None:
+    with pytest.raises(ValueError):
+        edit_request({**JOB["options"], **extra})
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["explain_ok", "explain_with_wav", "explain_mismatched_op", "self_parent", "parent_mismatch"],
+)
+def test_aware_edit_forwarding_explain_and_parent_fences(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    source = tmp_path / "source.wav"
+    sf.write(source, 0.1 * np.sin(np.arange(16000) * 0.1), 16000)
+    raw = source.read_bytes()
+    parent_id = JOB["id"] if mode == "self_parent" else "10000000-0000-0000-0000-000000000001"
+    job = copy.deepcopy(JOB)
+    job["request_version"] = 4 if mode == "explain_ok" else 3
+    job["options"]["parent_job_id"] = parent_id
+    job["options"]["region"] = {"start_s": 0.5, "end_s": 1.0}
+
+    script = tmp_path / "aware-fixture.py"
+    script.write_text(
+        """import json, sys
+from pathlib import Path
+import soundfile as sf
+
+source, out, req_path, mode = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]
+req = json.loads(req_path.read_text())
+assert req["parent_job_id"] == "10000000-0000-0000-0000-000000000001"
+assert req["region"] == {"start_s": 0.5, "end_s": 1.0}
+summary = {
+    "version": 1,
+    "policy_revision": "local-audio-edit-v1",
+    "outcome": "explain",
+    "operation": "clean" if mode == "explain_mismatched_op" else "explain",
+    "target": None,
+    "cloud_ai": False,
+    "reconstruction_applied": False,
+    "parent_job_id": (
+        "10000000-0000-0000-0000-000000000099"
+        if mode == "parent_mismatch"
+        else req["parent_job_id"]
+    ),
+    "revision": 2,
+    "evidence_summary": {"findings": [{"kind": "hum_50hz", "status": "measured"}]},
+    "compared_windows": [{"start_s": 0.5, "end_s": 1.0}],
+}
+manifest = {
+    "version": 1,
+    "outcome": "explain",
+    "operation": summary["operation"],
+    "summary": "summary.json",
+    "sample_rate": 16000,
+    "frames": 16000,
+    "channels": 1,
+    "reconstruction_applied": False,
+}
+if mode == "explain_with_wav":
+    x, sr = sf.read(source, always_2d=True, dtype="float32")
+    sf.write(out / "result.wav", x, sr, subtype="PCM_24")
+(out / "summary.json").write_text(json.dumps(summary))
+(out / "manifest.json").write_text(json.dumps(manifest))
+"""
+    )
+
+    uploads: list[str] = []
+    finishes: list[dict[str, Any]] = []
+    monkeypatch.setattr(website_edit, "_profile", lambda: dict(PROFILE))
+    monkeypatch.setattr(
+        website_worker, "read_validation_receipt", lambda _profile: {"passed": True}
+    )
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("audio_prototype_claim"):
+            return httpx.Response(200, json=[job])
+        if path.endswith("audio_edit_heartbeat"):
+            return httpx.Response(200, json=True)
+        if path.endswith("/input.wav"):
+            return httpx.Response(200, content=raw)
+        if "/storage/v1/object/audio-generated/" in path:
+            uploads.append(path)
+            return httpx.Response(200, json={})
+        if path.endswith("audio_edit_finish"):
+            finishes.append(json.loads(request.content))
+            return httpx.Response(200, json=True)
+        raise AssertionError(path)
+
+    worker = Worker("https://prototype.supabase.co", "test-only", "test-worker")
+    worker.client.close()
+    worker.client = httpx.Client(
+        base_url="https://prototype.supabase.co", transport=httpx.MockTransport(handle)
+    )
+    monkeypatch.setattr(
+        worker,
+        "edit_command",
+        lambda src, out, req, _rem: [
+            sys.executable,
+            str(script),
+            str(src),
+            str(out),
+            str(req),
+            mode,
+        ],
+    )
+    assert worker.run_one()
+    assert len(finishes) == 1
+    finish = finishes[0]
+    assert uploads == []
+    if mode == "explain_ok":
+        assert finish["succeeded"] is True
+        assert finish["manifest"]["outcome"] == "explain"
+        assert finish["manifest"]["operation"] == "explain"
+        assert "reference" not in finish["manifest"]
+        assert "result" not in finish["manifest"]
+        assert finish["summary"]["parent_job_id"] == parent_id
+        assert finish["summary"]["evidence_summary"]["findings"][0]["kind"] == "hum_50hz"
+        assert finish["summary"]["compared_windows"] == [{"start_s": 0.5, "end_s": 1.0}]
+    else:
+        assert finish["succeeded"] is False
+        assert finish["summary"] == {}
+        assert finish["manifest"] == {}
+    worker.client.close()

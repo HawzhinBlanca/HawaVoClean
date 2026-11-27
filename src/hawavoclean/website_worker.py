@@ -26,6 +26,10 @@ import soundfile as sf
 
 _logger = logging.getLogger(__name__)
 _RPC_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
 
 MAX_BYTES = 20 * 1024 * 1024
 MAX_SECONDS = 120
@@ -149,6 +153,10 @@ def sanitize_summary(summary: dict[str, Any]) -> dict[str, Any]:
         "measurements",
         "analysis",
         "runtime",
+        "evidence_summary",
+        "compared_windows",
+        "parent_job_id",
+        "revision",
     }
 
     def clean(value: object, depth: int = 0) -> object:
@@ -168,7 +176,10 @@ def sanitize_summary(summary: dict[str, Any]) -> dict[str, Any]:
         if isinstance(value, str):
             return (
                 "Private diagnostic omitted"
-                if any(part in value for part in ("/Users/", "/private/", "/tmp/", "sk-proj-"))
+                if any(
+                    part in value
+                    for part in ("/Users/", "/private/", "/tmp/", "file://", "sk-proj-")
+                )
                 else value[:1000]
             )
         if isinstance(value, float) and not np.isfinite(value):
@@ -424,10 +435,19 @@ def edit_request(options: object) -> dict[str, Any]:
     if (
         not isinstance(options, dict)
         or type(options.get("version")) is not int
-        or options.get("version") != 1
+        or options.get("version") not in (1, 2)
         or options.get("mode") != "edit"
         or set(options).difference(
-            {"version", "mode", "instruction", "history", "original_name", "content_type"}
+            {
+                "version",
+                "mode",
+                "instruction",
+                "history",
+                "original_name",
+                "content_type",
+                "parent_job_id",
+                "region",
+            }
         )
         or len(json.dumps(options, allow_nan=False).encode()) > 8192
     ):
@@ -469,6 +489,25 @@ def edit_request(options: object) -> dict[str, Any]:
             ):
                 raise ValueError("Recent instruction messages are invalid.")
         request["history"] = history
+    if "parent_job_id" in options:
+        parent_job_id = options["parent_job_id"]
+        if not isinstance(parent_job_id, str) or _UUID_RE.fullmatch(parent_job_id) is None:
+            raise ValueError("Parent job reference must be a valid UUID.")
+        request["parent_job_id"] = str(UUID(parent_job_id))
+    if "region" in options:
+        region = options["region"]
+        if not isinstance(region, dict) or set(region) != {"start_s", "end_s"}:
+            raise ValueError("Edit region must specify start_s and end_s.")
+        start_s, end_s = region["start_s"], region["end_s"]
+        if (
+            type(start_s) not in (int, float)
+            or type(end_s) not in (int, float)
+            or not math.isfinite(start_s)
+            or not math.isfinite(end_s)
+            or not 0.0 <= float(start_s) < float(end_s) <= float(MAX_SECONDS)
+        ):
+            raise ValueError("Edit region must satisfy 0 <= start_s < end_s <= 120.")
+        request["region"] = {"start_s": float(start_s), "end_s": float(end_s)}
     return request
 
 
@@ -555,13 +594,14 @@ def validate_edit_summary(
         or summary.get("policy_revision") != EDIT_POLICY
         or summary.get("cloud_ai") is not False
         or summary.get("reconstruction_applied") is not False
-        or operation not in ("clean", "extract", "remove")
+        or operation not in ("clean", "extract", "remove", "explain")
         or operation != manifest.get("operation")
         or outcome != manifest.get("outcome")
+        or (outcome == "explain") != (operation == "explain")
         or (outcome == "preserved_original" and operation != "clean")
-        or (operation == "clean" and ("target" not in summary or target is not None))
+        or (operation in ("clean", "explain") and ("target" not in summary or target is not None))
         or (
-            operation != "clean"
+            operation not in ("clean", "explain")
             and (not isinstance(target, str) or not 1 <= len(target) <= 160 or not target.strip())
         )
     ):
@@ -633,10 +673,10 @@ def collect_edit_artifacts(
     if (
         type(child.get("version")) is not int
         or child.get("version") != 1
-        or outcome not in ("processed", "preserved_original")
-        or operation not in ("clean", "extract", "remove")
+        or outcome not in ("processed", "preserved_original", "explain")
+        or operation not in ("clean", "extract", "remove", "explain")
+        or (outcome == "explain") != (operation == "explain")
         or (outcome == "preserved_original" and operation != "clean")
-        or child.get("reference") != "reference.wav"
         or child.get("summary") != "summary.json"
         or child.get("reconstruction_applied") is not False
         or set(child).difference(
@@ -655,6 +695,51 @@ def collect_edit_artifacts(
             }
         )
     ):
+        raise ValueError("Invalid local sound result manifest.")
+    if outcome == "explain":
+        if any(key in child for key in ("reference", "result", "complement")):
+            raise ValueError("Read-only explanation cannot publish audio artifacts.")
+        allowed_explain = {"phase.json", "manifest.json", "summary.json"}
+        if any(
+            path.name not in allowed_explain or path.is_symlink() or not path.is_file()
+            for path in directory.iterdir()
+        ):
+            raise ValueError("The sound engine returned unexpected artifacts.")
+        summary = validate_edit_summary(summary, child, profile)
+        check()
+        explain_audio: dict[str, int] | None = None
+        if any(key in child for key in ("sample_rate", "frames", "channels")):
+            if any(
+                type(child.get(key)) is not int for key in ("sample_rate", "frames", "channels")
+            ):
+                raise ValueError("Invalid local sound result manifest.")
+            sr, frames, channels = child["sample_rate"], child["frames"], child["channels"]
+            if (
+                not 8000 <= sr <= 48000
+                or channels not in (1, 2)
+                or not 0 < frames <= MAX_SECONDS * sr
+            ):
+                raise ValueError("Invalid local sound result manifest.")
+            explain_audio = {"sample_rate": sr, "frames": frames, "channels": channels}
+        total = source.stat().st_size + len(json.dumps(summary).encode())
+        if total > MAX_JOB_BYTES or file_digest(source) != source_digest:
+            raise ValueError("The final sound result failed its storage or source checks.")
+        explain_manifest: dict[str, Any] = {
+            "version": 1,
+            "outcome": "explain",
+            "operation": "explain",
+            "reconstruction_applied": False,
+            "source_sha256": source_digest,
+        }
+        if explain_audio is not None:
+            explain_manifest["audio"] = explain_audio
+        if (
+            len(json.dumps(explain_manifest).encode()) > 8192
+            or total + len(json.dumps(explain_manifest).encode()) > MAX_JOB_BYTES
+        ):
+            raise ValueError("The sound result exceeds its publication limit.")
+        return summary, explain_manifest, {}
+    if child.get("reference") != "reference.wav":
         raise ValueError("Invalid local sound result manifest.")
     result_name = "reference.wav" if outcome == "preserved_original" else "result.wav"
     if child.get("result") != result_name:
@@ -859,7 +944,7 @@ class Worker:
         return response.json() if response.content else None
 
     def active(self, job: dict[str, Any], phase: str = "analyzing") -> bool:
-        if job.get("request_version", 1) == 3:
+        if job.get("request_version", 1) in (3, 4):
             if phase == "analyzing":
                 phase = "understanding"
             if (
@@ -1040,6 +1125,8 @@ class Worker:
             if job.get("policy_revision") != EDIT_POLICY:
                 raise ValueError("This local audio policy is unavailable.")
             request = edit_request(job.get("options"))
+            if request.get("parent_job_id") == job_id:
+                raise ValueError("Parent job reference cannot match the current job.")
             profile = _profile()
             read_validation_receipt(profile)
             with (
@@ -1137,6 +1224,12 @@ class Worker:
                     summary, manifest, artifacts = collect_edit_artifacts(
                         output, source, digest, f"{prefix}/{attempt}", profile, check
                     )
+                    if (
+                        request.get("parent_job_id") is not None
+                        and summary.get("parent_job_id") is not None
+                        and summary.get("parent_job_id") != request["parent_job_id"]
+                    ):
+                        raise ValueError("Parent job reference does not match this request.")
                     for name, artifact in artifacts.items():
                         check("publishing")
                         with (output / name).open("rb") as data:
@@ -1150,7 +1243,9 @@ class Worker:
                     check("publishing")
                     succeeded = True
                     message = (
-                        "Original preserved: the requested edit could not be completed safely."
+                        "Your recording explanation is ready."
+                        if manifest["outcome"] == "explain"
+                        else "Original preserved: the requested edit could not be completed safely."
                         if manifest["outcome"] == "preserved_original"
                         else "Your audio is ready. Listen and compare before downloading."
                     )
@@ -1419,7 +1514,7 @@ class Worker:
         if not rows:
             return False
         job = rows[0]
-        if job.get("request_version", 1) == 3:
+        if job.get("request_version", 1) in (3, 4):
             return self.run_edit_job(job)
         if job.get("request_version", 1) == 2:
             return self.run_auto_job(job)
