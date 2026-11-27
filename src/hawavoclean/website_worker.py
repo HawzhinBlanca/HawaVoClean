@@ -72,6 +72,7 @@ _IMPLEMENTATION_FILES = (
     "src/hawavoclean/separation/runtime.py",
     "src/hawavoclean/separation/worker.py",
     "src/hawavoclean/website_edit.py",
+    "src/hawavoclean/audio_listener.py",
     "src/hawavoclean/auto_clean.py",
     "src/hawavoclean/auto_strategy.py",
     "src/hawavoclean/auto_voice.py",
