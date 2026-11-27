@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import sys
+import warnings
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -111,3 +113,60 @@ def test_every_channel_has_independent_state_and_observed_duration(
         assert channel["observed_seconds"] == 32123 / 16000
         assert channel["high_activity_fraction"] == pytest.approx(float(value > 0.8))
         assert channel["supports_speech"] is (value > 0.8)
+
+
+def test_model_loader_suppresses_only_python_314_torch_jit_deprecation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    voice._model.cache_clear()
+    try:
+
+        class FakeScriptModule:
+            def __init__(self, payload: bytes) -> None:
+                self.payload = payload
+                self.evaluated = False
+
+            def eval(self) -> FakeScriptModule:
+                self.evaluated = True
+                return self
+
+        def jit_load_with_py314_warning(buf: io.BytesIO, *, map_location: str) -> FakeScriptModule:
+            assert map_location == "cpu"
+            warnings.warn(
+                "`torch.jit.load` is not supported in Python 3.14+ and may break. "
+                "Please switch to `torch.export`.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            return FakeScriptModule(buf.read())
+
+        monkeypatch.setitem(
+            sys.modules,
+            "torch",
+            SimpleNamespace(jit=SimpleNamespace(load=jit_load_with_py314_warning)),
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            loaded = voice._model(b"pinned-bytes")
+        assert loaded.evaluated is True
+        assert loaded.payload == b"pinned-bytes"
+        assert caught == []
+
+        voice._model.cache_clear()
+
+        def jit_load_with_other_warning(buf: io.BytesIO, *, map_location: str) -> FakeScriptModule:
+            assert map_location == "cpu"
+            warnings.warn("unrelated deprecation warning", DeprecationWarning, stacklevel=2)
+            return FakeScriptModule(buf.read())
+
+        monkeypatch.setitem(
+            sys.modules,
+            "torch",
+            SimpleNamespace(jit=SimpleNamespace(load=jit_load_with_other_warning)),
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            with pytest.raises(DeprecationWarning, match="unrelated deprecation warning"):
+                voice._model(b"other-bytes")
+    finally:
+        voice._model.cache_clear()

@@ -6,6 +6,7 @@ import hashlib
 import io
 import os
 import threading
+import warnings
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -27,7 +28,18 @@ def _model(raw: bytes) -> Any:
 
     # Load the verified bytes themselves, not a pathname that can change
     # between verification and deserialization. No hub loader or downloads.
-    return torch.jit.load(io.BytesIO(raw), map_location="cpu").eval()  # type: ignore[no-untyped-call]
+    # Retain the hash-pinned TorchScript archive (MODEL_SHA256/MODEL_SIZE)
+    # until an upstream pinned ONNX/torch.export replacement is qualified,
+    # scoping warning suppression strictly to PyTorch's Python 3.14+ JIT
+    # load deprecation notice.
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r"`?torch\.jit\.load`? is not supported in Python 3\.14\+",
+            category=DeprecationWarning,
+        )
+        model = torch.jit.load(io.BytesIO(raw), map_location="cpu")  # type: ignore[no-untyped-call]
+    return model.eval()
 
 
 def analyze_speech_activity(audio: np.ndarray, sr: int) -> dict[str, Any]:
@@ -80,7 +92,8 @@ def analyze_speech_activity(audio: np.ndarray, sr: int) -> dict[str, Any]:
         # The caller is an isolated, one-job audio process. Do not create a
         # second thread pool for this subsecond CPU analysis.
         torch.set_num_threads(1)
-        model = _model(raw)
+        with _LOCK:
+            model = _model(raw)
         with _LOCK, torch.inference_mode():
             for channel in audio:
                 working = resample_audio(channel, sr, 16000)
