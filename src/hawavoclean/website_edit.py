@@ -1292,6 +1292,20 @@ def resolve_plan(
                 )
             validated_region = text_region
             plan_message = stripped.strip() or "clean noise"
+        elif validated_region is not None:
+            cleaned_region_msg = re.sub(
+                r"\b(?:in|on|for|of)?\s*(?:this|the|that|selected)\s+(?:region|section)\b",
+                "",
+                request.message,
+                flags=re.IGNORECASE,
+            ).strip()
+            cleaned_region_msg = re.sub(r"\s{2,}", " ", cleaned_region_msg).strip(" .,!?")
+            if re.fullmatch(
+                r"(?:please\s+)?(?:clean|denoise|reduce|fix)", cleaned_region_msg, re.IGNORECASE
+            ):
+                plan_message = "clean noise"
+            elif cleaned_region_msg:
+                plan_message = cleaned_region_msg
         elif _UNSUPPORTED_SCOPE.search(request.message):
             raise NeedsClarification(
                 "Please provide an explicit start and end time (for example, 0:02 to 0:05) "
@@ -1749,12 +1763,29 @@ def run_website_edit(
     previous_result: dict[str, Any] | None = None,
     time_range: dict[str, float] | None = None,
     allow_regional_cleanup: bool = False,
+    parent_job_id: str | None = None,
 ) -> dict[str, Any]:
     """Produce immutable native-rate artifacts, a read-only explanation, or a bounded clarification."""
     if not isinstance(instruction, str) or not 1 <= len(instruction.strip()) <= 2000:
         raise ValueError("Describe a change using 1–2000 characters.")
     if isinstance(timeout_s, bool) or not math.isfinite(timeout_s) or not 0 < timeout_s <= 3600:
         raise ValueError("Invalid processing deadline.")
+    validated_parent_job_id: str | None = None
+    if parent_job_id is not None:
+        if not isinstance(parent_job_id, str):
+            raise ValueError("Invalid parent job identifier.")
+        try:
+            validated_parent_job_id = str(UUID(parent_job_id))
+        except ValueError as exc:
+            raise ValueError("Invalid parent job identifier.") from exc
+    effective_previous_result = previous_result
+    if (
+        validated_parent_job_id is not None
+        and isinstance(previous_result, dict)
+        and "parent_job_id" not in previous_result
+        and "job_id" not in previous_result
+    ):
+        effective_previous_result = {**previous_result, "parent_job_id": validated_parent_job_id}
     if (
         source.is_symlink()
         or not source.is_file()
@@ -1796,7 +1827,7 @@ def run_website_edit(
         try:
             if (
                 audio_evidence is None
-                and previous_result is None
+                and effective_previous_result is None
                 and time_range is None
                 and not allow_regional_cleanup
             ):
@@ -1806,7 +1837,7 @@ def run_website_edit(
                     instruction,
                     history,
                     audio_evidence=audio_evidence,
-                    previous_result=previous_result,
+                    previous_result=effective_previous_result,
                     time_range=time_range,
                     allow_regional_cleanup=allow_regional_cleanup,
                 )
@@ -1831,7 +1862,9 @@ def run_website_edit(
         if hash_file(source) != source_digest:
             raise ValueError("The source recording changed during planning.")
         if plan.operation == "explain":
-            manifest = _explain(output_directory, plan, check)
+            manifest = _explain(
+                output_directory, plan, check, parent_job_id=validated_parent_job_id
+            )
         else:
             if (
                 plan.operation != "clean"
@@ -1840,9 +1873,25 @@ def run_website_edit(
             ):
                 _unload_chat(check)
             if plan.operation == "clean":
-                manifest = _clean(source, output_directory, plan, phase, check, deadline)
+                manifest = _clean(
+                    source,
+                    output_directory,
+                    plan,
+                    phase,
+                    check,
+                    deadline,
+                    parent_job_id=validated_parent_job_id,
+                )
             else:
-                manifest = _separate(source, output_directory, plan, phase, check, deadline)
+                manifest = _separate(
+                    source,
+                    output_directory,
+                    plan,
+                    phase,
+                    check,
+                    deadline,
+                    parent_job_id=validated_parent_job_id,
+                )
         if hash_file(source) != source_digest:
             raise ValueError("The source recording changed during processing.")
         check()
@@ -1854,6 +1903,8 @@ def _explain(
     out: Path,
     plan: EditPlan,
     check: Callable[[], None],
+    *,
+    parent_job_id: str | None = None,
 ) -> dict[str, Any]:
     check()
     explanation = plan.explanation.strip()[:700]
@@ -1865,7 +1916,7 @@ def _explain(
         "mode": "instruction",
         "operation": "explain",
         "target": None,
-        "outcome": "explained",
+        "outcome": "explain",
         "explanation": explanation,
         "message": explanation,
         "evidence_summary": plan.evidence_summary,
@@ -1873,10 +1924,12 @@ def _explain(
         "cloud_ai": False,
         "reconstruction_applied": False,
     }
+    if parent_job_id is not None:
+        summary["parent_job_id"] = parent_job_id
     _json(out / "summary.json", summary)
     return {
         "version": 1,
-        "outcome": "explained",
+        "outcome": "explain",
         "operation": "explain",
         "summary": "summary.json",
         "reconstruction_applied": False,
@@ -1890,6 +1943,8 @@ def _clean(
     phase: Callable[[str], None],
     check: Callable[[], None],
     deadline: float,
+    *,
+    parent_job_id: str | None = None,
 ) -> dict[str, Any]:
     phase("cleaning")
     with tempfile.TemporaryDirectory(prefix=".cleanup-", dir=out) as temporary:
@@ -1937,6 +1992,8 @@ def _clean(
             summary["revision"] = plan.revision_of
         if plan.time_range is not None:
             summary["time_range"] = plan.time_range
+        if parent_job_id is not None:
+            summary["parent_job_id"] = parent_job_id
         summary["evidence_summary"] = build_audio_evidence_summary(summary)
         _json(out / "summary.json", summary)
         return {**child_manifest, "operation": "clean", "result": result_name}
@@ -1989,6 +2046,8 @@ def _separate(
     phase: Callable[[str], None],
     check: Callable[[], None],
     deadline: float,
+    *,
+    parent_job_id: str | None = None,
 ) -> dict[str, Any]:
     profile = _profile()
     phase("loading")
@@ -2133,6 +2192,8 @@ def _separate(
             "The other-sounds track is generated by the model, not exact original-minus-result subtraction.",
         ],
     }
+    if parent_job_id is not None:
+        summary["parent_job_id"] = parent_job_id
     _json(out / "summary.json", summary)
     return {
         "version": 1,
@@ -2150,9 +2211,12 @@ def _separate(
 
 
 def _read_request_payload(path: Path) -> dict[str, Any]:
-    if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= 8192:
+    if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= 65536:
         raise ValueError("Invalid private instruction request.")
-    value = json.loads(path.read_text())
+    try:
+        value = json.loads(path.read_text())
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("Invalid private instruction request.") from exc
     allowed = {
         "instruction",
         "history",
@@ -2229,6 +2293,8 @@ def main() -> None:
             audio_evidence=payload.get("audio_evidence"),
             previous_result=payload.get("previous_result"),
             time_range=payload.get("region"),
+            allow_regional_cleanup=payload.get("region") is not None,
+            parent_job_id=payload.get("parent_job_id"),
         )
     except KeyboardInterrupt:
         raise SystemExit(130) from None

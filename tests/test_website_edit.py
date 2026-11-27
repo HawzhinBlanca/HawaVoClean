@@ -1325,16 +1325,17 @@ def test_audio_aware_explain_queries_answer_truthfully_without_model_or_audio(
     manifest = edit.run_website_edit(source, out, instruction=question, audio_evidence=report)
     assert manifest == {
         "version": 1,
-        "outcome": "explained",
+        "outcome": "explain",
         "operation": "explain",
         "summary": "summary.json",
         "reconstruction_applied": False,
     }
     assert {p.name for p in out.iterdir()} == {"phase.json", "summary.json", "manifest.json"}
     summary = json.loads((out / "summary.json").read_text())
-    assert summary["outcome"] == "explained"
+    assert summary["outcome"] == "explain"
     assert summary["operation"] == "explain"
     assert summary["cloud_ai"] is False
+    assert "parent_job_id" not in summary
     assert summary["evidence_summary"]["outcome"] == outcome
 
 
@@ -1646,3 +1647,145 @@ def test_request_payload_supports_optional_validated_region_and_parent_job_id(
     req.write_text(json.dumps({"instruction": "clean noise", "parent_job_id": "not-a-uuid"}))
     with pytest.raises(ValueError, match="private instruction"):
         edit._read_request_payload(req)
+
+    # Accepts bounded parent context payloads > 8 KiB up to 65536 bytes, rejects > 65536 bytes
+    large_evidence = _sample_engine_report(hum_hz=50.0)
+    large_evidence["limitations"] = ["x" * 200] * 40
+    large_body = {
+        "instruction": "What did you change?",
+        "parent_job_id": parent_uuid,
+        "audio_evidence": large_evidence,
+        "previous_result": {"profile": "studio", "strength": 1.0},
+    }
+    encoded_large = json.dumps(large_body)
+    assert 8192 < len(encoded_large.encode()) <= 65536
+    req.write_text(encoded_large)
+    large_payload = edit._read_request_payload(req)
+    assert large_payload["parent_job_id"] == parent_uuid
+    assert isinstance(large_payload["audio_evidence"], dict)
+
+    req.write_text(" " * 65537)
+    with pytest.raises(ValueError, match="private instruction"):
+        edit._read_request_payload(req)
+
+
+def test_cli_main_supports_regional_and_parent_followup_request_payloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    source, _ = recording(tmp_path)
+    parent_uuid = "10000000-0000-0000-0000-000000000077"
+    monkeypatch.setattr(signal, "signal", lambda *_: None)
+
+    # 1) Read-only explain with parent_job_id + audio_evidence via main()
+    explain_req = tmp_path / "explain-req.json"
+    explain_out = tmp_path / "explain-out"
+    explain_req.write_text(
+        json.dumps(
+            {
+                "instruction": "What did you change?",
+                "parent_job_id": parent_uuid,
+                "audio_evidence": _sample_engine_report(hum_hz=50.0),
+            }
+        )
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "website_edit",
+            "--source",
+            str(source),
+            "--output-directory",
+            str(explain_out),
+            "--request-file",
+            str(explain_req),
+        ],
+    )
+    edit.main()
+    explain_manifest = json.loads((explain_out / "manifest.json").read_text())
+    explain_summary = json.loads((explain_out / "summary.json").read_text())
+    assert explain_manifest["outcome"] == "explain"
+    assert explain_summary["outcome"] == "explain"
+    assert explain_summary["parent_job_id"] == parent_uuid
+
+    # 2) Parent stateful revision + structured region with region phrasing via main()
+    rev_req = tmp_path / "rev-req.json"
+    rev_out = tmp_path / "rev-out"
+    rev_req.write_text(
+        json.dumps(
+            {
+                "instruction": "Make it gentler in this region",
+                "parent_job_id": parent_uuid,
+                "previous_result": {"profile": "production", "strength": 0.6},
+                "region": {"start_s": 0.1, "end_s": 0.4},
+            }
+        )
+    )
+    captured: list[dict[str, Any]] = []
+    real_clean = run_auto_clean
+
+    def clean(src: Path, out: Path, **kwargs: Any) -> dict[str, Any]:
+        captured.append(kwargs)
+        return real_clean(src, out, **kwargs)
+
+    monkeypatch.setattr(edit, "run_auto_clean", clean)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "website_edit",
+            "--source",
+            str(source),
+            "--output-directory",
+            str(rev_out),
+            "--request-file",
+            str(rev_req),
+        ],
+    )
+    edit.main()
+    assert len(captured) == 1
+    assert captured[0]["manual_plan"] == {"profile": "production", "strength": 0.4}
+    assert captured[0]["time_range"] == {"start_s": 0.1, "end_s": 0.4}
+    rev_summary = json.loads((rev_out / "summary.json").read_text())
+    assert rev_summary["parent_job_id"] == parent_uuid
+    assert rev_summary["revision"]["parent_job_id"] == parent_uuid
+    assert rev_summary["time_range"] == {"start_s": 0.1, "end_s": 0.4}
+
+    # 3) Hosted regional cleanup whose text mentions "Clean this region" works via main()
+    reg_req = tmp_path / "reg-req.json"
+    reg_out = tmp_path / "reg-out"
+    reg_req.write_text(
+        json.dumps(
+            {
+                "instruction": "Clean this region",
+                "region": {"start_s": 0.1, "end_s": 0.4},
+            }
+        )
+    )
+    monkeypatch.setattr(
+        edit,
+        "_plan",
+        lambda _req: planned(operation="smart_safe", target=None, cleanup_profile=None, strength=1),
+    )
+    monkeypatch.setattr(edit, "_unload_chat", lambda check: check())
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "website_edit",
+            "--source",
+            str(source),
+            "--output-directory",
+            str(reg_out),
+            "--request-file",
+            str(reg_req),
+        ],
+    )
+    edit.main()
+    assert len(captured) == 2
+    assert captured[1]["time_range"] == {"start_s": 0.1, "end_s": 0.4}
+    reg_summary = json.loads((reg_out / "summary.json").read_text())
+    assert "parent_job_id" not in reg_summary
+    assert reg_summary["time_range"] == {"start_s": 0.1, "end_s": 0.4}

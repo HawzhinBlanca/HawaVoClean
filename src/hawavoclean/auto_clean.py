@@ -1243,7 +1243,6 @@ def run_auto_clean(
                         "Full recording rejected: encoded output no longer matched its evidence."
                     )
                     continue
-                result_path = output_directory / "result.wav"
                 if region_samples is not None:
                     r_start, r_end = region_samples
                     spliced = _splice_region(
@@ -1256,24 +1255,24 @@ def run_auto_clean(
                     spliced_path = output_directory / f"spliced-{route}.wav"
                     _wav(spliced_path, spliced, sr, "PCM_24")
                     spliced_encoded, spliced_sr = _read(spliced_path)
-                    region_measure = _measure(spliced_encoded[:, r_start:r_end], spliced_sr)
+                    physical = _measure(spliced_encoded, spliced_sr)
+                    spliced_peak = physical["true_peak_dbtp"]
                     if (
                         spliced_sr != sr
                         or not _valid(spliced_encoded, audio.shape)
-                        or (
-                            region_measure["true_peak_dbtp"] is not None
-                            and region_measure["true_peak_dbtp"] > -0.99
-                        )
+                        or spliced_peak is None
+                        or spliced_peak > -1.0 + 1e-6
                     ):
                         spliced_path.unlink(missing_ok=True)
                         entry["reason"] = (
                             "Full recording rejected: spliced regional output failed verification."
                         )
                         continue
-                    physical = _measure(spliced_encoded, spliced_sr)
+                    result_path = output_directory / "result.wav"
                     os.replace(spliced_path, result_path)
                     destination.unlink(missing_ok=True)
                 else:
+                    result_path = output_directory / "result.wav"
                     os.replace(destination, result_path)
                 selected, provenance, final_measure = route, evidence["provenance"], physical
                 finishing = evidence.get("finishing", {})

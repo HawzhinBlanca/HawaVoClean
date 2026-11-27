@@ -582,3 +582,63 @@ def test_run_auto_clean_regional_splice_preserves_native_exterior_and_records_re
         auto.run_auto_clean(
             source, tmp_path / "too_long", time_range={"start_s": 1.0, "end_s": 5.0}
         )
+
+
+def test_run_auto_clean_regional_splice_rejects_full_output_above_true_peak_ceiling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sr = 8000
+    # Untouched exterior peaks at ~-0.18 dBTP (> -1.0 + 1e-6 dBTP ceiling)
+    source, original = source_wav(tmp_path, sr=sr, stereo=False, seconds=2.0, peak=0.98)
+    monkeypatch.setattr(auto, "_eligible", lambda *_: (True, ""))
+    monkeypatch.setattr(auto, "_shortlist", lambda *_: ["production"])
+
+    def render(
+        src: Path,
+        output: Path,
+        plan_path: Path,
+        _route: str,
+        _gains: Path,
+        *,
+        preview: bool,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        plan = json.loads(plan_path.read_text())
+        data, rate = auto._read(src)
+        attenuated = data * 0.7  # Full candidate itself is well below -1.0 dBTP
+        sf.write(output, attenuated.T, rate, subtype="PCM_24")
+        result: dict[str, Any] = {
+            "passed": True,
+            "reason": "checked",
+            "quality": quality(4.4),
+            "baseline_quality": quality(3.0),
+            "output_sha256": hash_file(output),
+            "provenance": {"core_id": "fixture"},
+            "measurements": auto._measure(attenuated, rate),
+        }
+        if not preview:
+            result["final_windows"] = [
+                {
+                    "passed": True,
+                    "reason": "checked",
+                    "quality": quality(4.4),
+                    "baseline_quality": quality(3.0),
+                    "score_start": w["score_start"],
+                    "score_end": w["score_end"],
+                }
+                for w in plan["verification_windows"]
+            ]
+        return result
+
+    monkeypatch.setattr(auto, "_run_candidate", render)
+    out = tmp_path / "hot-exterior"
+    manifest = auto.run_auto_clean(source, out, time_range={"start_s": 0.5, "end_s": 1.5})
+    assert manifest["outcome"] == "preserved_original"
+    assert manifest["result"] == "reference.wav"
+    assert not (out / "result.wav").exists()
+    recovered, _ = auto._read(out / "reference.wav")
+    assert np.array_equal(recovered, original)
+    summary = json.loads((out / "summary.json").read_text())
+    assert (
+        "spliced regional output failed verification" in summary["declinedCandidates"][0]["reason"]
+    )
