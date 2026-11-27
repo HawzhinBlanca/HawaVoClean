@@ -55,7 +55,11 @@ GEMMA_MODEL_ID = "gemma-4-e4b"
 GEMMA_REPO = "ggml-org/gemma-4-E4B-it-GGUF"
 GEMMA_REVISION = "8903cb408c7df39cde2ed15fac397e6d7be92951"
 GEMMA_MODEL_FILENAME = "gemma-4-E4B-it-Q4_0.gguf"
+GEMMA_MODEL_BYTES = 4_590_807_392
+GEMMA_MODEL_SHA256 = "a555b900214b477d8880e7832e0b8925e139b0159640036b09fe472b6f2097f2"
 GEMMA_MMPROJ_FILENAME = "mmproj-gemma-4-E4B-it-Q8_0.gguf"
+GEMMA_MMPROJ_BYTES = 559_874_848
+GEMMA_MMPROJ_SHA256 = "9257f21a0f5358204b4a612cff83fad2e56412f4f607f0049331ce60c0cf9d34"
 GEMMA_MODEL_RELPATH = f"gemma-4-e4b/{GEMMA_MODEL_FILENAME}"
 GEMMA_MMPROJ_RELPATH = f"gemma-4-e4b/{GEMMA_MMPROJ_FILENAME}"
 
@@ -63,6 +67,8 @@ AADD_MODEL_ID = "aadd-v3.1"
 AADD_REPO = "gertelrina/aadd"
 AADD_REVISION = "30a8ebfb1aa5e4bb8a9bb4362bfe3b77eb27fe80"
 AADD_FILENAME = "aadd_v3_1_whisper_small_frames.pt"
+AADD_BYTES = 177_314_186
+AADD_SHA256 = "2c16784eed10b47f6b071373d0420245470b017bbc2b3e59b2c27ae73568348b"
 AADD_RELPATH = f"aadd/{AADD_FILENAME}"
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -261,6 +267,7 @@ def _verify_pinned_model_file(
     *,
     expected_relpath: str,
     expected_filename: str,
+    expected_sha256: str,
 ) -> Path:
     if not isinstance(record, Mapping):
         raise ValueError("Invalid asset record in audio listener receipt.")
@@ -282,6 +289,8 @@ def _verify_pinned_model_file(
         or not _HEX64_RE.fullmatch(sha256)
     ):
         raise ValueError("Malformed pinned asset metadata in receipt.")
+    if sha256 != expected_sha256:
+        raise ValueError("Model artifact digest does not match pinned source.")
 
     if models_root.is_symlink() or not models_root.is_dir():
         raise ValueError("Local models directory is missing or invalid.")
@@ -368,12 +377,14 @@ def _inspect_runtime_assets(*, local_root: Path | None = None) -> _VerifiedRunti
                 gemma_section.get("model"),
                 expected_relpath=GEMMA_MODEL_RELPATH,
                 expected_filename=GEMMA_MODEL_FILENAME,
+                expected_sha256=GEMMA_MODEL_SHA256,
             )
             gemma_mmproj_path = _verify_pinned_model_file(
                 models_root,
                 gemma_section.get("mmproj"),
                 expected_relpath=GEMMA_MMPROJ_RELPATH,
                 expected_filename=GEMMA_MMPROJ_FILENAME,
+                expected_sha256=GEMMA_MMPROJ_SHA256,
             )
             cli_hint = receipt.get("llama_mtmd_cli")
             llama_cli_path = _resolve_llama_mtmd_cli(
@@ -402,6 +413,7 @@ def _inspect_runtime_assets(*, local_root: Path | None = None) -> _VerifiedRunti
                 aadd_section.get("checkpoint"),
                 expected_relpath=AADD_RELPATH,
                 expected_filename=AADD_FILENAME,
+                expected_sha256=AADD_SHA256,
             )
         except ValueError as exc:
             aadd_checkpoint_path = None
@@ -1112,6 +1124,36 @@ def _select_clip_bounds(
     return (start_s, end_s)
 
 
+def _build_listener_json_schema(target_sound: str | None) -> str:
+    """Return compact JSON Schema string passed to ``llama-mtmd-cli -j``."""
+    target_schema: dict[str, Any] = (
+        {"type": "boolean"} if target_sound else {"type": ["boolean", "null"]}
+    )
+    schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "speech_present": {"type": "boolean"},
+            "sounds_heard": {
+                "type": "array",
+                "items": {"type": "string"},
+                "maxItems": _MAX_SOUNDS_HEARD,
+            },
+            "target_present": target_schema,
+            "confidence": {"type": "number"},
+            "summary": {"type": "string"},
+        },
+        "required": [
+            "speech_present",
+            "sounds_heard",
+            "target_present",
+            "confidence",
+            "summary",
+        ],
+        "additionalProperties": False,
+    }
+    return json.dumps(schema, separators=(",", ":"))
+
+
 def _build_listener_prompt(question: str, target_sound: str | None) -> str:
     clean_question = _sanitize_text(question, max_len=300)
     clean_target = None if target_sound is None else _sanitize_text(target_sound, max_len=100)
@@ -1472,6 +1514,7 @@ def listen_to_audio_clip(
         )
 
     prompt = _build_listener_prompt(question, clean_target)
+    json_schema = _build_listener_json_schema(clean_target)
     try:
         with tempfile.TemporaryDirectory(prefix="hawavoclean-listener-") as tmp_dir:
             tmp_path = Path(tmp_dir)
@@ -1492,13 +1535,15 @@ def listen_to_audio_clip(
                 str(assets.gemma_mmproj_path),
                 "--audio",
                 str(clip_wav),
+                "--jinja",
+                "-j",
+                json_schema,
                 "-p",
                 prompt,
                 "--temp",
                 "0",
                 "-n",
                 "256",
-                "--log-disable",
                 "--no-warmup",
                 "-ngl",
                 "99",
@@ -1555,18 +1600,24 @@ def listen_to_audio_clip(
 
 
 __all__ = [
+    "AADD_BYTES",
     "AADD_FILENAME",
     "AADD_MODEL_ID",
     "AADD_RELPATH",
     "AADD_REPO",
     "AADD_REVISION",
+    "AADD_SHA256",
     "AudioListenerObservation",
     "DefectSpan",
+    "GEMMA_MMPROJ_BYTES",
     "GEMMA_MMPROJ_FILENAME",
     "GEMMA_MMPROJ_RELPATH",
+    "GEMMA_MMPROJ_SHA256",
+    "GEMMA_MODEL_BYTES",
     "GEMMA_MODEL_FILENAME",
     "GEMMA_MODEL_ID",
     "GEMMA_MODEL_RELPATH",
+    "GEMMA_MODEL_SHA256",
     "GEMMA_REPO",
     "GEMMA_REVISION",
     "ListenerRuntimeStatus",

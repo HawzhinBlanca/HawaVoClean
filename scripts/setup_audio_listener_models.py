@@ -31,14 +31,20 @@ if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
 from hawavoclean.audio_listener import (  # noqa: E402
+    AADD_BYTES,
     AADD_FILENAME,
     AADD_RELPATH,
     AADD_REPO,
     AADD_REVISION,
+    AADD_SHA256,
+    GEMMA_MMPROJ_BYTES,
     GEMMA_MMPROJ_FILENAME,
     GEMMA_MMPROJ_RELPATH,
+    GEMMA_MMPROJ_SHA256,
+    GEMMA_MODEL_BYTES,
     GEMMA_MODEL_FILENAME,
     GEMMA_MODEL_RELPATH,
+    GEMMA_MODEL_SHA256,
     GEMMA_REPO,
     GEMMA_REVISION,
     RECEIPT_FILENAME,
@@ -69,6 +75,8 @@ class PinnedAssetSpec:
     filename: str
     relpath: str
     max_bytes: int
+    expected_bytes: int
+    expected_sha256: str
 
     @property
     def url(self) -> str:
@@ -84,6 +92,8 @@ PINNED_ASSETS: tuple[PinnedAssetSpec, ...] = (
         filename=GEMMA_MODEL_FILENAME,
         relpath=GEMMA_MODEL_RELPATH,
         max_bytes=8 * 1024**3,
+        expected_bytes=GEMMA_MODEL_BYTES,
+        expected_sha256=GEMMA_MODEL_SHA256,
     ),
     PinnedAssetSpec(
         family="gemma_4_e4b",
@@ -93,6 +103,8 @@ PINNED_ASSETS: tuple[PinnedAssetSpec, ...] = (
         filename=GEMMA_MMPROJ_FILENAME,
         relpath=GEMMA_MMPROJ_RELPATH,
         max_bytes=2 * 1024**3,
+        expected_bytes=GEMMA_MMPROJ_BYTES,
+        expected_sha256=GEMMA_MMPROJ_SHA256,
     ),
     PinnedAssetSpec(
         family="aadd",
@@ -102,6 +114,8 @@ PINNED_ASSETS: tuple[PinnedAssetSpec, ...] = (
         filename=AADD_FILENAME,
         relpath=AADD_RELPATH,
         max_bytes=1 * 1024**3,
+        expected_bytes=AADD_BYTES,
+        expected_sha256=AADD_SHA256,
     ),
 )
 
@@ -220,7 +234,13 @@ def _verify_asset_record(spec: PinnedAssetSpec, models_root: Path) -> dict[str, 
         raise ValueError(f"Asset {spec.filename} must be a regular non-symlink file.")
     if st.st_size <= 0 or st.st_size > spec.max_bytes:
         raise ValueError(f"Asset {spec.filename} has invalid byte size ({st.st_size}).")
+    if st.st_size != spec.expected_bytes:
+        raise ValueError(
+            f"Asset {spec.filename} byte size {st.st_size} differs from pinned {spec.expected_bytes}."
+        )
     digest = _sha256_file(target)
+    if digest != spec.expected_sha256:
+        raise ValueError(f"Asset {spec.filename} SHA-256 differs from pinned source.")
     # Re-stat after hashing to detect concurrent modification during verification.
     post_st = os.lstat(target)
     if post_st.st_size != st.st_size or post_st.st_mtime_ns != st.st_mtime_ns:

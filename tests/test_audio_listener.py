@@ -21,10 +21,13 @@ from hawavoclean.audio_listener import (
     AADD_RELPATH,
     AADD_REPO,
     AADD_REVISION,
+    AADD_SHA256,
     GEMMA_MMPROJ_FILENAME,
     GEMMA_MMPROJ_RELPATH,
+    GEMMA_MMPROJ_SHA256,
     GEMMA_MODEL_FILENAME,
     GEMMA_MODEL_RELPATH,
+    GEMMA_MODEL_SHA256,
     GEMMA_REPO,
     GEMMA_REVISION,
     RECEIPT_FILENAME,
@@ -100,14 +103,14 @@ def _create_verified_local_root(
                 "filename": GEMMA_MODEL_FILENAME,
                 "relpath": GEMMA_MODEL_RELPATH,
                 "bytes": model_st.st_size,
-                "sha256": hashlib.sha256(model_bytes).hexdigest(),
+                "sha256": GEMMA_MODEL_SHA256,
                 "verified_mtime_ns": model_st.st_mtime_ns,
             },
             "mmproj": {
                 "filename": GEMMA_MMPROJ_FILENAME,
                 "relpath": GEMMA_MMPROJ_RELPATH,
                 "bytes": mmproj_st.st_size,
-                "sha256": hashlib.sha256(mmproj_bytes).hexdigest(),
+                "sha256": GEMMA_MMPROJ_SHA256,
                 "verified_mtime_ns": mmproj_st.st_mtime_ns,
             },
         }
@@ -125,7 +128,7 @@ def _create_verified_local_root(
                 "filename": AADD_FILENAME,
                 "relpath": AADD_RELPATH,
                 "bytes": aadd_st.st_size,
-                "sha256": hashlib.sha256(aadd_bytes).hexdigest(),
+                "sha256": AADD_SHA256,
                 "verified_mtime_ns": aadd_st.st_mtime_ns,
             },
         }
@@ -540,6 +543,17 @@ def test_listen_to_audio_clip_success_and_path_redaction(
     assert captured_wav_sr == [16_000]
     assert captured_cmd[0] == str(cli_path)
     assert "-m" in captured_cmd and "--mmproj" in captured_cmd and "--audio" in captured_cmd
+    assert "--jinja" in captured_cmd
+    assert "-j" in captured_cmd
+    assert "--log-disable" not in captured_cmd
+    schema_arg = json.loads(captured_cmd[captured_cmd.index("-j") + 1])
+    assert set(schema_arg["required"]) == {
+        "speech_present",
+        "sounds_heard",
+        "target_present",
+        "confidence",
+        "summary",
+    }
     assert fake_sup.closed is True
 
 
@@ -683,19 +697,81 @@ def test_listen_to_audio_clip_long_file_selects_bounded_high_activity_slice(
 # ---------------------------------------------------------------------------
 
 
-def test_setup_verify_only_writes_mode_0600_receipt_that_passes_probe(tmp_path: Path) -> None:
+def test_setup_verify_only_writes_mode_0600_receipt_that_passes_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     local_root = tmp_path / ".local-ai"
     gemma_dir = local_root / "models" / "gemma-4-e4b"
     aadd_dir = local_root / "models" / "aadd"
     gemma_dir.mkdir(parents=True)
     aadd_dir.mkdir(parents=True)
 
-    (gemma_dir / GEMMA_MODEL_FILENAME).write_bytes(b"fake-gemma-model-bytes")
-    (gemma_dir / GEMMA_MMPROJ_FILENAME).write_bytes(b"fake-gemma-mmproj-bytes")
-    (aadd_dir / AADD_FILENAME).write_bytes(b"fake-aadd-checkpoint-bytes")
+    model_payload = b"fake-gemma-model-bytes"
+    mmproj_payload = b"fake-gemma-mmproj-bytes"
+    aadd_payload = b"fake-aadd-checkpoint-bytes"
+    (gemma_dir / GEMMA_MODEL_FILENAME).write_bytes(model_payload)
+    (gemma_dir / GEMMA_MMPROJ_FILENAME).write_bytes(mmproj_payload)
+    (aadd_dir / AADD_FILENAME).write_bytes(aadd_payload)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     cli = _create_fake_cli(bin_dir)
+
+    # First verify that unpinned fake bytes fail closed against real pinned digests.
+    rc_mismatch = setup_audio_listener_models.main(
+        [
+            "--verify-only",
+            "--local-root",
+            str(local_root),
+            "--llama-mtmd-cli",
+            str(cli),
+        ]
+    )
+    assert rc_mismatch != 0
+    assert not (local_root / RECEIPT_FILENAME).exists()
+
+    # Now pin the test fixture digests and verify end-to-end receipt creation + probe.
+    model_sha = hashlib.sha256(model_payload).hexdigest()
+    mmproj_sha = hashlib.sha256(mmproj_payload).hexdigest()
+    aadd_sha = hashlib.sha256(aadd_payload).hexdigest()
+    patched_specs = (
+        setup_audio_listener_models.PinnedAssetSpec(
+            family="gemma_4_e4b",
+            slot="model",
+            repo=GEMMA_REPO,
+            revision=GEMMA_REVISION,
+            filename=GEMMA_MODEL_FILENAME,
+            relpath=GEMMA_MODEL_RELPATH,
+            max_bytes=1024,
+            expected_bytes=len(model_payload),
+            expected_sha256=model_sha,
+        ),
+        setup_audio_listener_models.PinnedAssetSpec(
+            family="gemma_4_e4b",
+            slot="mmproj",
+            repo=GEMMA_REPO,
+            revision=GEMMA_REVISION,
+            filename=GEMMA_MMPROJ_FILENAME,
+            relpath=GEMMA_MMPROJ_RELPATH,
+            max_bytes=1024,
+            expected_bytes=len(mmproj_payload),
+            expected_sha256=mmproj_sha,
+        ),
+        setup_audio_listener_models.PinnedAssetSpec(
+            family="aadd",
+            slot="checkpoint",
+            repo=AADD_REPO,
+            revision=AADD_REVISION,
+            filename=AADD_FILENAME,
+            relpath=AADD_RELPATH,
+            max_bytes=1024,
+            expected_bytes=len(aadd_payload),
+            expected_sha256=aadd_sha,
+        ),
+    )
+    monkeypatch.setattr(setup_audio_listener_models, "PINNED_ASSETS", patched_specs)
+    monkeypatch.setattr(audio_listener, "GEMMA_MODEL_SHA256", model_sha)
+    monkeypatch.setattr(audio_listener, "GEMMA_MMPROJ_SHA256", mmproj_sha)
+    monkeypatch.setattr(audio_listener, "AADD_SHA256", aadd_sha)
 
     rc = setup_audio_listener_models.main(
         [
@@ -718,6 +794,21 @@ def test_setup_verify_only_writes_mode_0600_receipt_that_passes_probe(tmp_path: 
     assert status.gemma_available is True
     assert status.aadd_available is True
     assert status.models == ("gemma-4-e4b", "aadd-v3.1")
+
+
+def test_probe_runtime_rejects_unpinned_sha256_in_receipt(tmp_path: Path) -> None:
+    local_root, _ = _setup_bin_and_local_root(tmp_path)
+    receipt_path = local_root / RECEIPT_FILENAME
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    receipt["gemma_4_e4b"]["model"]["sha256"] = "0" * 64
+    receipt_path.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+    receipt_path.chmod(0o600)
+
+    status = probe_audio_listener_runtime(local_root=local_root)
+    assert status.available is False
+    assert status.gemma_available is False
+    assert status.aadd_available is True
+    assert "pinned" in status.reason.lower()
 
 
 def test_setup_verify_only_rejects_symlinked_weights(tmp_path: Path) -> None:
