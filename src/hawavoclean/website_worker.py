@@ -33,6 +33,10 @@ _UUID_RE = re.compile(
 
 MAX_BYTES = 20 * 1024 * 1024
 MAX_SECONDS = 120
+MIN_REGION_SECONDS = 0.05
+MAX_REQUEST_BYTES = 65536
+MAX_PREVIOUS_RESULT_BYTES = 32768
+MAX_AUDIO_EVIDENCE_BYTES = 16384
 MAX_GENERATED_BYTES = 64 * 1024 * 1024
 MAX_JOB_BYTES = 160 * 1024 * 1024
 MAX_SCRATCH_BYTES = 512 * 1024 * 1024
@@ -505,10 +509,43 @@ def edit_request(options: object) -> dict[str, Any]:
             or not math.isfinite(start_s)
             or not math.isfinite(end_s)
             or not 0.0 <= float(start_s) < float(end_s) <= float(MAX_SECONDS)
+            or round(float(end_s) - float(start_s), 9) < MIN_REGION_SECONDS
         ):
-            raise ValueError("Edit region must satisfy 0 <= start_s < end_s <= 120.")
+            raise ValueError(
+                "Edit region must satisfy 0 <= start_s < end_s <= 120 with at least 0.05s duration."
+            )
         request["region"] = {"start_s": float(start_s), "end_s": float(end_s)}
     return request
+
+
+def _bounded_parent_context(
+    parent_context: object, expected_parent_id: str
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Validate and sanitize worker-fetched parent summary for request.json forwarding."""
+    if (
+        not isinstance(parent_context, dict)
+        or parent_context.get("parent_job_id") != expected_parent_id
+        or not isinstance(parent_context.get("summary"), dict)
+    ):
+        raise ValueError("The referenced previous result is no longer available.")
+    safe = sanitize_summary({"analysis": parent_context["summary"]})["analysis"]
+    if not isinstance(safe, dict):
+        raise ValueError("The referenced previous result is invalid.")
+    previous_result = cast(dict[str, Any], safe)
+    audio_evidence: dict[str, Any] | None = None
+    raw_evidence = previous_result.get("evidence_summary")
+    if isinstance(raw_evidence, dict):
+        if len(json.dumps(raw_evidence, allow_nan=False).encode()) > MAX_AUDIO_EVIDENCE_BYTES:
+            raise ValueError("The referenced audio evidence exceeds its context limit.")
+        audio_evidence = raw_evidence
+    if (
+        len(json.dumps(previous_result, allow_nan=False).encode()) > MAX_PREVIOUS_RESULT_BYTES
+        and "evidence_summary" in previous_result
+    ):
+        previous_result = {k: v for k, v in previous_result.items() if k != "evidence_summary"}
+    if len(json.dumps(previous_result, allow_nan=False).encode()) > MAX_PREVIOUS_RESULT_BYTES:
+        raise ValueError("The referenced previous result exceeds its context limit.")
+    return previous_result, audio_evidence
 
 
 def edit_clarification(summary: dict[str, Any], output: Path) -> dict[str, Any]:
@@ -944,7 +981,7 @@ class Worker:
         return response.json() if response.content else None
 
     def active(self, job: dict[str, Any], phase: str = "analyzing") -> bool:
-        if job.get("request_version", 1) in (3, 4):
+        if job.get("request_version", 1) == 3:
             if phase == "analyzing":
                 phase = "understanding"
             if (
@@ -1136,6 +1173,19 @@ class Worker:
                 directory = Path(scratch)
                 source = directory / "input.wav"
                 check("understanding")
+                if request.get("parent_job_id") is not None:
+                    parent_context = self.edit_rpc(
+                        "parent_context",
+                        {"p_job_id": job_id, "p_attempt_id": attempt},
+                    )
+                    previous_result, audio_evidence = _bounded_parent_context(
+                        parent_context, request["parent_job_id"]
+                    )
+                    request["previous_result"] = previous_result
+                    if audio_evidence is not None:
+                        request["audio_evidence"] = audio_evidence
+                    if len(json.dumps(request, allow_nan=False).encode()) > MAX_REQUEST_BYTES:
+                        raise ValueError("The local audio request exceeds its context limit.")
                 with self.client.stream(
                     "GET",
                     "/storage/v1/object/authenticated/audio-prototype/" + prefix + "/input.wav",
@@ -1224,11 +1274,7 @@ class Worker:
                     summary, manifest, artifacts = collect_edit_artifacts(
                         output, source, digest, f"{prefix}/{attempt}", profile, check
                     )
-                    if (
-                        request.get("parent_job_id") is not None
-                        and summary.get("parent_job_id") is not None
-                        and summary.get("parent_job_id") != request["parent_job_id"]
-                    ):
+                    if summary.get("parent_job_id") != request.get("parent_job_id"):
                         raise ValueError("Parent job reference does not match this request.")
                     for name, artifact in artifacts.items():
                         check("publishing")
@@ -1514,7 +1560,7 @@ class Worker:
         if not rows:
             return False
         job = rows[0]
-        if job.get("request_version", 1) in (3, 4):
+        if job.get("request_version", 1) == 3:
             return self.run_edit_job(job)
         if job.get("request_version", 1) == 2:
             return self.run_auto_job(job)

@@ -435,11 +435,11 @@ def test_edit_request_accepts_parent_job_id_and_region_and_stays_backward_compat
             **JOB["options"],
             "version": 2,
             "parent_job_id": parent_upper,
-            "region": {"start_s": 1.25, "end_s": 120},
+            "region": {"start_s": 0.1, "end_s": 0.15},
         }
     )
     assert extended["parent_job_id"] == parent_upper.lower()
-    assert extended["region"] == {"start_s": 1.25, "end_s": 120.0}
+    assert extended["region"] == {"start_s": 0.1, "end_s": 0.15}
 
 
 @pytest.mark.parametrize(
@@ -457,6 +457,7 @@ def test_edit_request_accepts_parent_job_id_and_region_and_stays_backward_compat
         {"region": {"start_s": -0.1, "end_s": 10}},
         {"region": {"start_s": 10, "end_s": 10}},
         {"region": {"start_s": 12, "end_s": 10}},
+        {"region": {"start_s": 1.0, "end_s": 1.049}},
         {"region": {"start_s": 0, "end_s": 120.01}},
         {"region": {"start_s": True, "end_s": 10}},
         {"region": {"start_s": "0", "end_s": 10}},
@@ -471,7 +472,16 @@ def test_edit_request_rejects_invalid_parent_and_region(extra: dict[str, Any]) -
 
 @pytest.mark.parametrize(
     "mode",
-    ["explain_ok", "explain_with_wav", "explain_mismatched_op", "self_parent", "parent_mismatch"],
+    [
+        "explain_ok",
+        "explain_with_wav",
+        "explain_mismatched_op",
+        "self_parent",
+        "parent_missing",
+        "parent_mismatch",
+        "parent_omitted",
+        "parent_forged_without_request",
+    ],
 )
 def test_aware_edit_forwarding_explain_and_parent_fences(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
@@ -481,8 +491,9 @@ def test_aware_edit_forwarding_explain_and_parent_fences(
     raw = source.read_bytes()
     parent_id = JOB["id"] if mode == "self_parent" else "10000000-0000-0000-0000-000000000001"
     job = copy.deepcopy(JOB)
-    job["request_version"] = 4 if mode == "explain_ok" else 3
-    job["options"]["parent_job_id"] = parent_id
+    job["request_version"] = 3
+    if mode != "parent_forged_without_request":
+        job["options"]["parent_job_id"] = parent_id
     job["options"]["region"] = {"start_s": 0.5, "end_s": 1.0}
 
     script = tmp_path / "aware-fixture.py"
@@ -493,8 +504,13 @@ import soundfile as sf
 
 source, out, req_path, mode = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]
 req = json.loads(req_path.read_text())
-assert req["parent_job_id"] == "10000000-0000-0000-0000-000000000001"
 assert req["region"] == {"start_s": 0.5, "end_s": 1.0}
+if mode != "parent_forged_without_request":
+    assert req["parent_job_id"] == "10000000-0000-0000-0000-000000000001"
+    assert req["previous_result"]["operation"] == "clean"
+    assert "file_path" not in req["previous_result"]
+    assert req["audio_evidence"]["findings"][0]["kind"] == "hum_50hz"
+    assert req["audio_evidence"]["findings"][0]["detail"] == "Private diagnostic omitted"
 summary = {
     "version": 1,
     "policy_revision": "local-audio-edit-v1",
@@ -503,15 +519,16 @@ summary = {
     "target": None,
     "cloud_ai": False,
     "reconstruction_applied": False,
-    "parent_job_id": (
-        "10000000-0000-0000-0000-000000000099"
-        if mode == "parent_mismatch"
-        else req["parent_job_id"]
-    ),
     "revision": 2,
     "evidence_summary": {"findings": [{"kind": "hum_50hz", "status": "measured"}]},
     "compared_windows": [{"start_s": 0.5, "end_s": 1.0}],
 }
+if mode == "parent_mismatch":
+    summary["parent_job_id"] = "10000000-0000-0000-0000-000000000099"
+elif mode == "parent_forged_without_request":
+    summary["parent_job_id"] = "10000000-0000-0000-0000-000000000001"
+elif mode != "parent_omitted":
+    summary["parent_job_id"] = req["parent_job_id"]
 manifest = {
     "version": 1,
     "outcome": "explain",
@@ -532,18 +549,48 @@ if mode == "explain_with_wav":
 
     uploads: list[str] = []
     finishes: list[dict[str, Any]] = []
+    parent_rpc_calls: list[dict[str, Any]] = []
+    input_downloads: int = 0
     monkeypatch.setattr(website_edit, "_profile", lambda: dict(PROFILE))
     monkeypatch.setattr(
         website_worker, "read_validation_receipt", lambda _profile: {"passed": True}
     )
 
     def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal input_downloads
         path = request.url.path
         if path.endswith("audio_prototype_claim"):
             return httpx.Response(200, json=[job])
         if path.endswith("audio_edit_heartbeat"):
             return httpx.Response(200, json=True)
+        if path.endswith("audio_edit_parent_context"):
+            parent_rpc_calls.append(json.loads(request.content))
+            if mode == "parent_missing":
+                return httpx.Response(200, json=None)
+            return httpx.Response(
+                200,
+                json={
+                    "parent_job_id": parent_id,
+                    "summary": {
+                        "version": 1,
+                        "operation": "clean",
+                        "outcome": "processed",
+                        "file_path": "/Users/private/secret.wav",
+                        "evidence_summary": {
+                            "findings": [
+                                {
+                                    "kind": "hum_50hz",
+                                    "status": "measured",
+                                    "detail": "/Users/private/audio.wav",
+                                }
+                            ]
+                        },
+                    },
+                    "source_sha256": "a" * 64,
+                },
+            )
         if path.endswith("/input.wav"):
+            input_downloads += 1
             return httpx.Response(200, content=raw)
         if "/storage/v1/object/audio-generated/" in path:
             uploads.append(path)
@@ -574,6 +621,12 @@ if mode == "explain_with_wav":
     assert len(finishes) == 1
     finish = finishes[0]
     assert uploads == []
+    if mode == "parent_forged_without_request":
+        assert parent_rpc_calls == []
+    elif mode != "self_parent":
+        assert parent_rpc_calls == [{"p_job_id": job["id"], "p_attempt_id": job["attempt"]}]
+    if mode == "parent_missing":
+        assert input_downloads == 0
     if mode == "explain_ok":
         assert finish["succeeded"] is True
         assert finish["manifest"]["outcome"] == "explain"

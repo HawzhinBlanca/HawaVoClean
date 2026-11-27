@@ -57,7 +57,7 @@ begin
   then raise exception 'Invalid audio edit region'; end if;
   region_start:=(options#>>'{region,start_s}')::numeric;
   region_end:=(options#>>'{region,end_s}')::numeric;
-  if region_start<0 or region_end>120 or region_start>=region_end
+  if region_start<0 or region_end>120 or region_end-region_start<0.05
   then raise exception 'Invalid audio edit region'; end if;
  end if;
  instruction_text:=btrim(options->>'instruction');
@@ -237,8 +237,33 @@ begin
  return true;
 end $$;
 
-revoke all on function public.audio_edit_reserve(uuid,jsonb),public.audio_edit_finish(uuid,uuid,boolean,text,jsonb,jsonb) from public,anon,authenticated;
+create or replace function public.audio_edit_parent_context(p_job_id uuid, p_attempt_id uuid)
+returns jsonb language plpgsql stable security definer set search_path=public,pg_temp as $$
+declare job public.audio_prototype_jobs; parent_job public.audio_prototype_jobs;
+begin
+ if not public.audio_prototype_worker_authorized() then raise exception 'Worker access denied'; end if;
+ if p_job_id is null or p_attempt_id is null then raise exception 'Invalid job reference'; end if;
+ select * into job from public.audio_prototype_jobs where id=p_job_id;
+ if not found or job.attempt is distinct from p_attempt_id or job.request_version<>3
+ or job.state<>'running' or job.cancel_requested or job.expires_at<=now()
+ or not public.has_app_access(job.owner_id)
+ then return null; end if;
+ if job.parent_job_id is null then return null; end if;
+ select * into parent_job from public.audio_prototype_jobs where id=job.parent_job_id;
+ if not found or parent_job.owner_id<>job.owner_id or parent_job.state<>'completed'
+ or parent_job.expires_at<=now() or parent_job.summary is null
+ or jsonb_typeof(parent_job.summary)<>'object'
+ or octet_length(parent_job.summary::text)>65536
+ then return null; end if;
+ return jsonb_build_object(
+  'parent_job_id',parent_job.id::text,
+  'summary',parent_job.summary,
+  'source_sha256',parent_job.manifest->>'source_sha256'
+ );
+end $$;
+
+revoke all on function public.audio_edit_reserve(uuid,jsonb),public.audio_edit_parent_context(uuid,uuid),public.audio_edit_finish(uuid,uuid,boolean,text,jsonb,jsonb) from public,anon,authenticated;
 grant execute on function public.audio_edit_reserve(uuid,jsonb) to authenticated;
-grant execute on function public.audio_edit_finish(uuid,uuid,boolean,text,jsonb,jsonb) to anon,service_role;
+grant execute on function public.audio_edit_parent_context(uuid,uuid),public.audio_edit_finish(uuid,uuid,boolean,text,jsonb,jsonb) to anon,service_role;
 notify pgrst, 'reload schema';
 commit;

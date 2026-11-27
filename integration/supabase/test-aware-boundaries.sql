@@ -106,6 +106,7 @@ select public.test_expect_error($q$select public.audio_edit_reserve('20000000-00
 select public.test_expect_error($q$select public.audio_edit_reserve('20000000-0000-0000-0000-000000000010','{"version":1,"mode":"edit","instruction":"Clean region","original_name":"clip.wav","content_type":"audio/wav","region":{"start_s":-1,"end_s":5}}')$q$,'Invalid audio edit region');
 select public.test_expect_error($q$select public.audio_edit_reserve('20000000-0000-0000-0000-000000000010','{"version":1,"mode":"edit","instruction":"Clean region","original_name":"clip.wav","content_type":"audio/wav","region":{"start_s":5,"end_s":5}}')$q$,'Invalid audio edit region');
 select public.test_expect_error($q$select public.audio_edit_reserve('20000000-0000-0000-0000-000000000010','{"version":1,"mode":"edit","instruction":"Clean region","original_name":"clip.wav","content_type":"audio/wav","region":{"start_s":10,"end_s":5}}')$q$,'Invalid audio edit region');
+select public.test_expect_error($q$select public.audio_edit_reserve('20000000-0000-0000-0000-000000000010','{"version":1,"mode":"edit","instruction":"Clean region","original_name":"clip.wav","content_type":"audio/wav","region":{"start_s":1.0,"end_s":1.049}}')$q$,'Invalid audio edit region');
 select public.test_expect_error($q$select public.audio_edit_reserve('20000000-0000-0000-0000-000000000010','{"version":1,"mode":"edit","instruction":"Clean region","original_name":"clip.wav","content_type":"audio/wav","region":{"start_s":0,"end_s":120.01}}')$q$,'Invalid audio edit region');
 select public.test_expect_error($q$select public.audio_edit_reserve('20000000-0000-0000-0000-000000000010','{"version":1,"mode":"edit","instruction":"Clean region","original_name":"clip.wav","content_type":"audio/wav","region":{"start_s":0,"end_s":1e20}}')$q$,'Invalid audio edit region');
 
@@ -118,12 +119,74 @@ insert into storage.objects(bucket_id,name,metadata) values('audio-prototype','0
 select public.audio_prototype_submit('20000000-0000-0000-0000-000000000010');
 reset role;
 
--- 4. Verify explain finish boundaries (reject mismatched operation/outcome, non-null target,
---    smuggled artifacts, mismatched parent_job_id; accept pure read-only explain)
+-- 4. Verify audio_edit_parent_context and explain finish boundaries
+-- Authenticated users can never invoke worker-only parent_context RPC
+set role authenticated;
+set request.headers='{}';
+set request.jwt.claim.sub='00000000-0000-0000-0000-000000000001';
+select public.test_expect_error($q$select public.audio_edit_parent_context('20000000-0000-0000-0000-000000000010','00000000-0000-0000-0000-000000000000')$q$,'permission denied%');
+reset role;
+
+-- Anonymous caller without valid worker token is refused
+set role anon;
+set request.jwt.claim.sub='';
+set request.headers='{}';
+select public.test_expect_error($q$select public.audio_edit_parent_context('20000000-0000-0000-0000-000000000010','00000000-0000-0000-0000-000000000000')$q$,'Worker access denied');
+
+set request.headers='{"x-hawa-audio-worker":"test-worker-token","x-hawa-audio-version":"3"}';
+select id,attempt from public.audio_prototype_claim() \gset exp_
+
+-- Stale attempt and completed jobs return null; valid running attempt returns bounded parent context
+do $$ begin
+ if public.audio_edit_parent_context('20000000-0000-0000-0000-000000000010',gen_random_uuid()) is not null then raise exception 'Stale attempt read parent context'; end if;
+ if public.audio_edit_parent_context('20000000-0000-0000-0000-000000000001',gen_random_uuid()) is not null then raise exception 'Completed job returned parent context'; end if;
+end $$;
+select
+ public.audio_edit_parent_context(:'exp_id',:'exp_attempt')->>'parent_job_id'='20000000-0000-0000-0000-000000000001'
+ and public.audio_edit_parent_context(:'exp_id',:'exp_attempt')#>>'{summary,evidence_summary,findings,0,kind}'='noise'
+ and public.audio_edit_parent_context(:'exp_id',:'exp_attempt')->>'source_sha256'=repeat('c',64)
+ as ctx_ok \gset
+\if :ctx_ok
+\else
+\quit 11
+\endif
+
+-- Expired parent, cross-owner parent, or cancelled running job must return null
+reset role;
+update public.audio_prototype_jobs set expires_at=now()-interval '1 minute' where id='20000000-0000-0000-0000-000000000001';
+set role anon;
+select public.audio_edit_parent_context(:'exp_id',:'exp_attempt') is not null as expired_ctx \gset
+\if :expired_ctx
+\quit 12
+\endif
+reset role;
+update public.audio_prototype_jobs set expires_at=now()+interval '12 hours',owner_id='00000000-0000-0000-0000-000000000002' where id='20000000-0000-0000-0000-000000000001';
+set role anon;
+select public.audio_edit_parent_context(:'exp_id',:'exp_attempt') is not null as cross_owner_ctx \gset
+\if :cross_owner_ctx
+\quit 13
+\endif
+reset role;
+update public.audio_prototype_jobs set owner_id='00000000-0000-0000-0000-000000000001' where id='20000000-0000-0000-0000-000000000001';
+update public.audio_prototype_jobs set cancel_requested=true where id=:'exp_id';
+set role anon;
+select public.audio_edit_parent_context(:'exp_id',:'exp_attempt') is not null as cancelled_ctx \gset
+\if :cancelled_ctx
+\quit 14
+\endif
+reset role;
+update public.audio_prototype_jobs set cancel_requested=false where id=:'exp_id';
+set role service_role;
+select public.audio_edit_parent_context(:'exp_id',:'exp_attempt')->>'parent_job_id'='20000000-0000-0000-0000-000000000001' as service_ctx_ok \gset
+\if :service_ctx_ok
+\else
+\quit 15
+\endif
+reset role;
+
 set role anon;
 set request.jwt.claim.sub='';
 set request.headers='{"x-hawa-audio-worker":"test-worker-token","x-hawa-audio-version":"3"}';
-select id,attempt from public.audio_prototype_claim() \gset exp_
 
 select public.test_expect_error(format('select public.audio_edit_finish(%L,%L,true,%L,%L,%L)',:'exp_id',:'exp_attempt','Bad','{"version":1,"policy_revision":"local-audio-edit-v1","outcome":"processed","operation":"explain","target":null,"cloud_ai":false,"reconstruction_applied":false}','{"version":1,"outcome":"processed","operation":"explain","reconstruction_applied":false}'),'Invalid local audio result summary');
 select public.test_expect_error(format('select public.audio_edit_finish(%L,%L,true,%L,%L,%L)',:'exp_id',:'exp_attempt','Bad','{"version":1,"policy_revision":"local-audio-edit-v1","outcome":"explain","operation":"clean","target":null,"cloud_ai":false,"reconstruction_applied":false}','{"version":1,"outcome":"explain","operation":"clean","reconstruction_applied":false}'),'Invalid local audio result summary');
@@ -159,11 +222,11 @@ do $$ begin
  ) then raise exception 'Explain completion row state invalid'; end if;
 end $$;
 
--- 5. Follow-up revision referencing completed explain job + fractional region
+-- 5. Follow-up revision referencing completed explain job + exact 0.05s min region
 set role authenticated;
 set request.headers='{}';
 set request.jwt.claim.sub='00000000-0000-0000-0000-000000000001';
-select public.audio_edit_reserve('20000000-0000-0000-0000-000000000011','{"version":1,"mode":"edit","instruction":"Make it gentler here","original_name":"parent.wav","content_type":"audio/wav","parent_job_id":"20000000-0000-0000-0000-000000000010","region":{"start_s":1.25,"end_s":14.75}}');
+select public.audio_edit_reserve('20000000-0000-0000-0000-000000000011','{"version":1,"mode":"edit","instruction":"Make it gentler here","original_name":"parent.wav","content_type":"audio/wav","parent_job_id":"20000000-0000-0000-0000-000000000010","region":{"start_s":0.1,"end_s":0.15}}');
 insert into storage.objects(bucket_id,name,metadata) values('audio-prototype','00000000-0000-0000-0000-000000000001/20000000-0000-0000-0000-000000000011/input.wav','{"size":12000}');
 select public.audio_prototype_submit('20000000-0000-0000-0000-000000000011');
 reset role;
