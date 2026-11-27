@@ -1064,3 +1064,585 @@ def test_unavailable_chat_does_not_advertise_unsupported_desktop_tools(
     assert "whole-recording change" in question
     assert "keep one sound" in question
     assert all(word not in question for word in ("undo", "export", "flac", "podcast", "playback"))
+
+
+def _sample_engine_report(
+    *,
+    outcome: str = "processed",
+    selected: str = "studio",
+    hum_hz: float | None = None,
+    spread_db: float = 6.53,
+    level_needed: bool = False,
+    echo_flagged: bool = True,
+    noise_flagged: bool = True,
+) -> dict[str, Any]:
+    findings: list[dict[str, Any]] = [
+        {"kind": "clipping", "evidence": "measured", "summary": "No clipped samples measured."}
+    ]
+    if echo_flagged:
+        findings.append(
+            {
+                "kind": "echo",
+                "evidence": "heuristic",
+                "summary": "Possible room echo was considered; the estimate is uncertain.",
+            }
+        )
+    if noise_flagged:
+        findings.append(
+            {
+                "kind": "noise",
+                "evidence": "heuristic",
+                "summary": "Possible background noise was considered.",
+            }
+        )
+    treatments: list[dict[str, Any]] = (
+        [
+            {
+                "kind": "preserve",
+                "status": "applied",
+                "reason": "Music, overlapping sound or uncertain content was preserved.",
+            }
+        ]
+        if outcome == "preserved_original"
+        else [
+            {
+                "kind": selected,
+                "name": "Speech noise reduction"
+                if selected == "studio"
+                else "Measured audio finishing",
+                "status": "applied",
+                "reason": "Chosen by comparing real passages, then checked again in the final recording.",
+            }
+        ]
+    )
+    if hum_hz is not None and outcome == "processed":
+        treatments.append(
+            {
+                "kind": "hum",
+                "status": "applied",
+                "reason": "Measured stationary mains hum reduced using its fixed source estimate.",
+            }
+        )
+    if level_needed and outcome == "processed":
+        treatments.append(
+            {
+                "kind": "level",
+                "name": "Voice level balancing",
+                "status": "applied",
+                "reason": "Bounded source-derived speech gain riding.",
+            }
+        )
+    return {
+        "version": 1,
+        "outcome": outcome,
+        "selectedCandidate": "preserve" if outcome == "preserved_original" else selected,
+        "declinedCandidates": (
+            [
+                {
+                    "candidate": "studio_pro",
+                    "reason": "Passed preview checks but did not beat selected candidate.",
+                }
+            ]
+            if outcome == "processed"
+            else [
+                {
+                    "candidate": "studio",
+                    "reason": "No clear multi-axis quality improvement was measured.",
+                }
+            ]
+        ),
+        "findings": findings,
+        "treatments": treatments,
+        "analysis": {
+            "hum_decisions": [
+                {
+                    "lines": [{"hz": hum_hz, "amplitude": 0.02}] if hum_hz is not None else [],
+                    "reason": (
+                        "A persistent mains-frequency line was measured."
+                        if hum_hz is not None
+                        else "No sufficiently persistent, coherent mains line was established."
+                    ),
+                }
+            ],
+            "level_decisions": [
+                {
+                    "needed": level_needed,
+                    "speech_spread_db": spread_db,
+                    "reason": "Measured active speech spread.",
+                }
+            ],
+            "comparison_windows": [
+                {"start_seconds": 0.90, "end_seconds": 4.23},
+                {"start_seconds": 41.94, "end_seconds": 45.27},
+                {"start_seconds": 90.28, "end_seconds": 93.61},
+            ],
+            "full_recording_checked": outcome == "processed",
+        },
+        "decisionEvidence": (
+            [
+                {
+                    "candidate": selected,
+                    "accepted": True,
+                    "technical_checks_passed": True,
+                    "full_render": {
+                        "technical_checks_passed": True,
+                        "window_checks": [{"passed": True} for _ in range(8)],
+                    },
+                },
+                {
+                    "candidate": "studio_pro",
+                    "accepted": True,
+                    "technical_checks_passed": True,
+                    "full_render": None,
+                },
+            ]
+            if outcome == "processed"
+            else [
+                {
+                    "candidate": "studio",
+                    "accepted": False,
+                    "technical_checks_passed": True,
+                    "full_render": None,
+                },
+                {
+                    "candidate": "dereverb",
+                    "accepted": False,
+                    "technical_checks_passed": False,
+                    "full_render": None,
+                },
+            ]
+        ),
+        "measurements": {
+            "original": {"lufs": -23.4, "true_peak_dbtp": -2.1},
+            "result": {"lufs": -23.1, "true_peak_dbtp": -1.5},
+        },
+        "finishing": {"hum": hum_hz is not None},
+        "limitations": [
+            "Automatic acoustic and quality estimates are experimental.",
+            "Bounded chronological comparisons can miss conditions between the checked passages.",
+        ],
+    }
+
+
+def test_build_audio_evidence_summary_captures_measured_decisions_timestamps_and_uncertainty() -> (
+    None
+):
+    report = _sample_engine_report(hum_hz=50.0, spread_db=17.1, level_needed=True)
+    summary = edit.build_audio_evidence_summary(report)
+    assert summary["version"] == 1
+    assert summary["outcome"] == "processed"
+    assert summary["preserved"] is False
+    assert summary["selected"] == "studio"
+    assert summary["evidence_sufficient"] is True
+    assert summary["findings"]["clipping"]["status"] == "measured"
+    assert summary["findings"]["clipping"]["detected"] is False
+    assert summary["findings"]["hum"]["detected"] is True
+    assert summary["findings"]["hum"]["frequencies_hz"] == [50.0]
+    assert summary["findings"]["speech_spread"]["spread_db"] == 17.1
+    assert summary["findings"]["speech_spread"]["leveling_needed"] is True
+    assert summary["findings"]["speech_spread"]["leveling_applied"] is True
+    assert summary["findings"]["echo"]["uncertain"] is True
+    assert summary["findings"]["noise"]["status"] == "heuristic"
+    assert summary["decisions"]["compared"] == ["studio", "studio_pro"]
+    assert summary["decisions"]["passed_preview"] == ["studio", "studio_pro"]
+    assert summary["decisions"]["selected"] == "studio"
+    assert summary["decisions"]["failed"] == []
+    assert len(summary["decisions"]["declined"]) == 1
+    assert summary["decisions"]["declined"][0]["candidate"] == "studio_pro"
+    assert summary["decisions"]["checked_after_rendering"] == {
+        "full_recording_checked": True,
+        "final_windows_checked": 8,
+        "all_final_windows_passed": True,
+    }
+    labels = [w["label"] for w in summary["timestamps"]["comparison_windows"]]
+    assert labels == ["0:00.90–0:04.23", "0:41.94–0:45.27", "1:30.28–1:33.61"]
+    assert "not localized defect markers" in summary["timestamps"]["comparison_windows_note"]
+    assert any("echo" in note.lower() for note in summary["uncertainty"])
+    # Idempotent sanitization on an already-built summary
+    assert edit.build_audio_evidence_summary(summary) == summary
+
+
+def test_build_audio_evidence_summary_scrubs_paths_nan_and_handles_empty_report() -> None:
+    dirty = _sample_engine_report(outcome="preserved_original")
+    dirty["message"] = "Preserved /Users/private/secret.wav due to sk-proj-abc"
+    dirty["measurements"]["original"]["lufs"] = float("nan")
+    dirty["measurements"]["result"]["true_peak_dbtp"] = float("inf")
+    dirty["limitations"].append("Inspect /tmp/hidden/trace.log")
+    summary = edit.build_audio_evidence_summary(dirty)
+    encoded = json.dumps(summary, allow_nan=False)
+    assert "/Users/" not in encoded and "/tmp/" not in encoded and "sk-proj-" not in encoded
+    assert summary["findings"]["loudness"]["original_lufs"] is None
+    assert summary["findings"]["loudness"]["result_true_peak_dbtp"] is None
+    assert summary["decisions"]["failed"][0]["candidate"] == "dereverb"
+    assert summary["decisions"]["declined"][0]["candidate"] == "studio"
+
+    empty = edit.build_audio_evidence_summary({})
+    assert empty["evidence_sufficient"] is False
+    assert empty["outcome"] == "unknown"
+    assert any("No measured audio findings" in note for note in empty["uncertainty"])
+
+    with pytest.raises(ValueError, match="JSON object"):
+        edit.build_audio_evidence_summary("not-a-dict")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "question,outcome,expected_terms",
+    [
+        ("What needs fixing?", "processed", ["50 Hz", "6.53 dB", "uncertain"]),
+        ("What did you change?", "processed", ["studio", "0:00.90–0:04.23", "8 final window"]),
+        ("Why was it preserved?", "preserved_original", ["preserved", "Music, overlapping"]),
+        ("Why was it preserved?", "processed", ["not preserved", "studio"]),
+    ],
+)
+def test_audio_aware_explain_queries_answer_truthfully_without_model_or_audio(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    question: str,
+    outcome: str,
+    expected_terms: list[str],
+) -> None:
+    report = _sample_engine_report(
+        outcome=outcome,
+        hum_hz=50.0 if outcome == "processed" else None,
+        spread_db=6.53,
+    )
+    monkeypatch.setattr(
+        edit, "_plan", lambda *_, **__: pytest.fail("Explain uses measured evidence")
+    )
+    monkeypatch.setattr(edit, "_unload_chat", lambda *_: pytest.fail("No unload for explain"))
+    monkeypatch.setattr(edit, "run_auto_clean", lambda *_, **__: pytest.fail("No audio render"))
+    monkeypatch.setattr(edit, "separate_audio", lambda *_, **__: pytest.fail("No separation"))
+
+    plan = edit.resolve_plan(question, audio_evidence=report)
+    assert plan.operation == "explain"
+    assert plan.provider == "evidence"
+    assert plan.evidence_summary is not None
+    for term in expected_terms:
+        assert term.lower() in plan.explanation.lower(), plan.explanation
+
+    source, _ = recording(tmp_path)
+    out = tmp_path / "explain-out"
+    manifest = edit.run_website_edit(source, out, instruction=question, audio_evidence=report)
+    assert manifest == {
+        "version": 1,
+        "outcome": "explained",
+        "operation": "explain",
+        "summary": "summary.json",
+        "reconstruction_applied": False,
+    }
+    assert {p.name for p in out.iterdir()} == {"phase.json", "summary.json", "manifest.json"}
+    summary = json.loads((out / "summary.json").read_text())
+    assert summary["outcome"] == "explained"
+    assert summary["operation"] == "explain"
+    assert summary["cloud_ai"] is False
+    assert summary["evidence_summary"]["outcome"] == outcome
+
+
+@pytest.mark.parametrize(
+    "question",
+    ["What needs fixing?", "What did you change?", "Why was it preserved?"],
+)
+def test_explain_queries_clarify_safely_when_no_evidence_available(
+    monkeypatch: pytest.MonkeyPatch, question: str
+) -> None:
+    monkeypatch.setattr(
+        edit, "_plan", lambda *_, **__: pytest.fail("Must clarify without evidence")
+    )
+    with pytest.raises(edit.NeedsClarification, match="No measured audio"):
+        edit.resolve_plan(question)
+    with pytest.raises(edit.NeedsClarification, match="No measured audio"):
+        edit.resolve_plan(question, audio_evidence={})
+
+
+@pytest.mark.parametrize(
+    "instruction,previous_result,expected_profile,expected_strength",
+    [
+        ("Make it gentler", {"profile": "studio", "strength": 1.0}, "production", 0.6),
+        ("Less processed than that", {"profile": "production", "strength": 0.6}, "production", 0.4),
+        (
+            "Make it less processed than that.",
+            {"profile": "production", "strength": 0.25},
+            "production",
+            0.1,
+        ),
+        ("Try stronger cleanup", {"profile": "production", "strength": 0.4}, "production", 0.6),
+        ("Make it stronger", {"profile": "production", "strength": 0.9}, "studio", 1.0),
+        (
+            "Try stronger cleanup",
+            {"outcome": "preserved_original", "selectedCandidate": "preserve"},
+            "production",
+            0.6,
+        ),
+        ("Try 35% strength", {"profile": "production", "strength": 0.6}, "production", 0.35),
+        ("Set strength to 0.45", {"profile": "studio", "strength": 1.0}, "production", 0.45),
+    ],
+)
+def test_stateful_followup_revisions_resolve_to_bounded_canonical_rerender(
+    monkeypatch: pytest.MonkeyPatch,
+    instruction: str,
+    previous_result: dict[str, Any],
+    expected_profile: str,
+    expected_strength: float,
+) -> None:
+    monkeypatch.setattr(
+        edit, "_plan", lambda *_, **__: pytest.fail("Revision resolves deterministically")
+    )
+    plan = edit.resolve_plan(instruction, previous_result=previous_result)
+    assert plan.operation == "clean"
+    assert plan.cleanup_profile == expected_profile
+    assert plan.strength == pytest.approx(expected_strength)
+    assert plan.provider == "revision"
+    assert plan.revision_of is not None
+    assert plan.revision_of["rerender_from_original"] is True
+    assert "canonical original" in plan.explanation.lower()
+
+
+@pytest.mark.parametrize(
+    "instruction,previous_result,match",
+    [
+        ("Make it gentler", {"profile": "production", "strength": 0.1}, "gentlest"),
+        (
+            "Make it gentler",
+            {"outcome": "preserved_original", "selectedCandidate": "preserve"},
+            "preserved",
+        ),
+        ("Try stronger cleanup", {"profile": "studio", "strength": 1.0}, "full guarded neural"),
+        ("Make it gentler", {"operation": "extract", "target": "flute"}, "separation"),
+        ("Make it gentler", {"profile": "studio", "expired": True}, "expired"),
+        ("Make it gentler", {"profile": "studio", "source_changed": True}, "changed"),
+        ("Try 5% strength", {"profile": "production", "strength": 0.6}, "10% and 100%"),
+    ],
+)
+def test_stateful_followup_revision_boundaries_and_stale_parents_clarify(
+    instruction: str, previous_result: dict[str, Any], match: str
+) -> None:
+    with pytest.raises(edit.NeedsClarification, match=match):
+        edit.resolve_plan(instruction, previous_result=previous_result)
+
+
+def test_stateful_revision_without_previous_result_keeps_clarification_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unavailable() -> Any:
+        raise AssistantUnavailableError("Local chat is unavailable")
+
+    monkeypatch.setattr(edit, "_chat_runtime_config", unavailable)
+    for phrase in ("Make it gentler", "Less processed than that", "Try stronger cleanup"):
+        with pytest.raises(edit.NeedsClarification):
+            edit.resolve_plan(phrase)
+
+
+def test_run_website_edit_stateful_revision_rerenders_from_canonical_original(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source, original = recording(tmp_path)
+    parent_id = "10000000-0000-0000-0000-000000000099"
+    seen: list[dict[str, Any]] = []
+    real_clean = run_auto_clean
+
+    def clean(src: Path, out: Path, **kwargs: Any) -> dict[str, Any]:
+        assert src == source
+        seen.append(kwargs)
+        return real_clean(src, out, **kwargs)
+
+    monkeypatch.setattr(edit, "run_auto_clean", clean)
+    monkeypatch.setattr(edit, "_unload_chat", lambda *_: pytest.fail("No chat model loaded"))
+    out = tmp_path / "revised"
+    manifest = edit.run_website_edit(
+        source,
+        out,
+        instruction="Make it gentler",
+        previous_result={"profile": "production", "strength": 0.6, "job_id": parent_id},
+    )
+    assert len(seen) == 1
+    assert seen[0]["manual_plan"] == {"profile": "production", "strength": 0.4}
+    assert manifest["operation"] == "clean"
+    assert np.array_equal(_read(out / "reference.wav")[0], original)
+    summary = json.loads((out / "summary.json").read_text())
+    assert summary["revision"]["parent_job_id"] == parent_id
+    assert summary["revision"]["rerender_from_original"] is True
+    assert "evidence_summary" in summary
+
+
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        "Remove echo, reduce noise, and level the voice",
+        "Remove echo, reduce noise, and level the voice.",
+        "Reduce background hiss, remove mains hum, and balance the speech.",
+        "Remove room reverb and reduce noise while keeping the voice natural.",
+        "Clean noise and level the voice",
+    ],
+)
+def test_compound_cleanup_resolves_to_guarded_auto_clean_online_and_offline(
+    monkeypatch: pytest.MonkeyPatch, instruction: str
+) -> None:
+    # Local AI path returning smart_safe
+    monkeypatch.setattr(
+        edit,
+        "_plan",
+        lambda _req: planned(operation="smart_safe", target=None, cleanup_profile=None, strength=1),
+    )
+    plan = edit.resolve_plan(instruction)
+    assert plan.operation == "clean" and plan.cleanup_profile == "auto" and plan.strength == 1
+
+    # Offline fallback path without local AI
+    monkeypatch.undo()
+
+    def unavailable() -> Any:
+        raise AssistantUnavailableError("Offline")
+
+    monkeypatch.setattr(edit, "_chat_runtime_config", unavailable)
+    offline_plan = edit.resolve_plan(instruction)
+    assert offline_plan.operation == "clean" and offline_plan.cleanup_profile == "auto"
+    assert offline_plan.provider == "rules" and offline_plan.fallback_reason
+
+
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        "keep flute and guitar",
+        "remove flute then clean speech",
+        "remove flute and clean speech",
+        "keep flute while preserving speech",
+        "Remove the voices and reduce noise",
+        "Do not remove echo and noise",
+        "Remove echo, reduce noise, and level the voice at 50% strength",
+    ],
+)
+def test_compound_multi_target_and_mixed_separation_cleanup_still_refused(
+    monkeypatch: pytest.MonkeyPatch, instruction: str
+) -> None:
+    monkeypatch.setattr(
+        edit,
+        "_plan",
+        lambda _req: planned(operation="extract", target="flute and guitar"),
+    )
+    with pytest.raises(edit.NeedsClarification):
+        edit.resolve_plan(instruction)
+
+
+def test_regional_time_span_cleanup_opt_in_and_separation_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Default whole-recording mode still refuses time spans before AI
+    monkeypatch.setattr(edit, "_plan", lambda *_: pytest.fail("Whole-file mode refuses spans"))
+    with pytest.raises(edit.NeedsClarification, match="whole recording"):
+        edit.resolve_plan("Clean noise from 0:01 to 0:03")
+
+    # Regional opt-in allows explicit numeric cleanup spans
+    monkeypatch.setattr(
+        edit,
+        "_plan",
+        lambda _req: planned(operation="smart_safe", target=None, cleanup_profile=None, strength=1),
+    )
+    plan = edit.resolve_plan("Clean noise from 0:01 to 0:03", allow_regional_cleanup=True)
+    assert plan.operation == "clean" and plan.cleanup_profile == "auto"
+    assert plan.time_range == {"start_s": 1.0, "end_s": 3.0}
+
+    compound_regional = edit.resolve_plan(
+        "Remove echo, reduce noise, and level the voice from 0:02 to 0:06",
+        allow_regional_cleanup=True,
+    )
+    assert compound_regional.operation == "clean" and compound_regional.cleanup_profile == "auto"
+    assert compound_regional.time_range == {"start_s": 2.0, "end_s": 6.0}
+
+    # Vague scope without explicit timestamps still clarifies even in regional mode
+    with pytest.raises(edit.NeedsClarification, match="explicit start and end time"):
+        edit.resolve_plan("Clean the first half", allow_regional_cleanup=True)
+
+    # Separation with a time range is still refused
+    monkeypatch.setattr(edit, "_plan", lambda _req: planned(operation="extract", target="flute"))
+    with pytest.raises(edit.NeedsClarification, match="speech cleanup only"):
+        edit.resolve_plan("Keep flute from 0:01 to 0:03", allow_regional_cleanup=True)
+    with pytest.raises(edit.NeedsClarification, match="speech cleanup only"):
+        edit.resolve_plan("Keep flute", time_range={"start_s": 0.1, "end_s": 0.4})
+
+    # Explicit time_range passes cleanly through run_website_edit -> run_auto_clean
+    source, _ = recording(tmp_path)
+    monkeypatch.setattr(
+        edit,
+        "_plan",
+        lambda _req: planned(
+            operation="clean", target=None, cleanup_profile="production", strength=0.5
+        ),
+    )
+    monkeypatch.setattr(edit, "_unload_chat", lambda check: check())
+    captured: list[dict[str, Any]] = []
+    real_clean = run_auto_clean
+
+    def clean(src: Path, out: Path, **kwargs: Any) -> dict[str, Any]:
+        captured.append(kwargs)
+        return real_clean(src, out, **kwargs)
+
+    monkeypatch.setattr(edit, "run_auto_clean", clean)
+    out = tmp_path / "regional-edit"
+    edit.run_website_edit(
+        source, out, instruction="clean noise gently", time_range={"start_s": 0.1, "end_s": 0.4}
+    )
+    assert captured[0]["time_range"] == {"start_s": 0.1, "end_s": 0.4}
+    summary = json.loads((out / "summary.json").read_text())
+    assert summary["time_range"] == {"start_s": 0.1, "end_s": 0.4}
+
+
+def test_plan_injects_bounded_evidence_and_previous_result_into_local_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        edit, "_chat_runtime_config", lambda: ("qwen3:8b", "http://127.0.0.1:11435")
+    )
+    monkeypatch.setattr(edit, "_resolve_chat_model", lambda *_: "qwen3:8b")
+    seen_messages: list[list[dict[str, str]]] = []
+
+    def post(_url: str, body: dict[str, Any], _headers: dict[str, str]) -> dict[str, Any]:
+        seen_messages.append(body["messages"])
+        return {
+            "message": {
+                "content": json.dumps(
+                    {
+                        "operation": "smart_safe",
+                        "target": None,
+                        "cleanup_profile": None,
+                        "strength": 1,
+                        "explanation": "Compare speech-cleaning treatments.",
+                    }
+                )
+            }
+        }
+
+    monkeypatch.setattr(edit, "_post_json", post)
+    result = edit._plan(
+        AudioPlanRequest(message="clean noise"),
+        audio_evidence=_sample_engine_report(hum_hz=50.0),
+        previous_result={"profile": "production", "strength": 0.6},
+    )
+    assert result.operation == "smart_safe"
+    user_msg = seen_messages[0][-1]["content"]
+    assert "Measured audio evidence:" in user_msg
+    assert "Previous completed edit:" in user_msg
+    assert "Current request: clean noise" in user_msg
+
+
+def test_request_payload_supports_optional_validated_region_and_parent_job_id(
+    tmp_path: Path,
+) -> None:
+    req = tmp_path / "request.json"
+    parent_uuid = "10000000-0000-0000-0000-000000000042"
+    req.write_text(
+        json.dumps(
+            {
+                "instruction": "clean noise gently",
+                "region": {"start_s": 0.5, "end_s": 2.0},
+                "parent_job_id": parent_uuid,
+            }
+        )
+    )
+    payload = edit._read_request_payload(req)
+    assert payload["instruction"] == "clean noise gently"
+    assert payload["region"] == {"start_s": 0.5, "end_s": 2.0}
+    assert payload["parent_job_id"] == parent_uuid
+    assert edit._read_request(req) == ("clean noise gently", None)
+
+    req.write_text(json.dumps({"instruction": "clean noise", "parent_job_id": "not-a-uuid"}))
+    with pytest.raises(ValueError, match="private instruction"):
+        edit._read_request_payload(req)

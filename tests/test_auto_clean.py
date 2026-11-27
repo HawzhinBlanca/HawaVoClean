@@ -451,3 +451,134 @@ def test_real_production_core_final_encoded_checks(tmp_path: Path) -> None:
     assert evidence["provenance"]["core_id"] == "wiener-dd-48k-v1"
     assert evidence["measurements"]["true_peak_dbtp"] <= -1
     assert not np.array_equal(data, final)
+
+
+@pytest.mark.parametrize(
+    "bad_range",
+    [
+        {"start_s": -0.1, "end_s": 1.0},
+        {"start_s": 1.0, "end_s": 1.0},
+        {"start_s": 2.0, "end_s": 1.0},
+        {"start_s": 0.0, "end_s": 120.1},
+        {"start_s": 1.0, "end_s": 1.02},
+        {"start_s": True, "end_s": 1.0},
+        {"start_s": 0.0, "end_s": float("nan")},
+        {"start_s": 0.0, "end_s": float("inf")},
+        {"start_s": 0.0},
+        {"start_s": 0.0, "end_s": 1.0, "extra": 2.0},
+    ],
+)
+def test_validated_time_range_rejects_invalid_bounds(bad_range: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="time range"):
+        auto._validated_time_range(bad_range)
+
+
+def test_validated_time_range_accepts_none_and_valid_span() -> None:
+    assert auto._validated_time_range(None) is None
+    assert auto._validated_time_range({"start_s": 0, "end_s": 2.5}) == {
+        "start_s": 0.0,
+        "end_s": 2.5,
+    }
+
+
+@pytest.mark.parametrize("channels", [1, 2])
+def test_splice_region_preserves_exterior_and_crossfades_smoothly(channels: int) -> None:
+    sr = 8000
+    total = sr * 2
+    original = np.ones((channels, total), dtype=np.float32) * 0.25
+    processed = np.ones((channels, sr), dtype=np.float32) * 0.75
+    start, end = sr // 2, sr // 2 + sr
+    spliced = auto._splice_region(
+        original, processed, start_sample=start, end_sample=end, sr=sr, fade_ms=20.0
+    )
+    assert spliced.shape == original.shape
+    assert np.array_equal(spliced[:, :start], original[:, :start])
+    assert np.array_equal(spliced[:, end:], original[:, end:])
+    fade_samples = round(sr * 20.0 / 1000.0)
+    assert np.allclose(spliced[:, start + fade_samples : end - fade_samples], 0.75, atol=1e-6)
+    # Verify smooth monotonic cosine ramp without boundary step discontinuity
+    assert np.max(np.abs(np.diff(spliced[0]))) < 0.01
+    # Edge cases: region flush with file start/end omits fade on outer edge
+    edge_start = auto._splice_region(
+        original, processed, start_sample=0, end_sample=sr, sr=sr, fade_ms=20.0
+    )
+    assert np.allclose(edge_start[:, 0], 0.75, atol=1e-6)
+    edge_end = auto._splice_region(
+        original, processed, start_sample=sr, end_sample=total, sr=sr, fade_ms=20.0
+    )
+    assert np.allclose(edge_end[:, -1], 0.75, atol=1e-6)
+    with pytest.raises(ValueError, match="Regional splice"):
+        auto._splice_region(original, processed[:, :-1], start_sample=start, end_sample=end, sr=sr)
+
+
+def test_run_auto_clean_regional_splice_preserves_native_exterior_and_records_region(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sr = 8000
+    source, original = source_wav(tmp_path, sr=sr, stereo=False, seconds=2.0, peak=0.4)
+    monkeypatch.setattr(auto, "_eligible", lambda *_: (True, ""))
+    monkeypatch.setattr(auto, "_shortlist", lambda *_: ["production"])
+
+    def render(
+        src: Path,
+        output: Path,
+        plan_path: Path,
+        _route: str,
+        _gains: Path,
+        *,
+        preview: bool,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        plan = json.loads(plan_path.read_text())
+        data, rate = auto._read(src)
+        sf.write(output, (data * 0.7).T, rate, subtype="PCM_24")
+        result: dict[str, Any] = {
+            "passed": True,
+            "reason": "checked",
+            "quality": quality(4.4),
+            "baseline_quality": quality(3.0),
+            "output_sha256": hash_file(output),
+            "provenance": {"core_id": "fixture"},
+            "measurements": auto._measure(data * 0.7, rate),
+        }
+        if not preview:
+            result["final_windows"] = [
+                {
+                    "passed": True,
+                    "reason": "checked",
+                    "quality": quality(4.4),
+                    "baseline_quality": quality(3.0),
+                    "score_start": w["score_start"],
+                    "score_end": w["score_end"],
+                }
+                for w in plan["verification_windows"]
+            ]
+        return result
+
+    monkeypatch.setattr(auto, "_run_candidate", render)
+    out = tmp_path / "regional"
+    manifest = auto.run_auto_clean(source, out, time_range={"start_s": 0.5, "end_s": 1.5})
+    assert manifest["outcome"] == "processed"
+    assert manifest["frames"] == original.shape[-1]
+    assert manifest["sample_rate"] == sr
+    delivered, delivered_sr = auto._read(out / "result.wav")
+    assert delivered_sr == sr and delivered.shape == original.shape
+    # Exterior samples remain unchanged (within PCM_24 precision)
+    assert np.max(np.abs(delivered[:, : sr // 2] - original[:, : sr // 2])) < 1e-6
+    assert np.max(np.abs(delivered[:, 3 * sr // 2 :] - original[:, 3 * sr // 2 :])) < 1e-6
+    # Interior of the edited region reflects processed candidate (0.7x)
+    assert (
+        np.max(
+            np.abs(delivered[:, sr - 1000 : sr + 1000] - 0.7 * original[:, sr - 1000 : sr + 1000])
+        )
+        < 1e-5
+    )
+    summary = json.loads((out / "summary.json").read_text())
+    assert summary["time_range"] == {"start_s": 0.5, "end_s": 1.5}
+    assert summary["analysis"]["edit_region"]["start_sample"] == sr // 2
+    assert summary["analysis"]["edit_region"]["end_sample"] == 3 * sr // 2
+
+    with pytest.raises(ValueError, match="exceeds recording duration"):
+        auto.run_auto_clean(
+            source, tmp_path / "too_long", time_range={"start_s": 1.0, "end_s": 5.0}
+        )

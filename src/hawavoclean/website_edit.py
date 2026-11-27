@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import inspect
 import json
 import math
 import os
@@ -21,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
 from urllib.parse import urlsplit
+from uuid import UUID
 
 import numpy as np
 import soundfile as sf
@@ -51,6 +53,7 @@ from hawavoclean.auto_clean import (
     _read,
     _single_audio_stream,
     _valid,
+    _validated_time_range,
     run_auto_clean,
 )
 from hawavoclean.hashing import hash_file
@@ -84,8 +87,11 @@ production strength is 0.1..1 (default 0.6); studio strength must be 1. Do not a
 For extract/remove set cleanup_profile=null and strength=1. For clarify set target=null,
 cleanup_profile=null and strength=1, and ask one short useful question in explanation.
 For an automatic assessment of possible echo use smart_safe; do not promise echo removal.
-Time ranges, regions, multiple targets, multiple changes, fixed dereverb, reconstruction, mastering,
-playback, exporting and other tools are unavailable here: clarify rather than silently dropping them.
+Combined speech cleanup requests (for example, 'remove echo, reduce noise, and level the voice')
+use smart_safe so the engine measures and compares treatments safely without promising echo removal.
+Time ranges, regions, multiple separation targets, mixed separation and cleanup, fixed dereverb,
+reconstruction, mastering, playback, exporting and other tools are unavailable here: clarify rather
+than silently dropping them.
 For 'keep flute and guitar' ask which one. For 'remove flute then clean speech' ask which change first.
 For 'one of the voices' ask what distinguishes the voice. A name alone is not an audible identity.
 Respect negation. 'Do not remove the flute' alone does not authorize an edit: clarify the wanted result.
@@ -125,6 +131,94 @@ _BASIC_AUTO_CLEAN = re.compile(
     r"(?:\s+(?:naturally|automatically))?[.!?]?\s*",
     re.IGNORECASE,
 )
+_CLEANUP_CLAUSE_RE = re.compile(
+    r"^(?:(?:please|just|only)\s+)?(?:"
+    r"(?:clean|reduce|remove|fix|cut|tame|eliminate|denoise|suppress)\s+"
+    r"(?:(?:the|my|this|any|some)\s+)?"
+    r"(?:background\s+|room\s+|ambient\s+|electrical\s+|mains\s+)?"
+    r"(?:noise|hiss|hum|buzz|static|clicks?|rumble|echo|reverb(?:eration)?)"
+    r"|dereverb(?:\s+(?:the\s+)?(?:audio|recording|voice|speech))?"
+    r"|(?:level|balance|even\s+out|normalize|smooth)\s+(?:(?:the|my|this)\s+)?"
+    r"(?:voice|speech|vocals?|volume|levels?|dialogue)"
+    r"|(?:keep(?:ing)?|preserv(?:e|ing))\s+(?:(?:the|my)\s+)?(?:voice|speech)\s+natural"
+    r"|(?:clean|enhance|improve|fix)\s+(?:(?:the|my|this)\s+)?"
+    r"(?:voice|speech|audio|recording|sound|dialogue)"
+    r"(?:\s+(?:only\s+what\s+needs\s+(?:fixing|cleaning)|naturally|automatically))?"
+    r"|analy[sz]e\s+(?:(?:the|my|this)\s+)?(?:audio|recording|sound)"
+    r")$",
+    re.IGNORECASE,
+)
+_CLEANUP_SPLIT_RE = re.compile(
+    r"(?:\s*,\s*(?:and\s+|then\s+)?|\s*;\s*|\s+(?:and|then|also|plus|while)\s+)",
+    re.IGNORECASE,
+)
+_COMPOUND_CLEANUP_FORBIDDEN = re.compile(
+    r"\b(?:not|never|don't|dont|without|except|instead|strength|studio|production|percent|db|hz)\b|[0-9%]",
+    re.IGNORECASE,
+)
+_EXPLAIN_PRESERVED_RE = re.compile(
+    r"\b(?:why\s+(?:was\s+it|did\s+you|was\s+the\s+original)\s+(?:preserved|kept)|"
+    r"why\s+(?:wasn't|was\s+not)\s+it\s+(?:cleaned|processed|changed)|"
+    r"why\s+(?:was\s+nothing|did\s+nothing)\s+chang(?:ed|e)|"
+    r"why\s+no\s+change)\b",
+    re.IGNORECASE,
+)
+_EXPLAIN_CHANGES_RE = re.compile(
+    r"\b(?:what\s+(?:did\s+you|was)\s+(?:change|changed|apply|applied|compare|compared|do|done)|"
+    r"what\s+(?:changed|treatments?\s+(?:were|did\s+you)\s+(?:apply|applied|compare|compared|use|used))|"
+    r"which\s+treatment\s+(?:was\s+)?(?:selected|chosen|applied|used)|"
+    r"explain\s+(?:what\s+(?:you\s+did|you\s+changed|was\s+changed)|the\s+result))\b",
+    re.IGNORECASE,
+)
+_EXPLAIN_DIAGNOSIS_RE = re.compile(
+    r"\b(?:what\s+needs\s+(?:fixing|cleaning|to\s+be\s+fixed)|"
+    r"what(?:'s|\s+is)\s+wrong|"
+    r"what\s+(?:issues?|problems?)\s+(?:did\s+you\s+find|were\s+found|are\s+in)|"
+    r"what\s+did\s+(?:you|the\s+analysis)\s+(?:find|measure|detect)|"
+    r"(?:explain|show|give)\s+(?:the\s+)?(?:audio\s+)?(?:diagnosis|findings|analysis|report)|"
+    r"diagnose\s+(?:this|the|my)\s+(?:audio|recording|sound))\b",
+    re.IGNORECASE,
+)
+_IMPERATIVE_EDIT_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:keep|extract|isolate|separate|remove|delete|eliminate|"
+    r"clean|denoise|reduce|level|balance|make\s+it|try\s+stronger|try\s+gentler|"
+    r"analy[sz]e\s+.*?\band\s+(?:auto\s+)?clean)\b",
+    re.IGNORECASE,
+)
+_REVISION_GENTLER_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:"
+    r"(?:make\s+it\s+|try\s+(?:a\s+)?)?(?:a\s+bit\s+|slightly\s+|a\s+little\s+)?"
+    r"(?:gentler|more\s+gentle|less\s+processed|lighter|softer|more\s+natural)"
+    r"(?:\s+(?:cleanup|processing|pass|noise\s+reduction))?"
+    r"(?:\s+than\s+(?:that|before|the\s+last\s+one))?"
+    r"|(?:dial|scale|pull|back)\s+(?:it\s+|the\s+cleanup\s+|the\s+noise\s+reduction\s+)?(?:back|down)"
+    r"(?:\s+(?:a\s+bit|slightly))?"
+    r"|tone\s+it\s+down(?:\s+(?:a\s+bit|slightly))?"
+    r"|(?:use\s+|apply\s+)?less\s+(?:noise\s+reduction|cleanup|processing)"
+    r"|(?:that(?:'s|\s+is)\s+)?too\s+(?:processed|strong|aggressive|heavy)"
+    r")[.!?]?\s*$",
+    re.IGNORECASE,
+)
+_REVISION_STRONGER_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:"
+    r"(?:make\s+it\s+|try\s+(?:a\s+)?)?(?:a\s+bit\s+|slightly\s+|a\s+little\s+)?"
+    r"(?:stronger|heavier|more\s+aggressive)"
+    r"(?:\s+(?:cleanup|processing|pass|noise\s+reduction|denoising))?"
+    r"(?:\s+than\s+(?:that|before|the\s+last\s+one))?"
+    r"|clean\s+(?:it\s+)?more(?:\s+strongly)?"
+    r"|(?:use\s+|apply\s+)?more\s+(?:noise\s+reduction|cleanup|denoising)"
+    r"|remove\s+more\s+(?:background\s+)?(?:noise|hiss)"
+    r")[.!?]?\s*$",
+    re.IGNORECASE,
+)
+_REVISION_EXPLICIT_STRENGTH_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:try|use|set|make\s+it)\s+"
+    r"(?:(?:cleanup\s+)?strength\s+(?:to\s+)?)?"
+    r"(?:(?P<pct>\d+(?:\.\d+)?)\s*%|(?P<frac>0?\.\d+|1(?:\.0+)?))"
+    r"(?:\s+strength)?(?:\s+(?:instead|please))?[.!?]?\s*$",
+    re.IGNORECASE,
+)
+_SENSITIVE_TEXT_TOKENS = ("/Users/", "/private/", "/tmp/", "file://", "sk-proj-")
 _MODIFIERS = (
     "hpf_enabled",
     "hpf_cutoff_hz",
@@ -178,13 +272,931 @@ class NeedsClarification(ValueError):
 
 @dataclass(frozen=True)
 class EditPlan:
-    operation: Literal["clean", "extract", "remove"]
+    operation: Literal["clean", "extract", "remove", "explain"]
     target: str | None
     cleanup_profile: str | None
     strength: float
     provider: str
     explanation: str
     fallback_reason: str | None
+    time_range: dict[str, float] | None = None
+    evidence_summary: dict[str, Any] | None = None
+    revision_of: dict[str, Any] | None = None
+
+
+def _safe_text(value: Any, *, max_len: int = 300) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = " ".join(value.strip().split())
+    if not cleaned:
+        return None
+    if any(ord(ch) < 32 for ch in cleaned):
+        return None
+    if _contains_path(cleaned) or any(tok in cleaned for tok in _SENSITIVE_TEXT_TOKENS):
+        return "Private diagnostic omitted"
+    return cleaned[:max_len]
+
+
+def _safe_float(value: Any, *, digits: int = 3) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number):
+        return None
+    return round(number, digits)
+
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _as_list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _format_timestamp(seconds: float) -> str:
+    clamped = max(0.0, float(seconds))
+    minutes = int(clamped // 60)
+    remainder = clamped - minutes * 60
+    return f"{minutes}:{remainder:05.2f}"
+
+
+def build_audio_evidence_summary(report: dict[str, Any]) -> dict[str, Any]:
+    """Build a bounded, path-free structured evidence summary from an engine report."""
+    if not isinstance(report, dict):
+        raise ValueError("Audio evidence report must be a JSON object.")
+
+    # Idempotent sanitization if an already-built evidence summary is passed in.
+    if (
+        report.get("version") == 1
+        and isinstance(report.get("findings"), dict)
+        and isinstance(report.get("decisions"), dict)
+        and isinstance(report.get("timestamps"), dict)
+    ):
+        return _sanitize_existing_evidence_summary(report)
+
+    raw_outcome = report.get("outcome") or report.get("selectedOutcome")
+    outcome = raw_outcome if raw_outcome in ("processed", "preserved_original") else "unknown"
+    raw_operation = report.get("operation")
+    operation = raw_operation if raw_operation in ("clean", "extract", "remove") else None
+    raw_selected = report.get("selectedCandidate") or report.get("selected_candidate")
+    selected_candidate = _safe_text(raw_selected, max_len=40)
+    preserved = outcome == "preserved_original" or selected_candidate == "preserve"
+    selected: str | None = None if preserved else selected_candidate
+    if selected is None and not preserved:
+        requested = _as_dict(report.get("requested_cleanup"))
+        if requested:
+            selected = _safe_text(requested.get("profile"), max_len=40)
+
+    raw_findings = _as_list(report.get("findings"))
+    raw_treatments = _as_list(report.get("treatments"))
+    analysis = _as_dict(report.get("analysis"))
+    finishing = _as_dict(report.get("finishing"))
+    measurements = _as_dict(report.get("measurements")) or _as_dict(report.get("metrics"))
+
+    # Measured & heuristic findings
+    clipping_entry = next(
+        (
+            item
+            for item in raw_findings
+            if isinstance(item, dict) and item.get("kind") == "clipping"
+        ),
+        None,
+    )
+    clipping_summary = _safe_text(clipping_entry.get("summary")) if clipping_entry else None
+    clipping_detected: bool | None = None
+    if clipping_summary is not None:
+        clipping_detected = "no clipped" not in clipping_summary.lower()
+    clipping_info: dict[str, Any] = {
+        "status": "measured" if clipping_entry is not None else "unknown",
+        "detected": clipping_detected,
+        "summary": clipping_summary,
+    }
+
+    hum_decisions = _as_list(analysis.get("hum_decisions"))
+    hum_freqs: list[float] = []
+    hum_reasons: list[str] = []
+    for item in hum_decisions[:4]:
+        if not isinstance(item, dict):
+            continue
+        reason = _safe_text(item.get("reason"), max_len=200)
+        if reason and reason not in hum_reasons:
+            hum_reasons.append(reason)
+        lines = _as_list(item.get("lines"))
+        for line in lines[:4]:
+            if isinstance(line, dict):
+                hz = _safe_float(line.get("hz"), digits=1)
+                if hz is not None and hz not in hum_freqs:
+                    hum_freqs.append(hz)
+    hum_applied = bool(finishing.get("hum")) or any(
+        isinstance(t, dict) and t.get("kind") == "hum" and t.get("status") == "applied"
+        for t in raw_treatments
+    )
+    hum_detected = bool(hum_freqs) or hum_applied
+    hum_status = "measured" if (hum_decisions or hum_applied) else "unknown"
+    hum_info: dict[str, Any] = {
+        "status": hum_status,
+        "detected": hum_detected,
+        "frequencies_hz": sorted(hum_freqs),
+        "reason": hum_reasons[0] if hum_reasons else None,
+    }
+
+    level_decisions = _as_list(analysis.get("level_decisions"))
+    spreads: list[float] = []
+    level_needed_values: list[bool] = []
+    level_reasons: list[str] = []
+    for item in level_decisions[:4]:
+        if not isinstance(item, dict):
+            continue
+        spread = _safe_float(item.get("speech_spread_db"), digits=2)
+        if spread is not None:
+            spreads.append(spread)
+        if isinstance(item.get("needed"), bool):
+            level_needed_values.append(item["needed"])
+        reason = _safe_text(item.get("reason"), max_len=200)
+        if reason and reason not in level_reasons:
+            level_reasons.append(reason)
+    level_applied = any(
+        isinstance(t, dict) and t.get("kind") == "level" and t.get("status") == "applied"
+        for t in raw_treatments
+    )
+    speech_spread_info: dict[str, Any] = {
+        "status": "measured" if (spreads or level_needed_values or level_applied) else "unknown",
+        "spread_db": max(spreads) if spreads else None,
+        "leveling_needed": any(level_needed_values) if level_needed_values else None,
+        "leveling_applied": level_applied,
+        "reason": level_reasons[0] if level_reasons else None,
+    }
+
+    noise_entry = next(
+        (item for item in raw_findings if isinstance(item, dict) and item.get("kind") == "noise"),
+        None,
+    )
+    noise_evidence = (
+        noise_entry.get("evidence")
+        if isinstance(noise_entry, dict)
+        and noise_entry.get("evidence") in ("measured", "heuristic")
+        else ("heuristic" if noise_entry is not None else "unknown")
+    )
+    noise_info: dict[str, Any] = {
+        "status": noise_evidence,
+        "flagged": noise_entry is not None,
+        "uncertain": noise_evidence != "measured",
+        "summary": _safe_text(noise_entry.get("summary")) if noise_entry else None,
+    }
+
+    echo_entry = next(
+        (item for item in raw_findings if isinstance(item, dict) and item.get("kind") == "echo"),
+        None,
+    )
+    echo_evidence = (
+        echo_entry.get("evidence")
+        if isinstance(echo_entry, dict) and echo_entry.get("evidence") in ("measured", "heuristic")
+        else ("heuristic" if echo_entry is not None else "unknown")
+    )
+    echo_info: dict[str, Any] = {
+        "status": echo_evidence,
+        "flagged": echo_entry is not None,
+        "uncertain": echo_entry is not None,
+        "summary": _safe_text(echo_entry.get("summary")) if echo_entry else None,
+    }
+
+    orig_m = _as_dict(measurements.get("original"))
+    res_m = _as_dict(measurements.get("result"))
+    loudness_info: dict[str, float | None] = {
+        "original_lufs": _safe_float(orig_m.get("lufs"), digits=2),
+        "result_lufs": _safe_float(res_m.get("lufs"), digits=2),
+        "original_true_peak_dbtp": _safe_float(orig_m.get("true_peak_dbtp"), digits=2),
+        "result_true_peak_dbtp": _safe_float(res_m.get("true_peak_dbtp"), digits=2),
+    }
+
+    # Separate compared / passed_preview / selected / preserved / failed / declined / checked_after_rendering
+    decision_evidence = _as_list(report.get("decisionEvidence"))
+    declined_raw = _as_list(report.get("declinedCandidates")) or _as_list(
+        report.get("declined_candidates")
+    )
+    declined_reasons: dict[str, str] = {}
+    for item in declined_raw[:10]:
+        if isinstance(item, dict):
+            cand = _safe_text(item.get("candidate"), max_len=40)
+            reason = _safe_text(item.get("reason"), max_len=240)
+            if cand and reason:
+                declined_reasons[cand] = reason
+
+    compared: list[str] = []
+    passed_preview: list[str] = []
+    failed: list[dict[str, str]] = []
+    declined: list[dict[str, str]] = []
+    final_windows_checked = 0
+    all_final_windows_passed: bool | None = None
+
+    for entry in decision_evidence[:10]:
+        if not isinstance(entry, dict):
+            continue
+        cand = _safe_text(entry.get("candidate"), max_len=40)
+        if not cand:
+            continue
+        if cand not in compared:
+            compared.append(cand)
+        preview_passed = entry.get("technical_checks_passed") is True
+        if preview_passed and cand not in passed_preview:
+            passed_preview.append(cand)
+        full_render = _as_dict(entry.get("full_render"))
+        full_failed = False
+        if full_render:
+            wchecks = _as_list(full_render.get("window_checks"))
+            if wchecks and (cand == selected or final_windows_checked == 0):
+                final_windows_checked = len(wchecks)
+                all_final_windows_passed = all(
+                    isinstance(w, dict) and w.get("passed") is True for w in wchecks
+                )
+            if full_render.get("technical_checks_passed") is False:
+                full_failed = True
+        if not preview_passed or full_failed:
+            reason = declined_reasons.get(
+                cand,
+                "Full recording check failed." if full_failed else "Preview check failed.",
+            )
+            failed.append({"candidate": cand, "reason": reason})
+        elif cand != selected:
+            reason = declined_reasons.get(
+                cand,
+                "Passed preview checks but was not selected.",
+            )
+            declined.append({"candidate": cand, "reason": reason})
+
+    # Fallback when decisionEvidence was stripped (e.g. compact worker summary)
+    if not compared:
+        if selected and selected != "preserve":
+            compared.append(selected)
+        for cand, reason in declined_reasons.items():
+            if cand not in compared:
+                compared.append(cand)
+            if "failed" in reason.lower() or "rejected" in reason.lower():
+                failed.append({"candidate": cand, "reason": reason})
+            else:
+                declined.append({"candidate": cand, "reason": reason})
+
+    treatments_applied: list[dict[str, str]] = []
+    treatments_skipped: list[dict[str, str]] = []
+    preserve_reason: str | None = None
+    for item in raw_treatments[:16]:
+        if not isinstance(item, dict):
+            continue
+        kind = _safe_text(item.get("kind"), max_len=40)
+        status = _safe_text(item.get("status"), max_len=20)
+        reason = _safe_text(item.get("reason"), max_len=240)
+        name = _safe_text(item.get("name"), max_len=80)
+        if not kind:
+            continue
+        if kind == "preserve" and reason:
+            preserve_reason = reason
+        record = {"kind": kind, "reason": reason or ""}
+        if name:
+            record["name"] = name
+        if status == "skipped":
+            treatments_skipped.append(record)
+        elif status == "applied":
+            treatments_applied.append(record)
+
+    if preserved and preserve_reason is None:
+        preserve_reason = _safe_text(report.get("message"), max_len=240)
+
+    full_checked = bool(analysis.get("full_recording_checked")) or (
+        outcome == "processed" and final_windows_checked > 0
+    )
+
+    # Native timestamps
+    comp_windows: list[dict[str, Any]] = []
+    raw_windows = _as_list(analysis.get("comparison_windows"))
+    for w in raw_windows[:12]:
+        if not isinstance(w, dict):
+            continue
+        start_s = _safe_float(w.get("start_seconds", w.get("start_s")), digits=2)
+        end_s = _safe_float(w.get("end_seconds", w.get("end_s")), digits=2)
+        if start_s is not None and end_s is not None and 0.0 <= start_s < end_s:
+            comp_windows.append(
+                {
+                    "start_s": start_s,
+                    "end_s": end_s,
+                    "label": f"{_format_timestamp(start_s)}–{_format_timestamp(end_s)}",
+                }
+            )
+
+    edit_region: dict[str, float] | None = None
+    raw_region = _as_dict(report.get("time_range")) or _as_dict(analysis.get("edit_region"))
+    if raw_region:
+        rs = _safe_float(raw_region.get("start_s"), digits=3)
+        re_s = _safe_float(raw_region.get("end_s"), digits=3)
+        if rs is not None and re_s is not None and 0.0 <= rs < re_s:
+            edit_region = {"start_s": rs, "end_s": re_s}
+
+    # Explicit uncertainty notes
+    uncertainty: list[str] = []
+    if echo_info["flagged"]:
+        uncertainty.append("Room echo estimate is heuristic and uncertain.")
+    if noise_info["flagged"] and noise_info["status"] != "measured":
+        uncertainty.append("Background noise finding is a heuristic cue, not an exact defect mask.")
+    if comp_windows:
+        uncertainty.append(
+            "Comparison timestamps mark where treatments were auditioned, not localized defect boundaries."
+        )
+    raw_limitations = _as_list(report.get("limitations"))
+    for lim in raw_limitations[:6]:
+        safe_lim = _safe_text(lim, max_len=240)
+        if safe_lim and safe_lim not in uncertainty:
+            uncertainty.append(safe_lim)
+
+    evidence_sufficient = bool(
+        outcome != "unknown"
+        or compared
+        or treatments_applied
+        or treatments_skipped
+        or clipping_info["status"] == "measured"
+        or hum_info["status"] == "measured"
+        or speech_spread_info["status"] == "measured"
+        or noise_info["flagged"]
+        or echo_info["flagged"]
+        or any(v is not None for v in loudness_info.values())
+    )
+    if not evidence_sufficient:
+        uncertainty.append("No measured audio findings are available for this recording yet.")
+
+    summary: dict[str, Any] = {
+        "version": 1,
+        "outcome": outcome,
+        "operation": operation,
+        "selected": selected,
+        "preserved": preserved,
+        "preserve_reason": preserve_reason,
+        "findings": {
+            "clipping": clipping_info,
+            "hum": hum_info,
+            "speech_spread": speech_spread_info,
+            "noise": noise_info,
+            "echo": echo_info,
+            "loudness": loudness_info,
+        },
+        "decisions": {
+            "compared": compared,
+            "passed_preview": passed_preview,
+            "selected": selected,
+            "preserved": preserved,
+            "failed": failed,
+            "declined": declined,
+            "checked_after_rendering": {
+                "full_recording_checked": full_checked,
+                "final_windows_checked": final_windows_checked,
+                "all_final_windows_passed": all_final_windows_passed,
+            },
+            "treatments_applied": treatments_applied,
+            "treatments_skipped": treatments_skipped,
+        },
+        "timestamps": {
+            "comparison_windows": comp_windows,
+            "comparison_windows_note": (
+                "Native time ranges where candidate treatments were compared, "
+                "not localized defect markers."
+            ),
+            "edit_region": edit_region,
+        },
+        "uncertainty": uncertainty[:10],
+        "evidence_sufficient": evidence_sufficient,
+    }
+    encoded = json.dumps(summary, sort_keys=True, allow_nan=False)
+    if len(encoded.encode()) > 16384 or _contains_path(encoded):
+        raise ValueError("Audio evidence summary exceeded safety bounds.")
+    return summary
+
+
+def _sanitize_existing_evidence_summary(report: dict[str, Any]) -> dict[str, Any]:
+    """Re-validate and scrub an already-constructed audio evidence summary."""
+    raw_outcome = report.get("outcome")
+    outcome = raw_outcome if raw_outcome in ("processed", "preserved_original") else "unknown"
+    raw_op = report.get("operation")
+    operation = raw_op if raw_op in ("clean", "extract", "remove") else None
+    preserved = bool(report.get("preserved")) or outcome == "preserved_original"
+    selected = None if preserved else _safe_text(report.get("selected"), max_len=40)
+    preserve_reason = _safe_text(report.get("preserve_reason"), max_len=240)
+
+    f_in = _as_dict(report.get("findings"))
+    clip_in = _as_dict(f_in.get("clipping"))
+    hum_in = _as_dict(f_in.get("hum"))
+    spread_in = _as_dict(f_in.get("speech_spread"))
+    noise_in = _as_dict(f_in.get("noise"))
+    echo_in = _as_dict(f_in.get("echo"))
+    loud_in = _as_dict(f_in.get("loudness"))
+
+    d_in = _as_dict(report.get("decisions"))
+    checked_in = _as_dict(d_in.get("checked_after_rendering"))
+    t_in = _as_dict(report.get("timestamps"))
+
+    def _str_list(items: Any, limit: int = 10, max_len: int = 40) -> list[str]:
+        out: list[str] = []
+        for item in _as_list(items)[:limit]:
+            text = _safe_text(item, max_len=max_len)
+            if text and text not in out:
+                out.append(text)
+        return out
+
+    def _pair_list(items: Any, key_name: str) -> list[dict[str, str]]:
+        out: list[dict[str, str]] = []
+        for item in _as_list(items)[:12]:
+            if not isinstance(item, dict):
+                continue
+            key_val = _safe_text(item.get(key_name), max_len=40)
+            reason = _safe_text(item.get("reason"), max_len=240)
+            if key_val:
+                rec = {key_name: key_val, "reason": reason or ""}
+                name = _safe_text(item.get("name"), max_len=80)
+                if name:
+                    rec["name"] = name
+                out.append(rec)
+        return out
+
+    comp_windows: list[dict[str, Any]] = []
+    for w in _as_list(t_in.get("comparison_windows"))[:12]:
+        if not isinstance(w, dict):
+            continue
+        s = _safe_float(w.get("start_s"), digits=2)
+        e = _safe_float(w.get("end_s"), digits=2)
+        if s is not None and e is not None and 0.0 <= s < e:
+            comp_windows.append(
+                {
+                    "start_s": s,
+                    "end_s": e,
+                    "label": f"{_format_timestamp(s)}–{_format_timestamp(e)}",
+                }
+            )
+    edit_region: dict[str, float] | None = None
+    region_in = _as_dict(t_in.get("edit_region"))
+    if region_in:
+        rs = _safe_float(region_in.get("start_s"), digits=3)
+        re_s = _safe_float(region_in.get("end_s"), digits=3)
+        if rs is not None and re_s is not None and 0.0 <= rs < re_s:
+            edit_region = {"start_s": rs, "end_s": re_s}
+
+    hum_freqs = sorted(
+        {
+            hz
+            for hz in (_safe_float(v, digits=1) for v in _as_list(hum_in.get("frequencies_hz"))[:4])
+            if hz is not None
+        }
+    )
+    uncertainty = _str_list(report.get("uncertainty"), limit=10, max_len=240)
+    raw_final_windows = checked_in.get("final_windows_checked", 0)
+    final_windows_checked = (
+        raw_final_windows if type(raw_final_windows) is int and 0 <= raw_final_windows <= 200 else 0
+    )
+    raw_noise_status = noise_in.get("status")
+    raw_echo_status = echo_in.get("status")
+    summary: dict[str, Any] = {
+        "version": 1,
+        "outcome": outcome,
+        "operation": operation,
+        "selected": selected,
+        "preserved": preserved,
+        "preserve_reason": preserve_reason,
+        "findings": {
+            "clipping": {
+                "status": "measured" if clip_in.get("status") == "measured" else "unknown",
+                "detected": clip_in.get("detected")
+                if isinstance(clip_in.get("detected"), bool)
+                else None,
+                "summary": _safe_text(clip_in.get("summary")),
+            },
+            "hum": {
+                "status": "measured" if hum_in.get("status") == "measured" else "unknown",
+                "detected": bool(hum_in.get("detected")),
+                "frequencies_hz": hum_freqs,
+                "reason": _safe_text(hum_in.get("reason"), max_len=200),
+            },
+            "speech_spread": {
+                "status": "measured" if spread_in.get("status") == "measured" else "unknown",
+                "spread_db": _safe_float(spread_in.get("spread_db"), digits=2),
+                "leveling_needed": spread_in.get("leveling_needed")
+                if isinstance(spread_in.get("leveling_needed"), bool)
+                else None,
+                "leveling_applied": bool(spread_in.get("leveling_applied")),
+                "reason": _safe_text(spread_in.get("reason"), max_len=200),
+            },
+            "noise": {
+                "status": raw_noise_status
+                if isinstance(raw_noise_status, str)
+                and raw_noise_status in ("measured", "heuristic")
+                else "unknown",
+                "flagged": bool(noise_in.get("flagged")),
+                "uncertain": bool(noise_in.get("uncertain", True)),
+                "summary": _safe_text(noise_in.get("summary")),
+            },
+            "echo": {
+                "status": raw_echo_status
+                if isinstance(raw_echo_status, str) and raw_echo_status in ("measured", "heuristic")
+                else "unknown",
+                "flagged": bool(echo_in.get("flagged")),
+                "uncertain": bool(echo_in.get("uncertain", True)),
+                "summary": _safe_text(echo_in.get("summary")),
+            },
+            "loudness": {
+                "original_lufs": _safe_float(loud_in.get("original_lufs"), digits=2),
+                "result_lufs": _safe_float(loud_in.get("result_lufs"), digits=2),
+                "original_true_peak_dbtp": _safe_float(
+                    loud_in.get("original_true_peak_dbtp"), digits=2
+                ),
+                "result_true_peak_dbtp": _safe_float(
+                    loud_in.get("result_true_peak_dbtp"), digits=2
+                ),
+            },
+        },
+        "decisions": {
+            "compared": _str_list(d_in.get("compared")),
+            "passed_preview": _str_list(d_in.get("passed_preview")),
+            "selected": selected,
+            "preserved": preserved,
+            "failed": _pair_list(d_in.get("failed"), "candidate"),
+            "declined": _pair_list(d_in.get("declined"), "candidate"),
+            "checked_after_rendering": {
+                "full_recording_checked": bool(checked_in.get("full_recording_checked")),
+                "final_windows_checked": final_windows_checked,
+                "all_final_windows_passed": checked_in.get("all_final_windows_passed")
+                if isinstance(checked_in.get("all_final_windows_passed"), bool)
+                else None,
+            },
+            "treatments_applied": _pair_list(d_in.get("treatments_applied"), "kind"),
+            "treatments_skipped": _pair_list(d_in.get("treatments_skipped"), "kind"),
+        },
+        "timestamps": {
+            "comparison_windows": comp_windows,
+            "comparison_windows_note": (
+                "Native time ranges where candidate treatments were compared, "
+                "not localized defect markers."
+            ),
+            "edit_region": edit_region,
+        },
+        "uncertainty": uncertainty,
+        "evidence_sufficient": bool(report.get("evidence_sufficient")),
+    }
+    encoded = json.dumps(summary, sort_keys=True, allow_nan=False)
+    if len(encoded.encode()) > 16384 or _contains_path(encoded):
+        raise ValueError("Audio evidence summary exceeded safety bounds.")
+    return summary
+
+
+def _is_compound_cleanup(message: str) -> bool:
+    """Allow combined speech-cleanup goals only; never mix targets or fixed overrides."""
+    text = message.strip().rstrip(".!?").strip()
+    if not text or not text.isascii() or _COMPOUND_CLEANUP_FORBIDDEN.search(text):
+        return False
+    parts = [part.strip() for part in _CLEANUP_SPLIT_RE.split(text) if part.strip()]
+    if len(parts) < 2 or len(parts) > 5:
+        return False
+    return all(bool(_CLEANUP_CLAUSE_RE.fullmatch(part)) for part in parts)
+
+
+def _classify_explain_intent(
+    message: str,
+) -> Literal["diagnosis", "changes", "preserved"] | None:
+    if (
+        _AUTO_REQUEST.fullmatch(message)
+        or _NATURAL_CLEANUP.fullmatch(message)
+        or _BASIC_AUTO_CLEAN.fullmatch(message)
+        or _is_compound_cleanup(message)
+        or _IMPERATIVE_EDIT_RE.search(message)
+    ):
+        return None
+    if _EXPLAIN_PRESERVED_RE.search(message):
+        return "preserved"
+    if _EXPLAIN_CHANGES_RE.search(message):
+        return "changes"
+    if _EXPLAIN_DIAGNOSIS_RE.search(message):
+        return "diagnosis"
+    return None
+
+
+def _compose_explanation(
+    intent: Literal["diagnosis", "changes", "preserved"],
+    summary: dict[str, Any],
+) -> str:
+    findings = summary["findings"]
+    decisions = summary["decisions"]
+    timestamps = summary["timestamps"]
+    parts: list[str] = []
+
+    if intent == "preserved":
+        if summary["preserved"]:
+            reason = (
+                summary.get("preserve_reason")
+                or "No sufficiently clear, guarded improvement was established."
+            )
+            parts.append(f"The original recording was preserved: {reason}")
+            if decisions["compared"]:
+                parts.append(f"Compared {', '.join(decisions['compared'])}.")
+            if decisions["failed"]:
+                failed_desc = "; ".join(
+                    f"{item['candidate']} ({item['reason']})" for item in decisions["failed"][:2]
+                )
+                parts.append(f"Failed checks: {failed_desc}.")
+            elif decisions["declined"]:
+                declined_desc = "; ".join(
+                    f"{item['candidate']} ({item['reason']})" for item in decisions["declined"][:2]
+                )
+                parts.append(f"Not selected: {declined_desc}.")
+        else:
+            sel = decisions["selected"] or summary.get("operation") or "cleanup"
+            parts.append(f"The original was not preserved; the recording was processed with {sel}.")
+    elif intent == "changes":
+        if summary["preserved"]:
+            reason = summary.get("preserve_reason") or "no guarded improvement was established."
+            parts.append(f"No audio changes were applied; original preserved ({reason}).")
+        else:
+            sel = decisions["selected"] or summary.get("operation") or "checked cleanup"
+            parts.append(f"Selected {sel}.")
+            applied = [
+                item.get("name") or item["kind"]
+                for item in decisions["treatments_applied"]
+                if item.get("kind") != "preserve"
+            ]
+            if applied:
+                parts.append(f"Applied: {', '.join(applied[:4])}.")
+        if decisions["compared"]:
+            passed = decisions["passed_preview"]
+            comp_text = f"Compared {', '.join(decisions['compared'])}"
+            if passed:
+                comp_text += f" (passed preview: {', '.join(passed)})"
+            parts.append(comp_text + ".")
+        checked = decisions["checked_after_rendering"]
+        if checked["final_windows_checked"] > 0:
+            parts.append(
+                f"Verified {checked['final_windows_checked']} final window(s) after rendering."
+            )
+        windows = timestamps["comparison_windows"]
+        if windows:
+            labels = ", ".join(w["label"] for w in windows[:3])
+            parts.append(f"Comparison passages: {labels} (comparison ranges, not defect markers).")
+        if timestamps.get("edit_region"):
+            r = timestamps["edit_region"]
+            parts.append(
+                f"Regional splice applied to {_format_timestamp(r['start_s'])}–{_format_timestamp(r['end_s'])}."
+            )
+    else:  # diagnosis
+        measured: list[str] = []
+        if findings["hum"]["detected"]:
+            freqs = findings["hum"]["frequencies_hz"]
+            if freqs:
+                freq_str = "/".join(f"{int(hz)} Hz" for hz in freqs)
+                measured.append(f"measured steady {freq_str} mains hum")
+            else:
+                measured.append("measured mains hum")
+        if findings["speech_spread"]["spread_db"] is not None:
+            spread = findings["speech_spread"]["spread_db"]
+            needed = findings["speech_spread"]["leveling_needed"]
+            measured.append(
+                f"measured {spread:.2f} dB speech spread ({'leveling needed' if needed else 'no leveling needed'})"
+            )
+        if findings["clipping"]["status"] == "measured":
+            measured.append(
+                "clipping detected"
+                if findings["clipping"]["detected"]
+                else "no clipped samples measured"
+            )
+        if measured:
+            parts.append("Measured findings: " + "; ".join(measured) + ".")
+        heuristics: list[str] = []
+        if findings["noise"]["flagged"]:
+            heuristics.append("possible background noise (heuristic)")
+        if findings["echo"]["flagged"]:
+            heuristics.append("possible room echo (uncertain heuristic)")
+        if heuristics:
+            parts.append("Uncertain cues: " + "; ".join(heuristics) + ".")
+        if summary["preserved"]:
+            reason = summary.get("preserve_reason") or "original preserved"
+            parts.append(f"Outcome: original preserved ({reason}).")
+        elif decisions["selected"]:
+            parts.append(f"Outcome: processed with {decisions['selected']}.")
+
+    if not parts:
+        parts.append("Available audio evidence is inconclusive; no specific finding was recorded.")
+    if summary["uncertainty"] and not any(
+        "uncertain" in p.lower() or "heuristic" in p.lower() for p in parts
+    ):
+        parts.append(f"Note: {summary['uncertainty'][0]}")
+    text = " ".join(parts).strip()
+    if len(text) > 700:
+        text = text[:697].rstrip() + "..."
+    return text
+
+
+def _normalize_previous_result(previous_result: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize bounded completed-edit metadata for stateful revisions."""
+    if not isinstance(previous_result, dict):
+        raise ValueError("Previous result metadata must be a JSON object.")
+    encoded = json.dumps(previous_result, allow_nan=False)
+    if len(encoded.encode()) > 32768 or _contains_path(encoded):
+        raise ValueError("Previous result metadata exceeded bounds or contained private paths.")
+    if previous_result.get("expired") is True:
+        raise NeedsClarification(
+            "The previous result has expired. Please run a fresh cleanup from the original recording."
+        )
+    if previous_result.get("source_changed") is True:
+        raise NeedsClarification(
+            "The source recording changed since the previous result. Please start a fresh request."
+        )
+    raw_op = previous_result.get("operation")
+    if raw_op in ("extract", "remove"):
+        raise NeedsClarification(
+            "Sound separation results cannot be revised with gentler/stronger cleanup strength. "
+            "Describe a sound to keep/remove or request speech cleanup from the original."
+        )
+    raw_outcome = previous_result.get("outcome") or previous_result.get("selectedOutcome")
+    outcome = raw_outcome if raw_outcome in ("processed", "preserved_original") else "processed"
+    requested = _as_dict(previous_result.get("requested_cleanup"))
+    raw_profile = (
+        previous_result.get("profile")
+        or previous_result.get("cleanup_profile")
+        or previous_result.get("selectedCandidate")
+        or previous_result.get("selected_candidate")
+        or requested.get("profile")
+    )
+    if not isinstance(raw_profile, str):
+        raw_profile = "preserve" if outcome == "preserved_original" else "auto"
+    profile = raw_profile.strip().lower()
+    allowed_profiles = {
+        "production",
+        "studio",
+        "studio_pro",
+        "dereverb",
+        "lowband",
+        "delivery",
+        "auto",
+        "preserve",
+    }
+    if profile not in allowed_profiles:
+        raise ValueError("Unsupported previous cleanup profile.")
+
+    raw_strength = previous_result.get("strength", requested.get("strength"))
+    if raw_strength is None:
+        strength = 0.6 if profile in ("production", "auto", "delivery") else 1.0
+    else:
+        if (
+            isinstance(raw_strength, bool)
+            or not isinstance(raw_strength, (int, float))
+            or not math.isfinite(raw_strength)
+            or not 0.1 <= float(raw_strength) <= 1.0
+        ):
+            raise ValueError("Invalid previous cleanup strength.")
+        strength = round(float(raw_strength), 3)
+
+    treatments_raw = previous_result.get("treatments")
+    treatments: list[str] = []
+    if isinstance(treatments_raw, list):
+        for item in treatments_raw[:12]:
+            if isinstance(item, str):
+                t = _safe_text(item, max_len=40)
+                if t:
+                    treatments.append(t)
+            elif isinstance(item, dict) and item.get("status", "applied") == "applied":
+                t = _safe_text(item.get("kind"), max_len=40)
+                if t:
+                    treatments.append(t)
+
+    parent_job_id = previous_result.get("parent_job_id") or previous_result.get("job_id")
+    valid_parent_id: str | None = None
+    if parent_job_id is not None:
+        if not isinstance(parent_job_id, str):
+            raise ValueError("Invalid previous job identifier.")
+        try:
+            valid_parent_id = str(UUID(parent_job_id))
+        except ValueError as exc:
+            raise ValueError("Invalid previous job identifier.") from exc
+
+    return {
+        "profile": profile,
+        "strength": strength,
+        "outcome": outcome,
+        "treatments": treatments,
+        "parent_job_id": valid_parent_id,
+    }
+
+
+def _resolve_revision_plan(
+    message: str,
+    previous_result: dict[str, Any],
+    *,
+    time_range: dict[str, float] | None = None,
+) -> EditPlan | None:
+    """Resolve a relative follow-up revision against a completed parent edit."""
+    direction: Literal["gentler", "stronger", "explicit_strength"] | None = None
+    explicit_strength: float | None = None
+    if _REVISION_GENTLER_RE.fullmatch(message):
+        direction = "gentler"
+    elif _REVISION_STRONGER_RE.fullmatch(message):
+        direction = "stronger"
+    else:
+        match = _REVISION_EXPLICIT_STRENGTH_RE.fullmatch(message)
+        if match:
+            direction = "explicit_strength"
+            if match.group("pct") is not None:
+                explicit_strength = float(match.group("pct")) / 100.0
+            else:
+                explicit_strength = float(match.group("frac"))
+    if direction is None:
+        return None
+
+    parent = _normalize_previous_result(previous_result)
+    prev_profile: str = parent["profile"]
+    prev_strength: float = parent["strength"]
+    prev_outcome: str = parent["outcome"]
+
+    if direction == "explicit_strength":
+        assert explicit_strength is not None
+        if not 0.1 <= explicit_strength <= 1.0:
+            raise NeedsClarification("Choose a cleanup strength between 10% and 100% (0.1 to 1.0).")
+        new_profile = "production"
+        new_strength = round(explicit_strength, 3)
+        explanation = (
+            f"Re-render from the canonical original with gentle Production cleanup at "
+            f"{round(new_strength * 100)}% strength."
+        )
+    elif direction == "gentler":
+        if prev_outcome == "preserved_original" or prev_profile in ("preserve", "delivery"):
+            raise NeedsClarification(
+                "The previous pass already preserved the original (or applied minimal finishing), "
+                "so no gentler cleanup is available."
+            )
+        if prev_profile in ("studio", "studio_pro", "dereverb", "lowband", "auto"):
+            new_profile = "production"
+            new_strength = 0.6
+            explanation = (
+                f"Re-render from the canonical original with gentler Production cleanup at 60% "
+                f"strength (stepped down from {prev_profile})."
+            )
+        else:  # production
+            if prev_strength <= 0.101:
+                raise NeedsClarification(
+                    "The previous cleanup is already at the gentlest supported strength (10%). "
+                    "Keep the original if you want no processing."
+                )
+            new_profile = "production"
+            new_strength = round(max(0.1, prev_strength - 0.2), 2)
+            explanation = (
+                f"Re-render from the canonical original with gentler Production cleanup at "
+                f"{round(new_strength * 100)}% strength (down from {round(prev_strength * 100)}%)."
+            )
+    else:  # stronger
+        if prev_outcome == "preserved_original" or prev_profile in ("preserve", "delivery"):
+            new_profile = "production"
+            new_strength = 0.6
+            explanation = (
+                "Re-render from the canonical original with Production cleanup at 60% strength "
+                "(stepped up from the preserved/finishing pass)."
+            )
+        elif prev_profile == "production":
+            if prev_strength >= 0.85:
+                new_profile = "studio"
+                new_strength = 1.0
+                explanation = (
+                    "Re-render from the canonical original with guarded neural Studio cleanup "
+                    f"(stepped up from Production at {round(prev_strength * 100)}%)."
+                )
+            else:
+                new_profile = "production"
+                new_strength = round(min(1.0, prev_strength + 0.2), 2)
+                explanation = (
+                    f"Re-render from the canonical original with stronger Production cleanup at "
+                    f"{round(new_strength * 100)}% strength (up from {round(prev_strength * 100)}%)."
+                )
+        elif prev_profile == "auto":
+            new_profile = "studio"
+            new_strength = 1.0
+            explanation = (
+                "Re-render from the canonical original with guarded neural Studio cleanup "
+                "(stronger single pass than automatic selection)."
+            )
+        else:  # studio / studio_pro / dereverb / lowband
+            raise NeedsClarification(
+                "The previous pass already used full guarded neural cleanup. "
+                "Stronger aggressive processing is not enabled here to protect voice naturalness."
+            )
+
+    revision_meta: dict[str, Any] = {
+        "parent_profile": prev_profile,
+        "parent_strength": prev_strength,
+        "direction": direction,
+        "rerender_from_original": True,
+    }
+    if parent["parent_job_id"] is not None:
+        revision_meta["parent_job_id"] = parent["parent_job_id"]
+    return EditPlan(
+        operation="clean",
+        target=None,
+        cleanup_profile=new_profile,
+        strength=new_strength,
+        provider="revision",
+        explanation=explanation,
+        fallback_reason=None,
+        time_range=time_range,
+        revision_of=revision_meta,
+    )
 
 
 @contextlib.contextmanager
@@ -228,24 +1240,102 @@ def _history(value: list[dict[str, Any]] | None) -> list[ChatMessage]:
     return messages
 
 
-def resolve_plan(instruction: str, history: list[dict[str, Any]] | None = None) -> EditPlan:
+def resolve_plan(
+    instruction: str,
+    history: list[dict[str, Any]] | None = None,
+    *,
+    audio_evidence: dict[str, Any] | None = None,
+    previous_result: dict[str, Any] | None = None,
+    time_range: dict[str, float] | None = None,
+    allow_regional_cleanup: bool = False,
+) -> EditPlan:
     """Use installed local AI or clearly labelled narrow English rules only."""
     request = AudioPlanRequest(
         message=instruction, history=_history(history), allow_cloud_text=False
     )
-    span, _stripped, problem = _extract_time_range(request.message, None)
-    if span is not None or problem or _UNSUPPORTED_SCOPE.search(request.message):
-        raise NeedsClarification(
-            "This request processes the whole recording. Please name one sound to keep or remove without a time range."
+    validated_region = _validated_time_range(time_range)
+    explain_intent = _classify_explain_intent(request.message)
+    if explain_intent is not None:
+        source_report = audio_evidence if audio_evidence is not None else previous_result
+        if source_report is None:
+            raise NeedsClarification(
+                "No measured audio report is available yet. Run Analyze & Auto Clean first, "
+                "then ask what was found or changed."
+            )
+        evidence_summary = build_audio_evidence_summary(source_report)
+        if not evidence_summary["evidence_sufficient"]:
+            raise NeedsClarification(
+                "No measured audio findings are available for this recording yet. "
+                "Run Analyze & Auto Clean first to generate a report."
+            )
+        return EditPlan(
+            operation="explain",
+            target=None,
+            cleanup_profile=None,
+            strength=1.0,
+            provider="evidence",
+            explanation=_compose_explanation(explain_intent, evidence_summary),
+            fallback_reason=None,
+            evidence_summary=evidence_summary,
         )
-    if _COMPOUND.search(request.message) and not (
-        _AUTO_REQUEST.fullmatch(request.message) or _NATURAL_CLEANUP.fullmatch(request.message)
+
+    plan_message = request.message
+    span, stripped, problem = _extract_time_range(request.message, None)
+    if allow_regional_cleanup:
+        if problem:
+            raise NeedsClarification(problem)
+        if span is not None:
+            text_region = _validated_time_range({"start_s": span.start_s, "end_s": span.end_s})
+            if validated_region is not None and validated_region != text_region:
+                raise NeedsClarification(
+                    "Please provide a single consistent start and end time for regional cleanup."
+                )
+            validated_region = text_region
+            plan_message = stripped.strip() or "clean noise"
+        elif _UNSUPPORTED_SCOPE.search(request.message):
+            raise NeedsClarification(
+                "Please provide an explicit start and end time (for example, 0:02 to 0:05) "
+                "for regional speech cleanup."
+            )
+    else:
+        if span is not None or problem or _UNSUPPORTED_SCOPE.search(request.message):
+            raise NeedsClarification(
+                "This request processes the whole recording. Please name one sound to keep or remove without a time range."
+            )
+
+    if previous_result is not None:
+        revision_plan = _resolve_revision_plan(
+            plan_message, previous_result, time_range=validated_region
+        )
+        if revision_plan is not None:
+            return revision_plan
+
+    compound_cleanup = _is_compound_cleanup(plan_message)
+    if _COMPOUND.search(plan_message) and not (
+        _AUTO_REQUEST.fullmatch(plan_message)
+        or _NATURAL_CLEANUP.fullmatch(plan_message)
+        or compound_cleanup
     ):
         raise NeedsClarification(
             "Please choose one change for this pass: clean the speech, keep one sound, or remove one sound."
         )
+
+    effective_request = (
+        request
+        if plan_message == request.message
+        else AudioPlanRequest(message=plan_message, history=request.history, allow_cloud_text=False)
+    )
     try:
-        plan: AudioPlan = _plan(request)
+        if audio_evidence is None and previous_result is None:
+            plan: AudioPlan = _plan(effective_request)
+        else:
+            params = inspect.signature(_plan).parameters
+            plan_kwargs: dict[str, Any] = {}
+            if "audio_evidence" in params and audio_evidence is not None:
+                plan_kwargs["audio_evidence"] = audio_evidence
+            if "previous_result" in params and previous_result is not None:
+                plan_kwargs["previous_result"] = previous_result
+            plan = _plan(effective_request, **plan_kwargs)
     except AssistantError as exc:
         raise NeedsClarification(str(exc)) from None
     if plan.needs_clarification or plan.operation == "clarify":
@@ -254,15 +1344,16 @@ def resolve_plan(instruction: str, history: list[dict[str, Any]] | None = None) 
     # operation. Keep/remove speech must never silently turn into denoising.
     selection = re.match(
         r"\s*(?:please\s+)?(keep|extract|isolate|separate|remove|delete|eliminate)\b",
-        request.message,
+        plan_message,
         re.IGNORECASE,
     )
     noise_cleanup = bool(
-        _NATURAL_CLEANUP.fullmatch(request.message)
+        compound_cleanup
+        or _NATURAL_CLEANUP.fullmatch(plan_message)
         or re.fullmatch(
             r"\s*(?:please\s+)?(?:clean|reduce|remove|denoise)\s+(?:the\s+)?"
             r"(?:background\s+)?(?:noise|hiss)(?:\s+(?:gently|lightly|naturally|automatically))?[.!?]?\s*",
-            request.message,
+            plan_message,
             re.IGNORECASE,
         )
     )
@@ -276,9 +1367,12 @@ def resolve_plan(instruction: str, history: list[dict[str, Any]] | None = None) 
             raise NeedsClarification(
                 "Please restate the sound to keep or remove; I could not safely match that request."
             )
-    if plan.operation not in {"clean", "smart_safe"} and any(
-        pattern.fullmatch(request.message)
-        for pattern in (_AUTO_REQUEST, _NATURAL_CLEANUP, _BASIC_AUTO_CLEAN)
+    if plan.operation not in {"clean", "smart_safe"} and (
+        compound_cleanup
+        or any(
+            pattern.fullmatch(plan_message)
+            for pattern in (_AUTO_REQUEST, _NATURAL_CLEANUP, _BASIC_AUTO_CLEAN)
+        )
     ):
         raise NeedsClarification(
             "Please restate the cleanup request; I could not safely match that operation."
@@ -287,7 +1381,7 @@ def resolve_plan(instruction: str, history: list[dict[str, Any]] | None = None) 
         raise NeedsClarification(
             "This request can clean speech or keep/remove one sound. Please describe one of those changes."
         )
-    if plan.provider == "rules" and not _clear_english_fallback(request.message):
+    if plan.provider == "rules" and not _clear_english_fallback(plan_message):
         raise NeedsClarification(
             "The local instruction AI is unavailable. For now, use a simple English request such as ‘keep the flute’, ‘remove traffic’, or ‘clean noise’."
         )
@@ -301,7 +1395,14 @@ def resolve_plan(instruction: str, history: list[dict[str, Any]] | None = None) 
                 "Automatic cleanup chooses its own checked treatments and strength."
             )
         return EditPlan(
-            "clean", None, "auto", 1, plan.provider, plan.explanation, plan.fallback_reason
+            "clean",
+            None,
+            "auto",
+            1,
+            plan.provider,
+            plan.explanation,
+            plan.fallback_reason,
+            time_range=validated_region,
         )
     if plan.operation == "clean":
         if plan.cleanup_profile not in {"production", "studio"}:
@@ -313,6 +1414,10 @@ def resolve_plan(instruction: str, history: list[dict[str, Any]] | None = None) 
                 "Use gentle cleanup for adjustable strength, or request full neural noise cleanup."
             )
     else:
+        if validated_region is not None:
+            raise NeedsClarification(
+                "Time-range editing is currently supported for speech cleanup only, not sound separation."
+            )
         target = plan.target
         if target is None or not 1 <= len(target) <= 160:
             raise NeedsClarification("Which one sound should I keep or remove?")
@@ -334,13 +1439,14 @@ def resolve_plan(instruction: str, history: list[dict[str, Any]] | None = None) 
         plan.provider,
         plan.explanation,
         plan.fallback_reason,
+        time_range=validated_region,
     )
 
 
 def _clear_english_fallback(message: str) -> bool:
     """Never turn an arbitrary message into an edit using keyword recognition."""
     text = message.strip().rstrip(".!?").strip()
-    if any(
+    if _is_compound_cleanup(message) or any(
         pattern.fullmatch(message)
         for pattern in (_AUTO_REQUEST, _NATURAL_CLEANUP, _BASIC_AUTO_CLEAN)
     ):
@@ -405,10 +1511,25 @@ def _web_schema() -> dict[str, Any]:
     return {"anyOf": branches}
 
 
-def _plan(request: AudioPlanRequest) -> AudioPlan:
+def _plan(
+    request: AudioPlanRequest,
+    *,
+    audio_evidence: dict[str, Any] | None = None,
+    previous_result: dict[str, Any] | None = None,
+) -> AudioPlan:
     """Reuse the existing loopback transport with a website-only closed contract."""
     if request.allow_cloud_text:
         raise ValueError("Cloud instruction AI is disabled.")
+    user_content = "Current request: " + request.message
+    context_blocks: list[str] = []
+    if audio_evidence is not None:
+        evidence = build_audio_evidence_summary(audio_evidence)
+        context_blocks.append("Measured audio evidence: " + json.dumps(evidence, sort_keys=True))
+    if previous_result is not None:
+        prev = _normalize_previous_result(previous_result)
+        context_blocks.append("Previous completed edit: " + json.dumps(prev, sort_keys=True))
+    if context_blocks:
+        user_content = "\n".join(context_blocks) + "\n" + user_content
     try:
         configured, base = _chat_runtime_config()
         model = _resolve_chat_model(configured, base)
@@ -419,7 +1540,7 @@ def _plan(request: AudioPlanRequest) -> AudioPlan:
                 "messages": [
                     {"role": "system", "content": _WEB_SYSTEM},
                     *[message.model_dump() for message in request.history],
-                    {"role": "user", "content": "Current request: " + request.message},
+                    {"role": "user", "content": user_content},
                 ],
                 "format": _web_schema(),
                 "stream": False,
@@ -430,7 +1551,7 @@ def _plan(request: AudioPlanRequest) -> AudioPlan:
             {},
         )
     except AssistantUnavailableError:
-        if any(
+        if _is_compound_cleanup(request.message) or any(
             pattern.fullmatch(request.message)
             for pattern in (_AUTO_REQUEST, _NATURAL_CLEANUP, _BASIC_AUTO_CLEAN)
         ):
@@ -624,8 +1745,12 @@ def run_website_edit(
     history: list[dict[str, Any]] | None = None,
     timeout_s: float = 1800,
     check_cancel: Callable[[], None] | None = None,
+    audio_evidence: dict[str, Any] | None = None,
+    previous_result: dict[str, Any] | None = None,
+    time_range: dict[str, float] | None = None,
+    allow_regional_cleanup: bool = False,
 ) -> dict[str, Any]:
-    """Produce immutable native-rate artifacts, or a bounded clarification only."""
+    """Produce immutable native-rate artifacts, a read-only explanation, or a bounded clarification."""
     if not isinstance(instruction, str) or not 1 <= len(instruction.strip()) <= 2000:
         raise ValueError("Describe a change using 1–2000 characters.")
     if isinstance(timeout_s, bool) or not math.isfinite(timeout_s) or not 0 < timeout_s <= 3600:
@@ -669,7 +1794,22 @@ def run_website_edit(
     phase("understanding")
     with _local_environment():
         try:
-            plan = resolve_plan(instruction, history)
+            if (
+                audio_evidence is None
+                and previous_result is None
+                and time_range is None
+                and not allow_regional_cleanup
+            ):
+                plan = resolve_plan(instruction, history)
+            else:
+                plan = resolve_plan(
+                    instruction,
+                    history,
+                    audio_evidence=audio_evidence,
+                    previous_result=previous_result,
+                    time_range=time_range,
+                    allow_regional_cleanup=allow_regional_cleanup,
+                )
         except NeedsClarification as exc:
             question = str(exc).strip()[:700]
             if not question or _contains_path(question):
@@ -690,17 +1830,57 @@ def run_website_edit(
         check()
         if hash_file(source) != source_digest:
             raise ValueError("The source recording changed during planning.")
-        if plan.operation != "clean" or plan.provider == "ollama" or plan.fallback_reason is None:
-            _unload_chat(check)
-        if plan.operation == "clean":
-            manifest = _clean(source, output_directory, plan, phase, check, deadline)
+        if plan.operation == "explain":
+            manifest = _explain(output_directory, plan, check)
         else:
-            manifest = _separate(source, output_directory, plan, phase, check, deadline)
+            if (
+                plan.operation != "clean"
+                or plan.provider == "ollama"
+                or (plan.provider != "revision" and plan.fallback_reason is None)
+            ):
+                _unload_chat(check)
+            if plan.operation == "clean":
+                manifest = _clean(source, output_directory, plan, phase, check, deadline)
+            else:
+                manifest = _separate(source, output_directory, plan, phase, check, deadline)
         if hash_file(source) != source_digest:
             raise ValueError("The source recording changed during processing.")
         check()
         _json(output_directory / "manifest.json", manifest)
         return manifest
+
+
+def _explain(
+    out: Path,
+    plan: EditPlan,
+    check: Callable[[], None],
+) -> dict[str, Any]:
+    check()
+    explanation = plan.explanation.strip()[:700]
+    if not explanation or _contains_path(explanation):
+        explanation = "Audio evidence summary prepared without modifying the recording."
+    summary: dict[str, Any] = {
+        "version": 1,
+        "policy_revision": POLICY,
+        "mode": "instruction",
+        "operation": "explain",
+        "target": None,
+        "outcome": "explained",
+        "explanation": explanation,
+        "message": explanation,
+        "evidence_summary": plan.evidence_summary,
+        "planner": {"provider": plan.provider, "fallback_reason": plan.fallback_reason},
+        "cloud_ai": False,
+        "reconstruction_applied": False,
+    }
+    _json(out / "summary.json", summary)
+    return {
+        "version": 1,
+        "outcome": "explained",
+        "operation": "explain",
+        "summary": "summary.json",
+        "reconstruction_applied": False,
+    }
 
 
 def _clean(
@@ -722,19 +1902,20 @@ def _clean(
                 state = json.loads(p.read_text()).get("phase")
                 phase("checking" if state == "checking" else "cleaning")
 
-        child_manifest = run_auto_clean(
-            source,
-            child_out,
-            delivery="natural",
-            allow_reconstruction=False,
-            manual_plan=(
+        clean_kwargs: dict[str, Any] = {
+            "delivery": "natural",
+            "allow_reconstruction": False,
+            "manual_plan": (
                 None
                 if plan.cleanup_profile == "auto"
                 else {"profile": plan.cleanup_profile, "strength": plan.strength}
             ),
-            timeout_s=min(300, deadline - time.monotonic()),
-            check_cancel=cancel_and_phase,
-        )
+            "timeout_s": min(300, deadline - time.monotonic()),
+            "check_cancel": cancel_and_phase,
+        }
+        if plan.time_range is not None:
+            clean_kwargs["time_range"] = plan.time_range
+        child_manifest = run_auto_clean(source, child_out, **clean_kwargs)
         summary = json.loads((child_out / "summary.json").read_text())
         _copy_exclusive(child_out / "reference.wav", out / "reference.wav")
         result_name = child_manifest["result"]
@@ -752,6 +1933,11 @@ def _clean(
             cloud_ai=False,
             reconstruction_applied=False,
         )
+        if plan.revision_of is not None:
+            summary["revision"] = plan.revision_of
+        if plan.time_range is not None:
+            summary["time_range"] = plan.time_range
+        summary["evidence_summary"] = build_audio_evidence_summary(summary)
         _json(out / "summary.json", summary)
         return {**child_manifest, "operation": "clean", "result": result_name}
 
@@ -963,17 +2149,53 @@ def _separate(
     }
 
 
-def _read_request(path: Path) -> tuple[str, list[dict[str, Any]] | None]:
+def _read_request_payload(path: Path) -> dict[str, Any]:
     if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= 8192:
         raise ValueError("Invalid private instruction request.")
     value = json.loads(path.read_text())
+    allowed = {
+        "instruction",
+        "history",
+        "region",
+        "parent_job_id",
+        "audio_evidence",
+        "previous_result",
+    }
     if (
         not isinstance(value, dict)
-        or set(value).difference({"instruction", "history"})
+        or set(value).difference(allowed)
         or not isinstance(value.get("instruction"), str)
     ):
         raise ValueError("Invalid private instruction request.")
-    return value["instruction"], value.get("history")
+    payload: dict[str, Any] = {
+        "instruction": value["instruction"],
+        "history": value.get("history"),
+    }
+    if "region" in value and value["region"] is not None:
+        payload["region"] = _validated_time_range(value["region"])
+    if "parent_job_id" in value and value["parent_job_id"] is not None:
+        if not isinstance(value["parent_job_id"], str):
+            raise ValueError("Invalid private instruction request.")
+        try:
+            payload["parent_job_id"] = str(UUID(value["parent_job_id"]))
+        except ValueError as exc:
+            raise ValueError("Invalid private instruction request.") from exc
+    if "audio_evidence" in value and value["audio_evidence"] is not None:
+        if not isinstance(value["audio_evidence"], dict):
+            raise ValueError("Invalid private instruction request.")
+        payload["audio_evidence"] = value["audio_evidence"]
+    if "previous_result" in value and value["previous_result"] is not None:
+        if not isinstance(value["previous_result"], dict):
+            raise ValueError("Invalid private instruction request.")
+        payload["previous_result"] = value["previous_result"]
+    return payload
+
+
+def _read_request(path: Path) -> tuple[str, list[dict[str, Any]] | None]:
+    payload = _read_request_payload(path)
+    return cast(str, payload["instruction"]), cast(
+        list[dict[str, Any]] | None, payload.get("history")
+    )
 
 
 def main() -> None:
@@ -987,8 +2209,10 @@ def main() -> None:
     )
     parser.add_argument("--timeout-seconds", type=float, default=1800)
     args = parser.parse_args()
-    instruction, history = (
-        _read_request(args.request_file) if args.request_file else (args.instruction, None)
+    payload = (
+        _read_request_payload(args.request_file)
+        if args.request_file
+        else {"instruction": args.instruction, "history": None}
     )
 
     def cancelled(_signal: int, _frame: Any) -> None:
@@ -999,9 +2223,12 @@ def main() -> None:
         result = run_website_edit(
             args.source,
             args.output_directory,
-            instruction=instruction,
-            history=history,
+            instruction=payload["instruction"],
+            history=payload.get("history"),
             timeout_s=args.timeout_seconds,
+            audio_evidence=payload.get("audio_evidence"),
+            previous_result=payload.get("previous_result"),
+            time_range=payload.get("region"),
         )
     except KeyboardInterrupt:
         raise SystemExit(130) from None

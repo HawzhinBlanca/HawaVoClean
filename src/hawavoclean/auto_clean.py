@@ -766,6 +766,71 @@ def _preflight_click_repairs(channel: np.ndarray, sr: int, cutoff_hz: float) -> 
     }
 
 
+def _validated_time_range(
+    value: dict[str, Any] | None, *, max_seconds: float = MAX_SECONDS
+) -> dict[str, float] | None:
+    """Validate an explicit bounded regional cleanup span in seconds."""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) != {"start_s", "end_s"}:
+        raise ValueError("Invalid cleanup time range.")
+    start_s, end_s = value.get("start_s"), value.get("end_s")
+    if (
+        isinstance(start_s, bool)
+        or isinstance(end_s, bool)
+        or not isinstance(start_s, (int, float))
+        or not isinstance(end_s, (int, float))
+        or not math.isfinite(start_s)
+        or not math.isfinite(end_s)
+    ):
+        raise ValueError("Invalid cleanup time range.")
+    start_f, end_f = float(start_s), float(end_s)
+    if not (0.0 <= start_f < end_f <= max_seconds) or (end_f - start_f) < 0.05:
+        raise ValueError("Invalid cleanup time range.")
+    return {"start_s": start_f, "end_s": end_f}
+
+
+def _splice_region(
+    original: np.ndarray,
+    processed_region: np.ndarray,
+    *,
+    start_sample: int,
+    end_sample: int,
+    sr: int,
+    fade_ms: float = 20.0,
+) -> np.ndarray:
+    """Splice a processed region back into the native original with smooth cosine crossfades."""
+    if (
+        original.ndim != 2
+        or processed_region.ndim != 2
+        or original.shape[0] != processed_region.shape[0]
+        or not (0 <= start_sample < end_sample <= original.shape[-1])
+        or processed_region.shape[-1] != end_sample - start_sample
+        or sr <= 0
+        or isinstance(fade_ms, bool)
+        or not math.isfinite(fade_ms)
+        or fade_ms < 0
+    ):
+        raise ValueError("Regional splice parameters do not match the native timeline.")
+    if not (np.isfinite(original).all() and np.isfinite(processed_region).all()):
+        raise ValueError("Regional splice inputs contain invalid samples.")
+    region_len = end_sample - start_sample
+    fade_samples = min(round(sr * fade_ms / 1000.0), region_len // 4) if fade_ms > 0 else 0
+    alpha = np.ones(region_len, dtype=np.float64)
+    if fade_samples > 0 and start_sample > 0:
+        t_in = np.arange(1, fade_samples + 1, dtype=np.float64) / (fade_samples + 1)
+        alpha[:fade_samples] = 0.5 * (1.0 - np.cos(np.pi * t_in))
+    if fade_samples > 0 and end_sample < original.shape[-1]:
+        t_out = np.arange(1, fade_samples + 1, dtype=np.float64) / (fade_samples + 1)
+        alpha[-fade_samples:] = 0.5 * (1.0 + np.cos(np.pi * t_out))
+    result = original.astype(np.float32, copy=True)
+    orig_slice = original[:, start_sample:end_sample].astype(np.float64)
+    proc_slice = processed_region.astype(np.float64)
+    blended = (1.0 - alpha[np.newaxis, :]) * orig_slice + alpha[np.newaxis, :] * proc_slice
+    result[:, start_sample:end_sample] = blended.astype(np.float32)
+    return np.ascontiguousarray(result, dtype=np.float32)
+
+
 def run_auto_clean(
     source: Path,
     output_directory: Path,
@@ -776,6 +841,7 @@ def run_auto_clean(
     check_cancel: Callable[[], None] | None = None,
     manual_instruction: str | None = None,
     manual_plan: dict[str, Any] | None = None,
+    time_range: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if (
         delivery not in ("natural", "podcast")
@@ -785,6 +851,7 @@ def run_auto_clean(
         raise ValueError("Invalid automatic cleanup options.")
     if manual_instruction is not None and manual_plan is not None:
         raise ValueError("Choose one manual cleanup plan source.")
+    region = _validated_time_range(time_range)
     manual = (
         _validated_manual_plan(manual_plan)
         if manual_plan is not None
@@ -850,6 +917,16 @@ def run_auto_clean(
     sr = probe.sample_rate
     if not _valid(audio, audio.shape) or not 0 < audio.shape[-1] <= sr * MAX_SECONDS:
         raise ValueError("Choose valid mono/stereo audio up to two minutes.")
+    region_samples: tuple[int, int] | None = None
+    if region is not None:
+        duration_s = audio.shape[-1] / sr
+        if region["start_s"] >= duration_s or region["end_s"] > duration_s + 0.05:
+            raise ValueError("Requested cleanup time range exceeds recording duration.")
+        r_start = max(0, min(audio.shape[-1], round(region["start_s"] * sr)))
+        r_end = max(0, min(audio.shape[-1], round(region["end_s"] * sr)))
+        if r_end - r_start < max(1, round(sr * 0.05)):
+            raise ValueError("Requested cleanup time range is too short for this recording.")
+        region_samples = (r_start, r_end)
     reference_path = output_directory / "reference.wav"
     _wav(reference_path, audio, sr)
     reference, actual_sr = _read(reference_path)
@@ -1167,7 +1244,37 @@ def run_auto_clean(
                     )
                     continue
                 result_path = output_directory / "result.wav"
-                os.replace(destination, result_path)
+                if region_samples is not None:
+                    r_start, r_end = region_samples
+                    spliced = _splice_region(
+                        audio,
+                        final_audio[:, r_start:r_end],
+                        start_sample=r_start,
+                        end_sample=r_end,
+                        sr=sr,
+                    )
+                    spliced_path = output_directory / f"spliced-{route}.wav"
+                    _wav(spliced_path, spliced, sr, "PCM_24")
+                    spliced_encoded, spliced_sr = _read(spliced_path)
+                    region_measure = _measure(spliced_encoded[:, r_start:r_end], spliced_sr)
+                    if (
+                        spliced_sr != sr
+                        or not _valid(spliced_encoded, audio.shape)
+                        or (
+                            region_measure["true_peak_dbtp"] is not None
+                            and region_measure["true_peak_dbtp"] > -0.99
+                        )
+                    ):
+                        spliced_path.unlink(missing_ok=True)
+                        entry["reason"] = (
+                            "Full recording rejected: spliced regional output failed verification."
+                        )
+                        continue
+                    physical = _measure(spliced_encoded, spliced_sr)
+                    os.replace(spliced_path, result_path)
+                    destination.unlink(missing_ok=True)
+                else:
+                    os.replace(destination, result_path)
                 selected, provenance, final_measure = route, evidence["provenance"], physical
                 finishing = evidence.get("finishing", {})
                 break
@@ -1410,6 +1517,19 @@ def run_auto_clean(
         ],
     }
     summary["metrics"] = summary["measurements"]
+    if region_samples is not None:
+        r_start, r_end = region_samples
+        region_meta = {
+            "start_s": round(r_start / sr, 4),
+            "end_s": round(r_end / sr, 4),
+        }
+        summary["time_range"] = region_meta
+        summary["analysis"]["edit_region"] = {
+            **region_meta,
+            "start_sample": r_start,
+            "end_sample": r_end,
+            "crossfade_ms": 20.0,
+        }
     if hash_file(source) != source_digest:
         raise ValueError("The original recording changed during processing.")
     _json(output_directory / "summary.json", summary)
