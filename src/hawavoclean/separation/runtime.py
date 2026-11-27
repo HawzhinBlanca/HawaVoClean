@@ -14,6 +14,7 @@ import contextlib
 import hashlib
 import importlib
 import json
+import logging
 import math
 import os
 import platform
@@ -32,6 +33,8 @@ import numpy as np
 import soundfile as sf
 
 from hawavoclean.process_supervisor import ProcessSupervisor
+
+_logger = logging.getLogger(__name__)
 
 AUDIOGHOST_COMMIT = "e1691a32dc595871079894efb296d42bfb985400"
 MAX_DURATION_S = 3600.0
@@ -135,11 +138,13 @@ def offline_runtime_ready(model_size: str, device: str) -> RuntimeStatus:
         roots = (Path(values["model_directory"]).resolve(), Path(values["hf_cache"]).resolve())
         for record in records:
             path = Path(record["path"])
+            resolved = path.resolve()
             stat = path.stat()
             if (
                 not path.is_absolute()
-                or not path.is_file()
-                or not any(path.resolve().is_relative_to(root) for root in roots)
+                or not resolved.is_absolute()
+                or not resolved.is_file()
+                or not any(resolved.is_relative_to(root) for root in roots)
                 or stat.st_size != record["bytes"]
                 or stat.st_mtime_ns != record["verified_mtime_ns"]
                 or len(record["sha256"]) != 64
@@ -151,7 +156,14 @@ def offline_runtime_ready(model_size: str, device: str) -> RuntimeStatus:
         refs = roots[1] / "models--t5-base/refs/main"
         if refs.read_text().strip() != "a9723ea7f1b39c1eae772870f3b547bf6ef7e6c1":
             raise ValueError("text encoder revision changed")
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, SeparationError):
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, SeparationError) as exc:
+        _logger.debug(
+            "offline_runtime_ready(%s, %s) failed (%s): %s",
+            model_size,
+            device,
+            type(exc).__name__,
+            exc,
+        )
         return RuntimeStatus(False, "The verified local sound-separation models are unavailable.")
     return RuntimeStatus(True, "Local sound separation is ready.", (device,))
 

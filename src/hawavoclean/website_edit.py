@@ -20,6 +20,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
+from urllib.parse import urlsplit
 
 import numpy as np
 import soundfile as sf
@@ -503,6 +504,14 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def _local_json(url: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    parsed = urlsplit(url)
+    if (
+        parsed.scheme != "http"
+        or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise ValueError("Local model status requests must use a loopback HTTP address.")
     request = urllib.request.Request(
         url,
         data=None if payload is None else json.dumps(payload).encode(),
@@ -513,7 +522,10 @@ def _local_json(url: str, payload: dict[str, Any] | None = None) -> dict[str, An
         raw = response.read(65537)
     if len(raw) > 65536:
         raise ValueError("The local model returned too much status information.")
-    value = json.loads(raw)
+    try:
+        value = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("The local model status response was not valid JSON.") from exc
     if not isinstance(value, dict):
         raise ValueError("The local model status was invalid.")
     return value

@@ -395,6 +395,26 @@ def _analysis_copy(
     return np.asarray(final / gains, dtype=np.float32)
 
 
+_MAX_PLAN_JSON_BYTES = 8 * 1024 * 1024
+
+
+def _read_bounded_json(path: Path, *, max_bytes: int = _MAX_PLAN_JSON_BYTES) -> dict[str, Any]:
+    """Read and validate a regular, non-symlink JSON object with a strict byte ceiling."""
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Candidate metadata file is missing or linked.")
+    with path.open("rb") as stream:
+        raw = stream.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError("Candidate metadata file exceeds allowed size.")
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("Candidate metadata file contains invalid JSON.") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("Candidate metadata file must contain a JSON object.")
+    return parsed
+
+
 def _child(
     source: Path,
     output: Path,
@@ -407,7 +427,7 @@ def _child(
 ) -> None:
     started = time.monotonic()
     audio, sr = _read(source)
-    plan = json.loads(plan_path.read_text())
+    plan = _read_bounded_json(plan_path)
     window = plan
     if preview and "comparison_windows" in plan:
         if not 0 <= preview_index < len(plan["comparison_windows"]):
@@ -552,7 +572,11 @@ def _run_candidate(
     if preview:
         command.extend(["--preview", "--preview-index", str(preview_index)])
     process = subprocess.Popen(
-        command, env=_offline(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        command,
+        env=_offline(),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        shell=False,
     )
     try:
         while process.poll() is None:
@@ -562,8 +586,8 @@ def _run_candidate(
             time.sleep(0.1)
         if process.returncode != 0 or not output.is_file() or output.is_symlink():
             raise RuntimeError("Automatic candidate could not be rendered safely.")
-        result: dict[str, Any] = json.loads(output.with_suffix(".json").read_text())
-        if result["output_sha256"] != hash_file(output):
+        result = _read_bounded_json(output.with_suffix(".json"))
+        if result.get("output_sha256") != hash_file(output):
             raise ValueError("Automatic candidate evidence does not match the encoded output.")
         return result
     finally:

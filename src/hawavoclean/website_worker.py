@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -22,6 +23,9 @@ from uuid import UUID
 import httpx
 import numpy as np
 import soundfile as sf
+
+_logger = logging.getLogger(__name__)
+_RPC_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
 MAX_BYTES = 20 * 1024 * 1024
 MAX_SECONDS = 120
@@ -216,18 +220,35 @@ def process_tree_rss_kib(pid: int) -> int:
     return sum(rss for child, _, rss in rows if child in selected)
 
 
+def _validate_rpc_name(name: str) -> str:
+    if not isinstance(name, str) or not _RPC_NAME_RE.fullmatch(name):
+        raise ValueError(f"Invalid RPC name: {name!r}")
+    return name
+
+
 def terminate_group(process: subprocess.Popen[bytes]) -> None:
     try:
         os.killpg(process.pid, signal.SIGTERM)
     except ProcessLookupError:
-        process.wait(timeout=5)
+        with suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=5)
         return
-    with suppress(subprocess.TimeoutExpired):
+    except OSError as exc:
+        _logger.warning("SIGTERM to process group %s failed: %s", process.pid, exc)
+    try:
         process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        _logger.warning(
+            "Process group %s did not exit after SIGTERM; escalating to SIGKILL", process.pid
+        )
     # Waiting for the leader alone does not reap a renderer descendant that
     # ignored TERM. The private session belongs exclusively to this job.
-    with suppress(ProcessLookupError):
+    try:
         os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except OSError as exc:
+        _logger.warning("SIGKILL to process group %s failed: %s", process.pid, exc)
     process.wait(timeout=5)
 
 
@@ -820,17 +841,20 @@ class Worker:
         )
 
     def rpc(self, name: str, payload: dict[str, Any]) -> object:
-        r = self.client.post("/rest/v1/rpc/audio_prototype_" + name, json=payload)
+        safe = _validate_rpc_name(name)
+        r = self.client.post("/rest/v1/rpc/audio_prototype_" + safe, json=payload)
         r.raise_for_status()
         return r.json() if r.content else None
 
     def auto_rpc(self, name: str, payload: dict[str, Any]) -> object:
-        response = self.client.post("/rest/v1/rpc/audio_auto_" + name, json=payload, timeout=5)
+        safe = _validate_rpc_name(name)
+        response = self.client.post("/rest/v1/rpc/audio_auto_" + safe, json=payload, timeout=5)
         response.raise_for_status()
         return response.json() if response.content else None
 
     def edit_rpc(self, name: str, payload: dict[str, Any]) -> object:
-        response = self.client.post("/rest/v1/rpc/audio_edit_" + name, json=payload, timeout=5)
+        safe = _validate_rpc_name(name)
+        response = self.client.post("/rest/v1/rpc/audio_edit_" + safe, json=payload, timeout=5)
         response.raise_for_status()
         return response.json() if response.content else None
 
@@ -1075,6 +1099,7 @@ class Worker:
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     start_new_session=True,
+                    shell=False,
                 )
                 child_cleanup.callback(terminate_group, process)
                 phase = "understanding"
@@ -1237,6 +1262,7 @@ class Worker:
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     start_new_session=True,
+                    shell=False,
                 )
                 # Reap the render before deleting its working files, including
                 # cancellation and resource-limit exits from this scope.
@@ -1438,7 +1464,11 @@ class Worker:
                 if not self.active(job):
                     raise ValueError("Cancelled or access revoked.")
                 process = subprocess.Popen(
-                    args, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                    args,
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    shell=False,
                 )
                 deadline = time.monotonic() + 300
                 while process.poll() is None:
@@ -1463,6 +1493,7 @@ class Worker:
                     check=True,
                     timeout=30,
                     stdout=subprocess.DEVNULL,
+                    shell=False,
                     stderr=subprocess.DEVNULL,
                 )
                 original_info, result_info = sf.info(source), sf.info(output)

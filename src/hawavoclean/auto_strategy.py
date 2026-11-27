@@ -135,9 +135,19 @@ def plan_speech_leveling(
     Natural speech dynamics remain unless the robust active-speech spread
     exceeds 10 dB. The same source-derived envelope is replayed on all candidates.
     """
-    gains = np.ones_like(channel)
+    if isinstance(sr, bool) or not isinstance(sr, int) or sr <= 0:
+        raise ValueError(f"sample rate must be a positive integer, got {sr!r}")
+    arr = np.asarray(channel, dtype=np.float32)
+    if arr.ndim != 1:
+        raise ValueError(f"channel must be 1D, got shape {arr.shape}")
+    gains = np.ones_like(arr)
+    if arr.size == 0 or not np.all(np.isfinite(arr)):
+        return gains, {
+            "needed": False,
+            "reason": "Channel signal is empty or non-finite; automatic riding skipped.",
+        }
     frame = max(1, round(sr * 0.4))
-    count = (len(channel) + frame - 1) // frame
+    count = (len(arr) + frame - 1) // frame
     reason = "Reliable local speech windows were unavailable; automatic riding skipped."
     if not activity or activity.get("window_seconds") != 0.4:
         return gains, {"needed": False, "reason": reason}
@@ -152,8 +162,8 @@ def plan_speech_leveling(
         }
     rms = np.array(
         [
-            np.sqrt(np.mean(channel[start : start + frame].astype(np.float64) ** 2))
-            for start in range(0, len(channel), frame)
+            np.sqrt(np.mean(arr[start : start + frame].astype(np.float64) ** 2))
+            for start in range(0, len(arr), frame)
         ]
     )
     levels = 20 * np.log10(np.maximum(rms, 1e-9))
@@ -188,9 +198,14 @@ def plan_linked_speech_leveling(
     activity: dict[str, Any] | None,
 ) -> tuple[np.ndarray, list[dict[str, Any]]]:
     """Share one gain curve across stereo so automatic riding cannot move the image."""
+    if isinstance(sr, bool) or not isinstance(sr, int) or sr <= 0:
+        raise ValueError(f"sample rate must be a positive integer, got {sr!r}")
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[0] < 1:
+        raise ValueError(f"audio must be 2D (channels, samples), got shape {arr.shape}")
     channels = activity.get("channels", []) if activity and activity.get("available") else []
     shared = None
-    if len(channels) == audio.shape[0]:
+    if len(channels) == arr.shape[0]:
         windows = [item.get("active_windows", []) for item in channels]
         if windows and all(item.get("window_seconds") == 0.4 for item in channels):
             length = len(windows[0])
@@ -203,7 +218,7 @@ def plan_linked_speech_leveling(
                 }
     # RMS channel power cannot cancel out-of-phase signals. It is only a level
     # measurement; per-channel speech/content/stereo eligibility is unchanged.
-    power = np.asarray(np.sqrt(np.mean(audio.astype(np.float64) ** 2, axis=0)), np.float32)
+    power = np.asarray(np.sqrt(np.mean(arr.astype(np.float64) ** 2, axis=0)), np.float32)
     gain, info = plan_speech_leveling(power, sr, shared)
-    gains = np.repeat(gain[None, :], audio.shape[0], axis=0)
-    return gains, [{**info, "linked_channels": audio.shape[0]} for _ in audio]
+    gains = np.repeat(gain[None, :], arr.shape[0], axis=0)
+    return gains, [{**info, "linked_channels": arr.shape[0]} for _ in arr]

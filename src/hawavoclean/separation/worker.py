@@ -155,18 +155,37 @@ def run(request: dict[str, Any]) -> dict[str, Any]:
         if not codec_path:
             raise FileNotFoundError("missing_assets")
         codec_hash = sha256(Path(codec_path))
-        if (
-            asset_digests["model_sha256"] != _PUBLIC_WEIGHT_SHA256[request["model_size"]]
-            or asset_digests["model_config_sha256"] != _PUBLIC_CONFIG_SHA256[request["model_size"]]
-            or asset_digests["text_encoder_sha256"]
-            != "a90903540cc02cbeb7ff9f823f1a80eb778c7e22426a0e620b01c77a5ec8f5b4"
-            or codec_hash != "93929d357aadba28365a643cf5513dbb49e059a3045d7e8c0729108efd964a49"
-        ):
-            raise RuntimeError("runtime_incompatible")
+        digest_checks = (
+            (
+                "model_weights",
+                asset_digests["model_sha256"],
+                _PUBLIC_WEIGHT_SHA256[request["model_size"]],
+            ),
+            (
+                "model_config",
+                asset_digests["model_config_sha256"],
+                _PUBLIC_CONFIG_SHA256[request["model_size"]],
+            ),
+            (
+                "text_encoder",
+                asset_digests["text_encoder_sha256"],
+                "a90903540cc02cbeb7ff9f823f1a80eb778c7e22426a0e620b01c77a5ec8f5b4",
+            ),
+            (
+                "audio_codec",
+                codec_hash,
+                "93929d357aadba28365a643cf5513dbb49e059a3045d7e8c0729108efd964a49",
+            ),
+        )
+        for label, actual_hash, expected_hash in digest_checks:
+            if actual_hash != expected_hash:
+                sys.stderr.write(f"[separation.worker] asset digest mismatch: {label}\n")
+                raise RuntimeError("runtime_incompatible")
         cache_lookup = importlib.import_module("huggingface_hub").try_to_load_from_cache
         for name, expected_hash in _TEXT_ASSET_SHA256.items():
             asset = cache_lookup("t5-base", name)
             if not isinstance(asset, str) or sha256(Path(asset)) != expected_hash:
+                sys.stderr.write(f"[separation.worker] t5 asset digest mismatch: {name}\n")
                 raise RuntimeError("runtime_incompatible")
         codec_metadata = {"audio_codec_sha256": codec_hash, "model_format": "safetensors"}
 

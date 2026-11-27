@@ -6,11 +6,13 @@ Never called by inference. Public distribution does not remove Meta's license.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import importlib
 import json
 import os
 import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
@@ -65,9 +67,42 @@ def digest(path: Path) -> str:
     return result.hexdigest()
 
 
+@contextlib.contextmanager
+def _download_env() -> Iterator[None]:
+    """Temporarily configure HuggingFace download env vars and restore on exit."""
+    unset_keys = ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")
+    set_values = {
+        "HF_HUB_DISABLE_IMPLICIT_TOKEN": "1",
+        "HF_HUB_DISABLE_TELEMETRY": "1",
+        "HF_HUB_DISABLE_XET": "1",
+    }
+    previous = {key: os.environ.get(key) for key in (*unset_keys, *set_values)}
+    try:
+        for key in unset_keys:
+            os.environ.pop(key, None)
+        os.environ.update(set_values)
+        yield
+    except BaseException:
+        for key, old in previous.items():
+            if old is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old
+        raise
+
+
 def download(size: str, *, activate: bool = False) -> int:
     ack = LOCAL / "sam-license-acceptance.json"
-    accepted = json.loads(ack.read_text()) if ack.is_file() else {}
+    accepted: dict[str, Any] = {}
+    if ack.is_file() and not ack.is_symlink():
+        try:
+            raw_ack = ack.read_bytes()[:65537]
+            if len(raw_ack) <= 65536:
+                parsed_ack = json.loads(raw_ack.decode("utf-8"))
+                if isinstance(parsed_ack, dict):
+                    accepted = parsed_ack
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            accepted = {}
     if (
         accepted.get("accepted") is not True
         or accepted.get("version") != LICENSE_VERSION
@@ -75,11 +110,11 @@ def download(size: str, *, activate: bool = False) -> int:
     ):
         print("Owner acceptance of the exact SAM License is required before model downloads.")
         return 2
-    for name in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"):
-        os.environ.pop(name, None)
-    os.environ.update(
-        HF_HUB_DISABLE_IMPLICIT_TOKEN="1", HF_HUB_DISABLE_TELEMETRY="1", HF_HUB_DISABLE_XET="1"
-    )
+    with _download_env():
+        return _download_verified(size, activate=activate)
+
+
+def _download_verified(size: str, *, activate: bool = False) -> int:
     hub = importlib.import_module("huggingface_hub")
     cache = LOCAL / "audioghost-hf/hub"
     directory = LOCAL / "audioghost-models"
@@ -196,7 +231,14 @@ def download(size: str, *, activate: bool = False) -> int:
 
     with ThreadPoolExecutor(max_workers=3) as executor:
         futures = [executor.submit(task) for task in (model, codec, text)]
-        records = [item for future in futures for item in future.result()]
+        records: list[dict[str, Any]] = []
+        try:
+            for future in futures:
+                records.extend(future.result())
+        except Exception:
+            for future in futures:
+                future.cancel()
+            raise
     manifest = {
         "version": 1,
         "model_size": size,
