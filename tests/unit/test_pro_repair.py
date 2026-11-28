@@ -390,3 +390,24 @@ def test_spectral_box_repair_edge_cases_and_fail_closed() -> None:
         apply_spectral_box_repair(
             short, SR, start_s=0.0, end_s=0.5, f_low_hz=200.0, f_high_hz=800.0, n_fft=32
         )
+
+
+@pytest.mark.unit
+def test_joint_mmse_ar_click_solver_beats_hermite_on_multi_cycle_gap() -> None:
+    from hawavoclean.finishing.pro_repair import _hermite_fill_span, _reconstruct_click_span
+
+    t = np.arange(4096, dtype=np.float64) / SR
+    clean = (
+        0.30 * np.sin(2.0 * np.pi * 220.0 * t)
+        + 0.15 * np.sin(2.0 * np.pi * 440.0 * t + 0.5)
+        + 0.08 * np.sin(2.0 * np.pi * 880.0 * t - 0.3)
+    )
+    start, end = 2000, 2128  # 128 samples (~2.67 ms at 48 kHz)
+    damaged = clean.copy()
+    damaged[start:end] += 0.9
+    reconstructed = _reconstruct_click_span(damaged, start, end)
+    hermite = _hermite_fill_span(damaged, start, end)
+    rmse_joint = float(np.sqrt(np.mean((reconstructed - clean[start:end]) ** 2)))
+    rmse_herm = float(np.sqrt(np.mean((hermite - clean[start:end]) ** 2)))
+    assert np.all(np.isfinite(reconstructed))
+    assert rmse_joint < 0.5 * rmse_herm

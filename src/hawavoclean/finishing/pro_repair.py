@@ -235,19 +235,70 @@ def _hermite_fill_span(
     return filled
 
 
+def _solve_joint_mmse_ar_gap(
+    x: np.ndarray[Any, np.dtype[np.float64]],
+    start: int,
+    end: int,
+    ar_coeffs: np.ndarray[Any, np.dtype[np.float64]],
+) -> np.ndarray[Any, np.dtype[np.float64]] | None:
+    """Solve exact joint MMSE AR interpolation over [start, end) coupling both boundaries.
+
+    Minimizes ``||H_u x_u + H_k x_k||_2^2 + lambda ||x_u||_2^2`` where ``H`` is the
+    AR prediction-error operator over ``[start - p, end + p)``.
+    """
+    n = int(x.shape[0])
+    p = int(ar_coeffs.shape[0])
+    span_len = end - start
+    if p < 1 or span_len <= 0 or start < p or end + p > n or span_len > 256:
+        return None
+    if not np.all(np.isfinite(ar_coeffs)):
+        return None
+
+    # Prediction polynomial [1, -a_1, ..., -a_p] reversed for causal convolution rows.
+    a_rev = np.concatenate(([1.0], -ar_coeffs))[::-1]
+    w_lo = start - p
+    w_len = span_len + 2 * p
+    n_eq = span_len + p
+
+    H = np.zeros((n_eq, w_len), dtype=np.float64)
+    for row in range(n_eq):
+        H[row, row : row + p + 1] = a_rev
+
+    u_cols = np.arange(p, p + span_len)
+    k_cols = np.concatenate((np.arange(0, p), np.arange(p + span_len, w_len)))
+    H_u = H[:, u_cols]
+    H_k = H[:, k_cols]
+    x_k = x[w_lo : w_lo + w_len][k_cols]
+
+    gram = H_u.T @ H_u
+    diag_scale = max(float(np.mean(np.diag(gram))), 1.0)
+    gram[np.diag_indices(span_len)] += 1e-6 * diag_scale
+    rhs = -H_u.T @ (H_k @ x_k)
+    try:
+        solved = scipy.linalg.solve(gram, rhs, assume_a="pos")
+    except Exception:
+        return None
+    arr = np.asarray(solved, dtype=np.float64)
+    if arr.shape != (span_len,) or not np.all(np.isfinite(arr)):
+        return None
+    return arr
+
+
 def _reconstruct_click_span(
     x: np.ndarray[Any, np.dtype[np.float64]],
     start: int,
     end: int,
 ) -> np.ndarray[Any, np.dtype[np.float64]]:
-    """Reconstruct click span [start, end) via forward-backward AR with Hermite fallback."""
+    """Reconstruct click span [start, end) via joint MMSE AR (fallback: fwd/bwd AR, Hermite)."""
     n = int(x.shape[0])
     span_len = end - start
     if start < 1 or end >= n or span_len <= 0:
         return x[start:end].copy()
 
     hermite = _hermite_fill_span(x, start, end)
-    if span_len <= 4:
+    # Ultra-short spans (<= 24 samples, ~0.5 ms at 48 kHz) sit within a tiny fraction
+    # of a voice pitch period where C1 cubic Hermite has substantially lower error than AR.
+    if span_len <= 24:
         return hermite
 
     order = min(12, max(4, span_len // 2))
@@ -268,6 +319,21 @@ def _reconstruct_click_span(
         float(np.max(np.abs(right_ctx))),
         1e-4,
     )
+
+    # Prefer exact joint MMSE AR gap solver (couples left and right boundaries
+    # simultaneously without free-running phase drift) when AR predictors are well-behaved.
+    if (
+        span_len <= 256
+        and np.all(np.isfinite(a_fwd))
+        and np.all(np.isfinite(a_bwd))
+        and float(np.sum(np.abs(a_fwd))) < 8.0
+        and float(np.sum(np.abs(a_bwd))) < 8.0
+    ):
+        a_joint = 0.5 * (a_fwd + a_bwd)
+        joint = _solve_joint_mmse_ar_gap(x, start, end, a_joint)
+        if joint is not None and float(np.max(np.abs(joint))) <= 1.25 * ctx_peak:
+            return joint
+
     step_limit = 10.0 * ctx_peak
 
     fwd_buf = np.empty(order + span_len, dtype=np.float64)
