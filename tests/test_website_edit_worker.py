@@ -791,6 +791,36 @@ def test_sanitize_summary_audio_aware_fields_bounds_redaction_and_non_finite() -
     assert all(a[0] in ("+", "-") and 0.0 <= a[1] < a[2] <= 120.0 for a in anchors)
 
 
+def test_sanitize_text_redacts_extended_secrets_and_paths_without_harming_audio_notes() -> None:
+    sensitive_samples = [
+        "Authorization: bearer secret-token-123",
+        "token github_pat_11AAABBBCCC123456",
+        "gho_abcdefghijklmnopqrstuvwxyz",
+        "key AIzaSyD-1234567890abcdef",
+        "api sk-1234567890abcdefghij1234",
+        "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.sig",
+        "xoxb-1234567890-abcdef",
+        "loaded ~/private/model.gguf",
+        r"failed at \\fileserver\share\audio.wav",
+        "-----BEGIN PRIVATE KEY-----",
+    ]
+    for sample in sensitive_samples:
+        assert website_worker._sanitize_text(sample, max_len=200) == "Private diagnostic omitted"
+
+    safe_note = "Reduced 50 Hz mains hum and gentle room hiss; voice kept natural."
+    assert website_worker._sanitize_text(safe_note, max_len=200) == safe_note
+
+    # All-malformed audio_observation dict drops cleanly instead of emitting an empty object.
+    clean = website_worker.sanitize_summary(
+        {
+            "version": 1,
+            "outcome": "explain",
+            "audio_observation": {"available": "yes", "confidence": "high", "unknown": 1},
+        }
+    )
+    assert "audio_observation" not in clean
+
+
 def test_edit_runtime_capabilities_probes_optional_audio_listener_and_projects_publish(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

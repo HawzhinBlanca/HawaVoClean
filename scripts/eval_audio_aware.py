@@ -227,11 +227,17 @@ def extract_excerpt_wav(
     source_label: str = "real_recording_excerpt_10s",
 ) -> dict[str, Any]:
     """Decode a bounded mono 48 kHz float32 temp WAV excerpt without storing raw host paths."""
-    if not source_path.is_file():
+    resolved_source = source_path.resolve()
+    resolved_dest = dest_wav.resolve()
+    if not resolved_source.is_file():
         raise FileNotFoundError("Evaluation source recording is not available on this host.")
+    if not math.isfinite(offset_s) or offset_s < 0.0:
+        raise ValueError("offset_s must be a finite non-negative number.")
+    if not math.isfinite(duration_s) or duration_s <= 0.0:
+        raise ValueError("duration_s must be a finite positive number.")
 
-    if source_path.suffix.lower() == ".wav":
-        raw, sr = sf.read(str(source_path), dtype="float32", always_2d=True)
+    if resolved_source.suffix.lower() == ".wav":
+        raw, sr = sf.read(str(resolved_source), dtype="float32", always_2d=True)
         mono = np.mean(raw, axis=1, dtype=np.float32)
         start = max(0, int(round(offset_s * sr)))
         end = min(mono.size, start + int(round(duration_s * sr)))
@@ -240,7 +246,7 @@ def extract_excerpt_wav(
             from hawavoclean.audio.resample import resample_audio
 
             segment = resample_audio(segment, sr, sample_rate).astype(np.float32)
-        sf.write(str(dest_wav), segment, sample_rate, subtype="FLOAT")
+        sf.write(str(resolved_dest), segment, sample_rate, subtype="FLOAT")
     else:
         cmd = [
             "ffmpeg",
@@ -252,14 +258,14 @@ def extract_excerpt_wav(
             "-t",
             f"{duration_s:.3f}",
             "-i",
-            str(source_path),
+            str(resolved_source),
             "-ac",
             "1",
             "-ar",
             str(sample_rate),
             "-c:a",
             "pcm_f32le",
-            str(dest_wav),
+            str(resolved_dest),
         ]
         completed = subprocess.run(
             cmd,
@@ -268,10 +274,10 @@ def extract_excerpt_wav(
             timeout=60,
             check=False,
         )
-        if completed.returncode != 0 or not dest_wav.is_file():
+        if completed.returncode != 0 or not resolved_dest.is_file():
             raise RuntimeError("Failed to decode temporary WAV excerpt with ffmpeg.")
 
-    data, actual_sr = sf.read(str(dest_wav), dtype="float32", always_2d=True)
+    data, actual_sr = sf.read(str(resolved_dest), dtype="float32", always_2d=True)
     if data.size == 0 or actual_sr != sample_rate or data.shape[1] != 1:
         raise ValueError("Decoded excerpt must be non-empty 48 kHz mono WAV.")
     mono_out = np.ascontiguousarray(data[:, 0], dtype=np.float32)

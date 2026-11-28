@@ -54,10 +54,27 @@ _SENSITIVE_TEXT_MARKERS = (
     "sk-proj-",
     "sk-ant-",
     "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
     "hf_",
     "Bearer ",
+    "-----BEGIN ",
 )
-_WINDOWS_PATH_RE = re.compile(r"[A-Za-z]:\\")
+_SENSITIVE_TEXT_RE = re.compile(
+    r"(?:"
+    r"[A-Za-z]:\\"
+    r"|\\\\[A-Za-z0-9._-]+\\"
+    r"|(?:^|[\s'\"(])~/"
+    r"|(?i:\bbearer\s+)"
+    r"|\bsk-[A-Za-z0-9_-]{20,}"
+    r"|\bAIza[A-Za-z0-9_-]{16,}"
+    r"|\bxox[baprs]-[A-Za-z0-9-]{10,}"
+    r"|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    r")"
+)
 MAX_GENERATED_BYTES = 64 * 1024 * 1024
 MAX_JOB_BYTES = 160 * 1024 * 1024
 MAX_SCRATCH_BYTES = 512 * 1024 * 1024
@@ -160,7 +177,9 @@ def _is_finite_number(value: object) -> bool:
 
 
 def _sanitize_text(value: str, *, max_len: int) -> str:
-    if any(marker in value for marker in _SENSITIVE_TEXT_MARKERS) or _WINDOWS_PATH_RE.search(value):
+    if any(marker in value for marker in _SENSITIVE_TEXT_MARKERS) or _SENSITIVE_TEXT_RE.search(
+        value
+    ):
         return "Private diagnostic omitted"
     return value[:max_len]
 
@@ -269,7 +288,7 @@ def _sanitize_audio_observation(value: object) -> dict[str, Any] | None:
             obs["reason"] = None
         elif isinstance(raw_reason, str):
             obs["reason"] = _sanitize_text(raw_reason, max_len=300)
-    return obs
+    return obs or None
 
 
 def _sanitize_anchors(value: object) -> list[list[object]]:
