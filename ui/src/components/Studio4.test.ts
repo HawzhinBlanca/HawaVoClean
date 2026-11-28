@@ -37,10 +37,12 @@ vi.mock('../render/spectrum', () => ({
 import { EngineClient } from '../api/client';
 import type { AudioAnalysis, HawaVoCleanReport } from '../api/types';
 import { DualPlayer, getPlayer } from '../audio/player';
-import { usePlayerSync } from '../App';
+import App, { usePlayerSync } from '../App';
 import {
   applySpectralBoxRepair,
   buildStrategyFromState,
+  jumpToOverrideHistory,
+  jumpToRackHistory,
   previewRegion,
   redoAction,
   startJob,
@@ -59,6 +61,7 @@ import { encodeWavPcm16, MicTestButton } from './controls/MicTestButton';
 import { RotaryKnob } from './controls/RotaryKnob';
 import { PillToggle } from './controls/PillToggle';
 import { Header } from './Header';
+import { HistoryDrawer } from './HistoryDrawer';
 import { LiveMeter } from './LiveMeter';
 import { ProWorkspace } from './ProWorkspace';
 import { ShortcutOverlay } from './ShortcutOverlay';
@@ -169,10 +172,10 @@ describe('Studio 4.0 — RotaryKnob & PillToggle controls', () => {
     });
     expect(val).toBeGreaterThan(60);
 
-    // Double-click resets to defaultValue (75)
+    // Alt+click resets to defaultValue (75); double-click opens inline numeric entry (Lane 2 upgrade)
     await renderKnob();
     await act(async () => {
-      dial.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+      dial.dispatchEvent(new MouseEvent('click', { bubbles: true, altKey: true }));
     });
     expect(val).toBe(75);
 
@@ -1037,5 +1040,111 @@ describe('Waves C + D — Ship-Readiness Verification', () => {
     expect(host.querySelector('button.btn-hold-orig')).not.toBeNull();
     expect(host.textContent).toContain('· desktop mode');
     expect(host.textContent).toContain('AI Audio Assistant');
+  });
+
+  it('HistoryDrawer shows chronological edit steps, jumps to any rack/override state in 1 click, localizes in ckb, and passes axe', async () => {
+    updateRackSettings({ ...DEFAULT_STUDIO_RACK_SETTINGS, hpfCutoffHz: 95 });
+    updateRackSettings({ ...DEFAULT_STUDIO_RACK_SETTINGS, hpfCutoffHz: 95, deess: false });
+
+    await act(async () => {
+      root.render(
+        createElement(
+          SlideOverDrawer,
+          { open: true, title: 'Edit History', onClose: () => undefined },
+          createElement(HistoryDrawer),
+        ),
+      );
+    });
+
+    const steps = Array.from(host.querySelectorAll<HTMLButtonElement>('.hd-step'));
+    expect(steps.length).toBe(3);
+    expect(steps[0]?.textContent).toContain('Initial rack settings');
+    expect(steps[1]?.textContent).toContain('HPF 95 Hz');
+    expect(steps[2]?.textContent).toContain('De-Ess Off');
+    expect(steps[2]?.getAttribute('aria-current')).toBe('step');
+    expect(await runAxe(host)).toEqual([]);
+
+    // 1-click jump back to step 0 restores default settings and marks later steps as Redo
+    await act(async () => {
+      steps[0]!.click();
+    });
+    expect(getState().rackSettings.hpfCutoffHz).toBe(DEFAULT_STUDIO_RACK_SETTINGS.hpfCutoffHz);
+    expect(getState().rackUndo.canRedo).toBe(true);
+    expect(host.querySelectorAll('.hd-item.future').length).toBe(2);
+
+    // Direct action helper jumpToRackHistory restores step 2
+    await act(async () => {
+      jumpToRackHistory(2);
+    });
+    expect(getState().rackSettings.deess).toBe(false);
+
+    // Override history direct jump works cleanly
+    await act(async () => {
+      useStore.setState({
+        report: {
+          job_id: 'j-h1',
+          config_hash: 'c',
+          input: { path: '/a.wav', sha256: 'x', sample_rate: 48000, channels: 1, samples: 1, duration_s: 10 },
+          output: { path: '/o.wav', sha256: 'y', sample_rate: 48000, channels: 1, samples: 1, duration_s: 10 },
+          core: { id: 'studio', algorithm: 'x', params_hash: 'p' },
+          guard: { id: 'g', probe_hash: 'p', calibration_id: 'c' },
+          environment: {},
+          summary: { units_total: 1, enhanced: 1 },
+          units: [],
+        },
+        overrideUndo: getState().overrideUndo.push({ 1: 'force_original' }, { label: 'Unit #1 · Force Original' }),
+        unitOverrides: { 1: 'force_original' },
+      });
+    });
+    await act(async () => {
+      jumpToOverrideHistory(0);
+    });
+    expect(getState().unitOverrides).toEqual({});
+
+    // Kurdish localization of HistoryDrawer & ShortcutOverlay
+    await act(async () => {
+      setLocale('ckb');
+    });
+    expect(host.textContent).toContain('ستۆدیۆ ڕاک و پێشڕێکخستن');
+    expect(host.textContent).toContain('ئێستا');
+    expect(await runAxe(host)).toEqual([]);
+  });
+
+  it('App shell omits permanent QuickChatBar row, compacts SourceStrip on loaded clip, and marks .app inert when drawer opens', async () => {
+    useStore.setState({
+      engineStatus: 'ready',
+      workspaceMode: 'pro',
+      source: { path: '/clip.wav', name: 'clip.wav', origin: 'file' },
+      original: fakeAnalysis({ path: '/clip.wav' }),
+    });
+
+    await act(async () => {
+      root.render(createElement(App));
+    });
+
+    const appEl = host.querySelector<HTMLElement>('.app')!;
+    expect(appEl).not.toBeNull();
+    expect(appEl.getAttribute('data-clip-loaded')).toBe('true');
+    // Reclaimed vertical chrome: no permanent QuickChatBar shell row
+    expect(host.querySelector('.quick-chat-bar')).toBeNull();
+    // Inline command pill lives in Header instead
+    expect(host.querySelector('header button.hdr-cmd-pill')).not.toBeNull();
+    expect(appEl.hasAttribute('inert')).toBe(false);
+
+    // Opening HistoryDrawer marks `.app` sibling shell `inert`, and Escape restores it
+    const historyBtn = host.querySelector<HTMLButtonElement>('button.hdr-history-btn')!;
+    historyBtn.focus();
+    await act(async () => {
+      historyBtn.click();
+    });
+    expect(getState().historyDrawerOpen).toBe(true);
+    expect(appEl.hasAttribute('inert')).toBe(true);
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(getState().historyDrawerOpen).toBe(false);
+    expect(appEl.hasAttribute('inert')).toBe(false);
+    expect(document.activeElement).toBe(historyBtn);
   });
 });

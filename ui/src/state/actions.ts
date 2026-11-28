@@ -3156,10 +3156,91 @@ function updateTakeLufs(takeId: string, lufsOut: number | null): void {
   st.setTakes(updated);
 }
 
+const RACK_BOOL_LABEL: Readonly<Record<string, string>> = Object.freeze({
+  deplosive: 'De-Plosive',
+  mouthDeclick: 'De-Click',
+  declip: 'De-Clip',
+  deess: 'De-Ess',
+  tonalRestoration: 'Tonal',
+  levelRider: 'Leveler',
+});
+
+const DELIVERY_HISTORY_LABEL: Readonly<Record<string, string>> = Object.freeze({
+  match_input: 'Match Input',
+  ebu_r128: 'EBU R128 (-23 LUFS)',
+  atsc_a85: 'ATSC A/85 (-24 LUFS)',
+  dialogue_gated: 'Dialogue-Gated',
+  podcast: 'Podcast (-16 LUFS)',
+  streaming: 'Streaming (-14 LUFS)',
+});
+
+const STEREO_HISTORY_LABEL: Readonly<Record<string, string>> = Object.freeze({
+  auto: 'Auto',
+  dual_mono_same: 'Mono',
+  split_speakers: 'Split Speakers',
+  true_stereo_ms: 'True Stereo M/S',
+});
+
+function describeRackChange(
+  prev: StudioRackSettings,
+  next: StudioRackSettings,
+): { label: string; detail?: string } {
+  const changes: string[] = [];
+  if (prev.strength !== next.strength) {
+    changes.push(`Clean ${Math.round(next.strength * 100)}%`);
+  }
+  if (prev.ambienceFloorDb !== next.ambienceFloorDb) {
+    changes.push(
+      next.ambienceFloorDb === null ? 'Room Dry' : `Room ${Math.round(next.ambienceFloorDb)} dB`,
+    );
+  }
+  if (prev.hpfEnabled !== next.hpfEnabled || prev.hpfCutoffHz !== next.hpfCutoffHz) {
+    changes.push(next.hpfEnabled === false ? 'HPF Off' : `HPF ${Math.round(next.hpfCutoffHz)} Hz`);
+  }
+  for (const key of [
+    'deplosive',
+    'mouthDeclick',
+    'declip',
+    'deess',
+    'tonalRestoration',
+    'levelRider',
+  ] as const) {
+    if (prev[key] !== next[key]) {
+      changes.push(`${RACK_BOOL_LABEL[key] ?? key} ${next[key] ? 'On' : 'Off'}`);
+    }
+  }
+  if (prev.deliveryPreset !== next.deliveryPreset) {
+    changes.push(`Delivery ${DELIVERY_HISTORY_LABEL[next.deliveryPreset] ?? next.deliveryPreset}`);
+  }
+  if (prev.stereoMode !== next.stereoMode) {
+    changes.push(`Stereo ${STEREO_HISTORY_LABEL[next.stereoMode] ?? next.stereoMode}`);
+  }
+  if (prev.exportFormat !== next.exportFormat) {
+    changes.push(`Format ${next.exportFormat.toUpperCase()}`);
+  }
+  if (prev.namingTemplate !== next.namingTemplate) {
+    changes.push('Naming template');
+  }
+  if (changes.length === 0) {
+    return { label: 'Studio Rack update' };
+  }
+  if (changes.length === 1) {
+    return { label: changes[0]! };
+  }
+  return {
+    label: `${changes[0]} (+${changes.length - 1})`,
+    detail: changes.slice(0, 4).join(' · '),
+  };
+}
+
 /** Update StudioRack settings and push a snapshot onto the undo stack. */
-export function updateRackSettings(next: StudioRackSettings): void {
+export function updateRackSettings(next: StudioRackSettings, label?: string): void {
   const st = getState();
-  const nextUndo = st.rackUndo.push(next);
+  const inferred = describeRackChange(st.rackSettings, next);
+  const nextUndo = st.rackUndo.push(next, {
+    label: label ?? inferred.label,
+    ...(inferred.detail ? { detail: inferred.detail } : {}),
+  });
   st.setRackSettings(next, nextUndo, true);
   st.setLastUndoDomain('rack');
 }
@@ -3269,7 +3350,16 @@ async function applyUnitOverrideInternal(
   }
 
   if (recordUndo) {
-    const nextUndo = st.overrideUndo.push(nextOverrides);
+    const decisionText =
+      decision === 'force_original'
+        ? 'Force Original'
+        : decision === 'force_enhanced'
+          ? 'Force Enhanced'
+          : 'Auto Guard';
+    const nextUndo = st.overrideUndo.push(nextOverrides, {
+      label: `Unit #${unitId} · ${decisionText}`,
+      detail: `${Object.keys(nextOverrides).length} manual override${Object.keys(nextOverrides).length === 1 ? '' : 's'}`,
+    });
     st.setUnitOverrides(nextOverrides, nextUndo);
     st.setLastUndoDomain('override');
   } else {
@@ -3523,6 +3613,58 @@ export function redoAction(): void {
     st.setStatus('Redid Studio Rack change');
     scheduleLivePreview();
   }
+}
+
+/** Jump directly to any step in the StudioRack undo history timeline (RX 12 History Drawer). */
+export function jumpToRackHistory(index: number): void {
+  const st = getState();
+  if (isActiveJobRunning(st)) return;
+  const nextStack = st.rackUndo.jumpTo(index);
+  if (nextStack === st.rackUndo) return;
+  st.setRackSettings(
+    nextStack.present,
+    nextStack,
+    !shallowRecordEqual(nextStack.present, DEFAULT_STUDIO_RACK_SETTINGS),
+  );
+  st.setLastUndoDomain('rack');
+  const stepLabel = nextStack.meta.label;
+  st.setStatus(stepLabel ? `Restored history: ${stepLabel}` : `Jumped to Studio Rack step ${index + 1}`);
+  scheduleLivePreview();
+}
+
+/** Jump directly to any step in the Unit Override undo history timeline (RX 12 History Drawer). */
+export function jumpToOverrideHistory(index: number): void {
+  const st = getState();
+  if (isActiveJobRunning(st)) return;
+  if (!st.report && !st.job) {
+    st.setUnitOverrides(
+      {},
+      createUndoStack<UnitOverrideMap>({}, { equals: shallowRecordEqual, initialMeta: { label: 'Initial unit decisions' } }),
+    );
+    if (st.lastUndoDomain === 'override') st.setLastUndoDomain(null);
+    return;
+  }
+  const prevMap = st.overrideUndo.present;
+  const nextStack = st.overrideUndo.jumpTo(index);
+  if (nextStack === st.overrideUndo) return;
+  st.setUnitOverrides(nextStack.present, nextStack);
+  st.setLastUndoDomain('override');
+  const stepLabel = nextStack.meta.label;
+  st.setStatus(stepLabel ? `Restored history: ${stepLabel}` : `Jumped to unit override step ${index + 1}`);
+  void syncOverrideMapDiff(prevMap, nextStack.present);
+}
+
+/** Jump directly to any step in the Spectral Repair undo history timeline. */
+export function jumpToSpectralHistory(index: number): void {
+  const st = getState();
+  if (isActiveJobRunning(st)) return;
+  const nextStack = st.spectralUndo.jumpTo(index);
+  if (nextStack === st.spectralUndo) return;
+  st.setSpectralUndo(nextStack);
+  st.setLastUndoDomain('spectral');
+  applySpectralUndoPath(nextStack.present);
+  const stepLabel = nextStack.meta.label;
+  st.setStatus(stepLabel ? `Restored history: ${stepLabel}` : `Jumped to spectral repair step ${index + 1}`);
 }
 
 /** Loop playback over a selected unit's time range immediately. */
@@ -3886,8 +4028,13 @@ export async function applySpectralBoxRepair(
       const baseStack =
         cur.spectralUndo.present === cur.cleanedPath
           ? cur.spectralUndo
-          : createUndoStack<string | null>(cur.cleanedPath);
-      const nextSpectralUndo = baseStack.push(res.outputPath);
+          : createUndoStack<string | null>(cur.cleanedPath, {
+              initialMeta: { label: cur.cleanedPath ? 'Pre-repair cleaned audio' : 'Initial audio' },
+            });
+      const nextSpectralUndo = baseStack.push(res.outputPath, {
+        label: `Spectral −${Math.round(res.attenuationDb)} dB`,
+        detail: `${Math.round(res.fLowHz)}–${Math.round(res.fHighHz)} Hz · ${res.startS.toFixed(1)}–${res.endS.toFixed(1)}s`,
+      });
       cur.setSpectralUndo(nextSpectralUndo);
       cur.setLastUndoDomain('spectral');
       cur.setCleaned(cur.cleaned, res.outputPath);

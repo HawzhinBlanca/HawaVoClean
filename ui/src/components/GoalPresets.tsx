@@ -4,6 +4,7 @@ import { useI18n, type TranslationCatalog } from '../state/i18n';
 import { scheduleLivePreview } from '../state/liveAudition';
 import { DEFAULT_STUDIO_RACK_SETTINGS, type StudioRackSettings } from '../state/presets';
 import { isProfileUnavailable, jobInFlight, useStore } from '../state/store';
+import '../styles/meters-simple.css';
 
 export interface SimpleGoal {
   id: string;
@@ -27,7 +28,7 @@ export const SIMPLE_GOALS: readonly SimpleGoal[] = [
     mode: 'smart_safe',
     profile: 'studio',
     settings: {
-      strength: 0.78,
+      strength: 0.75,
       ambienceFloorDb: -36,
       deliveryPreset: 'match_input',
       deplosive: false,
@@ -152,7 +153,7 @@ export function GoalPresets() {
   };
 
   return (
-    <div className="goal-presets" role="group" aria-label={t.goalsAriaLabel}>
+    <div className="goal-presets goal-bar" role="group" aria-label={t.goalsAriaLabel}>
       {SIMPLE_GOALS.map((goal) => (
         <button
           key={goal.id}
@@ -160,10 +161,10 @@ export function GoalPresets() {
           className="goal-card"
           aria-pressed={activeGoalId === goal.id}
           disabled={busy}
+          title={t[goal.descKey]}
           onClick={() => applyGoal(goal)}
         >
           <span className="goal-card-title">{t[goal.titleKey]}</span>
-          <span className="goal-card-desc">{t[goal.descKey]}</span>
         </button>
       ))}
     </div>

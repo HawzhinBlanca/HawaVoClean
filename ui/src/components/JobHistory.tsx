@@ -4,9 +4,34 @@
 // restore, not a re-run: nothing is decoded again.
 
 import { selectRun } from '../state/actions';
+import { useI18n, type Locale, type TranslationCatalog } from '../state/i18n';
 import { unitNoun, unitsEnhanced } from '../state/plural';
 import { HISTORY_LIMIT, useStore, type HistoryEntry } from '../state/store';
 import { IconCancel, IconCheck, IconWarn } from './Icons';
+
+function localizedHistoryProfile(profile: string, locale: Locale, t: TranslationCatalog): string {
+  if (locale === 'en') {
+    return profile === 'studio_pro'
+      ? 'Studio Pro'
+      : profile === 'dereverb'
+        ? 'Dereverb'
+        : profile;
+  }
+  switch (profile) {
+    case 'studio_pro':
+      return t.profileStudioPro;
+    case 'dereverb':
+      return t.profileDereverb;
+    case 'studio':
+      return t.profileStudio;
+    case 'lowband':
+      return t.profileLowband;
+    case 'production':
+      return t.profileProduction;
+    default:
+      return profile;
+  }
+}
 
 function clockOf(at: number): string {
   const d = new Date(at);
@@ -45,58 +70,47 @@ function Row({
   current: boolean;
   blocked: string | null;
 }) {
+  const { t, locale } = useI18n();
   const units =
     entry.enhanced !== null && entry.unitsTotal !== null
       ? `${entry.enhanced}/${entry.unitsTotal}`
       : '—';
   const separation = entry.report?.separation;
-  const profileDisplay =
-    entry.profile === 'studio_pro'
-      ? 'Studio Pro'
-      : entry.profile === 'dereverb'
-        ? 'Dereverb'
-        : entry.profile;
+  const profileDisplay = localizedHistoryProfile(entry.profile, locale, t);
   const processingLabel = separation
-    ? (separation.operation === 'extract' ? 'Extract' : 'Remove')
-    : entry.status?.mode === 'separate' ? 'Separation' : profileDisplay;
-  // D1 · a row draws seven fragments across two lines; read one after another
-  // they are unintelligible ("Flute 09.m4a.mp4 ON SCREEN studio 5/5 units +3.2
-  // LUFS Δ 4.2 s took 06:37:31"). The row is a button, so it gets one name
-  // that is a sentence, and the fragments are marked as the decoration of that
-  // sentence.
-  // A row that no longer owns its files says so on its face. Without this the
-  // list's worst failure is silent: the row shows its own cached report while
-  // its download links hand over a later run's bytes, so the screen and the
-  // file disagree and nothing on either says which one is the run.
+    ? (separation.operation === 'extract' ? t.jhExtract : t.jhRemove)
+    : entry.status?.mode === 'separate' ? t.jhSeparation : profileDisplay;
+
   const flag = entry.supersededBy
-    ? 'SUPERSEDED'
+    ? t.jhSuperseded
     : entry.artifacts && !entry.artifacts.master
-      ? // A master that is still on disk but holds no audio is not "gone", and
-        // saying so sent the user looking in the wrong place. The kind of
-        // failure travels with the answer (state/store.ts, `ArtifactState`).
-        (entry.artifacts.flag ?? 'FILE GONE')
+      ? (entry.artifacts.flag ?? t.jhFileGone)
       : null;
   const flagWhy = entry.supersededBy
-    ? 'A later run wrote over this run’s files. The report here is this session’s own copy; the files on disk belong to that later run.'
+    ? t.jhSupersededWhy
     : entry.artifacts?.reason
-      ? `${entry.artifacts.reason} Open this run again to check for them once more.`
+      ? `${entry.artifacts.reason} ${t.jhArtifactRetrySuffix}`
       : null;
+  const unitSummarySpoken =
+    entry.enhanced !== null && entry.unitsTotal !== null
+      ? separation
+        ? t.jhSeparatedListen
+        : locale === 'en'
+          ? unitsEnhanced(entry.enhanced, entry.unitsTotal)
+          : `${entry.enhanced}/${entry.unitsTotal} ${t.aaDoneUnitsEnhanced}`
+      : t.jhUnitsNotCounted;
   const say = [
-    entry.inputName || 'clip',
-    current ? 'currently on screen' : null,
+    entry.inputName || t.jhClipFallback,
+    current ? t.jhCurrentlyOnScreen : null,
     separation ? `${processingLabel} ${separation.prompt}` : processingLabel,
     entry.outcome === 'done'
-      ? `${
-          entry.enhanced !== null && entry.unitsTotal !== null
-            ? separation ? 'separated sound; listen to assess quality' : unitsEnhanced(entry.enhanced, entry.unitsTotal)
-            : 'units not counted'
-        }, LUFS change ${lufsDelta(entry)}, took ${fmtRuntime(entry.durationMs)}`
+      ? `${unitSummarySpoken}, ${t.jhLufsChange} ${lufsDelta(entry)}, ${t.jhTook} ${fmtRuntime(entry.durationMs)}`
       : entry.outcome === 'failed'
-        ? `failed: ${entry.error || 'unknown error'}`
-        : 'cancelled',
-    `at ${clockOf(entry.at)}`,
+        ? `${t.bqFailedLower}: ${entry.error || t.jhUnknownError}`
+        : t.bqCancelledLower,
+    `${t.jhAtTime} ${clockOf(entry.at)}`,
     flagWhy,
-    blocked ? 'unavailable while the engine is offline' : null,
+    blocked ? t.jhUnavailableOffline : null,
   ]
     .filter(Boolean)
     .join(', ');
@@ -119,7 +133,7 @@ function Row({
         flagWhy ??
         (entry.outcome === 'failed' && entry.error
           ? `${entry.inputName} — ${entry.error}`
-          : `${entry.inputName} → ${entry.outputPath || 'no output'}`)
+          : `${entry.inputName} → ${entry.outputPath || t.jhNoOutput}`)
       }
     >
       <span className="hist-rail" aria-hidden="true" />
@@ -127,12 +141,8 @@ function Row({
         <span className="hist-mark" aria-hidden="true">
           <OutcomeMark outcome={entry.outcome} />
         </span>
-        {/* B8 · the filename owns line 1. The clock used to sit beside it and
-            pushed the name into an ellipsis in a 300 px column — the one
-            thing on the row that identifies the run. It reads perfectly well
-            at the end of line 2. */}
-        <span className="hist-name">{entry.inputName || 'clip'}</span>
-        {current ? <span className="hist-now">ON SCREEN</span> : null}
+        <span className="hist-name">{entry.inputName || t.jhClipFallback}</span>
+        {current ? <span className="hist-now">{t.jhOnScreen}</span> : null}
         {flag ? <span className="hist-flag">{flag}</span> : null}
       </span>
       <span className="hist-line2">
@@ -140,21 +150,27 @@ function Row({
         {entry.outcome === 'done' ? (
           <>
             <span className="hist-kv">
-              <span className="hist-v mono">{separation ? 'stem' : units}</span>
-              <span className="hist-k">{separation ? 'selected' : unitNoun(entry.unitsTotal ?? 0)}</span>
+              <span className="hist-v mono">{separation ? t.jhStem : units}</span>
+              <span className="hist-k">
+                {separation
+                  ? t.jhSelected
+                  : locale === 'en'
+                    ? unitNoun(entry.unitsTotal ?? 0)
+                    : t.seUnitsLower}
+              </span>
             </span>
             <span className="hist-kv">
               <span className="hist-v mono">{lufsDelta(entry)}</span>
-              <span className="hist-k">LUFS Δ</span>
+              <span className="hist-k">{t.uiStatLufsDelta}</span>
             </span>
             <span className="hist-kv">
               <span className="hist-v mono">{fmtRuntime(entry.durationMs)}</span>
-              <span className="hist-k">took</span>
+              <span className="hist-k">{t.jhTook}</span>
             </span>
           </>
         ) : (
           <span className="hist-why">
-            {entry.outcome === 'failed' ? entry.error || 'failed' : 'cancelled'}
+            {entry.outcome === 'failed' ? entry.error || t.bqFailedLower : t.bqCancelledLower}
           </span>
         )}
         <span className="hist-clock mono">{clockOf(entry.at)}</span>
@@ -164,28 +180,24 @@ function Row({
 }
 
 export function JobHistory() {
+  const { t } = useI18n();
   const history = useStore((s) => s.history);
   const currentRunId = useStore((s) => s.currentRunId);
-  // B6 · putting a run back on screen re-points both decks at files the engine
-  // serves, so it needs the engine. The list itself — every number in it — is
-  // held locally and stays readable throughout an outage.
   const engineReady = useStore((s) => s.engineStatus === 'ready');
-  const blocked = engineReady
-    ? null
-    : 'The engine is offline — this run stays in the list and opens again the moment it reconnects.';
+  const blocked = engineReady ? null : t.jhEngineOffline;
 
   return (
     <section
       className="panel history"
-      aria-label="Session runs"
+      aria-label={t.jhTitle}
       data-empty={history.length === 0 ? 'true' : 'false'}
     >
       <div className="panel-head">
         <h2 className="panel-title">
-          <span>Session runs</span>
+          <span>{t.jhTitle}</span>
           {history.length > 0 ? (
             <span className="sub">
-              · {history.length} of {HISTORY_LIMIT} kept
+              · {history.length} {t.uiOf} {HISTORY_LIMIT} {t.jhKeptSuffix}
             </span>
           ) : null}
         </h2>
@@ -193,16 +205,13 @@ export function JobHistory() {
       <div className="hist-body">
         {history.length === 0 ? (
           <div className="hist-empty">
-            <p className="msg">Nothing has been processed yet.</p>
-            <p className="sub">
-              Every finished pass is kept here for the session — its report, its cleaned deck and
-              its meters — and comes back instantly when you pick it.
-            </p>
+            <p className="msg">{t.jhEmptyMsg}</p>
+            <p className="sub">{t.jhEmptySub}</p>
           </div>
         ) : (
           <ul
             className="hist-list"
-            aria-label={`${history.length} run${history.length === 1 ? '' : 's'}, newest first`}
+            aria-label={`${history.length} ${history.length === 1 ? t.jhRunSingular : t.jhRunPlural}, ${t.jhNewestFirst}`}
           >
             {history.map((e) => (
               <li key={e.jobId}>

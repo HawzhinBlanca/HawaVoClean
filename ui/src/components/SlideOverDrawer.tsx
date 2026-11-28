@@ -1,4 +1,7 @@
-import { useEffect, type ReactNode } from 'react';
+import { useId, useRef, type ReactNode } from 'react';
+import { useModalFocusTrap } from '../hooks/useModalFocusTrap';
+import { useI18n } from '../state/i18n';
+import { IconCancel } from './Icons';
 
 export interface SlideOverDrawerProps {
   open: boolean;
@@ -8,39 +11,57 @@ export interface SlideOverDrawerProps {
 }
 
 export function SlideOverDrawer({ open, title, onClose, children }: SlideOverDrawerProps) {
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  const { locale } = useI18n();
+  const isCkb = locale === 'ckb';
+  const titleId = useId();
+  const backdropRef = useRef<HTMLDivElement | null>(null);
+  const sheetRef = useRef<HTMLDivElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useModalFocusTrap({
+    open,
+    containerRef: sheetRef,
+    initialFocusRef: closeBtnRef,
+    boundaryRef: backdropRef,
+    onClose,
+  });
 
   if (!open) return null;
 
+  const closeAria = isCkb ? `داخستنی ${title}` : `Close ${title}`;
+  const closeTitle = isCkb ? 'داخستن (Esc)' : 'Close (Esc)';
+
   return (
     <div
+      ref={backdropRef}
       className="drawer-backdrop"
       role="presentation"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="drawer-sheet" role="dialog" aria-modal="true" aria-label={title}>
+      <div
+        ref={sheetRef}
+        className="drawer-sheet"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        aria-label={title}
+        tabIndex={-1}
+      >
         <div className="drawer-head">
-          <h2 className="drawer-title">{title}</h2>
+          <h2 id={titleId} className="drawer-title">
+            {title}
+          </h2>
           <button
+            ref={closeBtnRef}
             type="button"
             className="drawer-close"
             onClick={onClose}
-            aria-label={`Close ${title}`}
-            title="Close (Esc)"
+            aria-label={closeAria}
+            title={closeTitle}
           >
-            ×
+            <IconCancel size={13} />
           </button>
         </div>
         {children}

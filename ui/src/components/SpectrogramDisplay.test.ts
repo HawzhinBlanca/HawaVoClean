@@ -1,11 +1,13 @@
 // components/SpectrogramDisplay.test.ts — Unit & accessibility tests for the interactive 2D STFT spectrogram.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, createElement } from 'react';
+import { act, createElement, Profiler } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import axe from 'axe-core';
 import type { AudioAnalysis } from '../api/types';
 import { SPECTRAL_SELECTION_EVENT, StftCanvasRenderer, type SpectralSelection } from '../render/stftSpectrogram';
+import { waveView } from '../render/viewWindow';
+import { setLocale } from '../state/i18n';
 import { useStore } from '../state/store';
 import { SpectrogramDisplay } from './SpectrogramDisplay';
 
@@ -39,6 +41,7 @@ let host: HTMLElement;
 let root: Root;
 
 beforeEach(() => {
+  setLocale('en');
   host = document.createElement('div');
   document.body.appendChild(host);
   root = createRoot(host);
@@ -47,6 +50,7 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => root.unmount());
+  setLocale('en');
   host.remove();
 });
 
@@ -484,5 +488,86 @@ describe('SpectrogramDisplay component', () => {
       expect(sel!.endS).toBeGreaterThan(sel!.startS);
       expect(sel!.fHighHz).toBeGreaterThan(sel!.fLowHz);
     }
+  });
+
+  it('performs zero React re-renders during high-frequency waveView pan/zoom bursts while updating selection overlay imperatively', () => {
+    const onRender = vi.fn();
+    const rafCallbacks: FrameRequestCallback[] = [];
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    });
+    const cafSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => undefined);
+
+    try {
+      waveView.setSource(10.0, 48000, 1200);
+      act(() => {
+        useStore.getState().setSource({ path: '/test.wav', name: 'test.wav', origin: 'file' });
+        useStore.getState().setOriginal(mockAnalysis({ duration_s: 10.0, sample_rate: 48000 }));
+        useStore.getState().setSpectralSelection({ startS: 2.0, endS: 4.0, fLowHz: 300, fHighHz: 2400 });
+        root.render(
+          createElement(
+            Profiler,
+            { id: 'spectrogram', onRender },
+            createElement(SpectrogramDisplay),
+          ),
+        );
+      });
+
+      act(() => host.querySelector<HTMLButtonElement>('button.wave-fit')?.click());
+      const box = host.querySelector<HTMLDivElement>('.spectrogram-selection-box')!;
+      expect(box).not.toBeNull();
+      expect(box.style.left).toBe('20%');
+      expect(box.style.width).toBe('20%');
+
+      const rendersBeforePan = onRender.mock.calls.length;
+
+      // Fire 25 rapid waveView zoom + pan updates
+      act(() => {
+        for (let i = 0; i < 15; i++) {
+          waveView.zoomAt(3.0, 1.05);
+        }
+        for (let i = 0; i < 10; i++) {
+          waveView.panBy(0.05);
+        }
+      });
+
+      // All 25 events coalesce onto a single RAF with ZERO React re-renders
+      expect(onRender.mock.calls.length).toBe(rendersBeforePan);
+      expect(rafCallbacks.length).toBe(1);
+
+      // Flushing the RAF updates the selection box DOM geometry imperatively without React renders
+      act(() => {
+        rafCallbacks.shift()?.(16);
+      });
+      expect(onRender.mock.calls.length).toBe(rendersBeforePan);
+      expect(box.style.left).not.toBe('20%');
+    } finally {
+      rafSpy.mockRestore();
+      cafSpy.mockRestore();
+    }
+  });
+
+  it('localizes all visible chrome, modes, scales, and toggle buttons in Sorani Kurdish (ckb)', () => {
+    setLocale('ckb');
+    act(() => {
+      useStore.getState().setSource({ path: '/test.wav', name: 'test.wav', origin: 'file' });
+      useStore.getState().setOriginal(mockAnalysis());
+      useStore.getState().setCleaned(mockAnalysis({ path: '/out.wav' }), '/out.wav');
+      root.render(createElement(SpectrogramDisplay));
+    });
+
+    expect(host.querySelector('.panel-title')?.textContent).toContain('سپێکترۆگرام');
+    expect(host.textContent).toContain('سەرەکی');
+    expect(host.textContent).toContain('پاککراوە');
+    expect(host.textContent).toContain('لابراو (Δ)');
+    expect(host.textContent).toContain('لۆگاریسمی');
+    expect(host.textContent).toContain('مێل');
+    expect(host.textContent).toContain('هێڵی');
+
+    const toggleBtn = host.querySelector<HTMLButtonElement>('button.wave-fit')!;
+    expect(toggleBtn.textContent).toBe('پیشاندان');
+    act(() => toggleBtn.click());
+    expect(toggleBtn.textContent).toBe('شاردنەوە');
   });
 });

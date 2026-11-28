@@ -16,6 +16,7 @@ import { useI18n } from '../state/i18n';
 import { deriveProcessingReadiness } from '../state/machines';
 import type { ExportFormatId } from '../state/presets';
 import { useStore, type AbMode } from '../state/store';
+import '../styles/meters-simple.css';
 import { AudioHealthCard } from './AudioHealthCard';
 import { MicTestButton } from './controls/MicTestButton';
 import { GoalPresets } from './GoalPresets';
@@ -28,8 +29,10 @@ import { WaveformDisplay } from './WaveformDisplay';
 const ACCEPT_ATTR = ACCEPTED_EXTENSIONS.map((ext) => `.${ext}`).join(',');
 
 export function SimpleWorkspace() {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const isCkb = locale === 'ckb';
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const progressFillRef = useRef<HTMLDivElement | null>(null);
   const holdingOrigRef = useRef(false);
   const prevDeckRef = useRef<AbMode>('cleaned');
   const host = useStore((s) => s.host);
@@ -90,6 +93,14 @@ export function SimpleWorkspace() {
   const canSaveFull = Boolean(cleanedPath && artifacts?.master !== false && engineStatus === 'ready' && !isRunning);
 
   const progress = Math.min(1, Math.max(0, job?.status?.progress ?? 0));
+  const progressPct = Math.round(progress * 100);
+
+  useEffect(() => {
+    const fill = progressFillRef.current;
+    if (!fill) return;
+    fill.style.transform = `scaleX(${Math.max(0.04, progress).toFixed(4)})`;
+  }, [isRunning, progress]);
+
   const stageKey = job?.status?.stage ?? 'enhance';
   const stageMap: Record<string, string> = {
     preflight: t.stagePreflight,
@@ -144,12 +155,21 @@ export function SimpleWorkspace() {
       const fmt = rackSettings.exportFormat === 'video_mux' && !hasVideo ? 'wav24' : rackSettings.exportFormat;
       if (fmt === 'wav24' && rackSettings.deliveryPreset === 'match_input' && host === 'electron') {
         await saveCleanedMaster();
-        pushToast('Saved cleaned audio file', 'ok');
+        pushToast(
+          isCkb ? 'فایلی دەنگی پاککراوە پاشەکەوت کرا' : 'Saved cleaned audio file',
+          'ok',
+        );
       } else {
         const res = await exportWithDelivery(fmt);
         if (res) {
           pushToast(
-            fmt === 'video_mux' ? 'Saved cleaned video with original video quality' : `Exported ${fmt.toUpperCase()} cleaned audio`,
+            fmt === 'video_mux'
+              ? isCkb
+                ? 'ڤیدیۆی پاککراوە بە کوالێتی سەرەکی ڤیدیۆ پاشەکەوت کرا'
+                : 'Saved cleaned video with original video quality'
+              : isCkb
+                ? `دەنگی پاککراوە بە شێوازی ${fmt.toUpperCase()} هەناردە کرا`
+                : `Exported ${fmt.toUpperCase()} cleaned audio`,
             'ok',
           );
         }
@@ -163,20 +183,26 @@ export function SimpleWorkspace() {
     rackSettings.exportFormat === 'video_mux' && !hasVideo ? 'wav24' : rackSettings.exportFormat;
 
   return (
-    <main className="main simple-main" aria-label="Simple Studio workspace">
+    <main
+      className="main simple-main"
+      aria-label={isCkb ? 'شوێنکاری ستۆدیۆی سادە' : 'Simple Studio workspace'}
+    >
       <input
         ref={fileInputRef}
         type="file"
         multiple
         accept={ACCEPT_ATTR}
         className="sr-only"
-        aria-label="Choose audio or video file"
+        aria-label={isCkb ? 'فایلی دەنگ یان ڤیدیۆ هەڵبژێرە' : 'Choose audio or video file'}
         onChange={handleFileInput}
       />
 
       <div className="simple-flow">
         {/* 1. Hero Audio Stage */}
-        <section className="panel simple-stage-card" aria-label="Audio stage">
+        <section
+          className="panel simple-stage-card"
+          aria-label={isCkb ? 'سەکۆی دەنگ' : 'Audio stage'}
+        >
           {!source ? (
             <div className="simple-welcome">
               <div className="sw-crest" aria-hidden="true">
@@ -205,29 +231,32 @@ export function SimpleWorkspace() {
           )}
         </section>
 
-        {/* 2. Goal Chips + Hero Audio-Reactive Macro Console */}
+        {/* 2. Compact 1-line Goal Bar + Calm 3-Dial Macro Console */}
         <GoalPresets />
         <HeroMacroConsole />
 
         {/* 3. Effortless Action & Before/After Dock */}
-        <aside className="right panel simple-dock" aria-label="Analysis and controls">
+        <aside
+          className="right panel simple-dock"
+          aria-label={isCkb ? 'شیکاری و کۆنتڕۆڵەکان' : 'Analysis and controls'}
+        >
           {isRunning ? (
             <div className="sd-progress-wrap">
               <div className="sd-progress-text">
                 <span>{stageText}</span>
-                <span className="mono">{Math.round(progress * 100)}%</span>
+                <span className="mono" dir="ltr">
+                  {progressPct}%
+                </span>
               </div>
               <div
                 className="sd-progress-track"
                 role="progressbar"
-                aria-valuenow={Math.round(progress * 100)}
+                aria-label={stageText}
+                aria-valuenow={progressPct}
                 aria-valuemin={0}
                 aria-valuemax={100}
               >
-                <div
-                  className="sd-progress-fill"
-                  style={{ width: `${Math.max(4, Math.round(progress * 100))}%` }}
-                />
+                <div ref={progressFillRef} className="sd-progress-fill" />
               </div>
             </div>
           ) : null}
@@ -237,7 +266,7 @@ export function SimpleWorkspace() {
               <button
                 type="button"
                 className="sd-clean-btn process running"
-                aria-label="Cancel processing"
+                aria-label={isCkb ? 'هەڵوەشاندنەوەی پاککردنەوە' : 'Cancel processing'}
                 onClick={() => void cancelJob()}
               >
                 <IconCancel size={16} />
@@ -247,10 +276,15 @@ export function SimpleWorkspace() {
               <button
                 type="button"
                 className="sd-clean-btn process"
-                aria-label="PROCESS"
+                aria-label={isCkb ? t.processBtn : 'PROCESS'}
                 disabled={!readiness.canStart}
                 onClick={() => void startJob()}
-                title={readiness.blockedReason ?? 'Clean the entire recording with voice protection'}
+                title={
+                  readiness.blockedReason ??
+                  (isCkb
+                    ? 'هەموو تۆمارەکە بە پاراستنی سروشتی دەنگ پاک بکەرەوە'
+                    : 'Clean the entire recording with voice protection')
+                }
               >
                 {report ? <IconCheck size={17} /> : <IconBolt size={17} />}
                 <span>{t.processBtn}</span>
@@ -261,7 +295,15 @@ export function SimpleWorkspace() {
               className={`playbtn${playing ? ' on' : ''}`}
               disabled={!hasAudio}
               onClick={togglePlay}
-              aria-label={playing ? `${t.pause} playback` : `${t.play} audio`}
+              aria-label={
+                playing
+                  ? isCkb
+                    ? `${t.pause}ی لێدان`
+                    : `${t.pause} playback`
+                  : isCkb
+                    ? `${t.play}ی دەنگ`
+                    : `${t.play} audio`
+              }
               title={playing ? `${t.pause} (Space)` : `${t.play} (Space)`}
             >
               {playing ? <IconPause size={16} /> : <IconPlay size={16} />}
@@ -270,7 +312,9 @@ export function SimpleWorkspace() {
 
           <div className="sd-mid">
             <Segmented<AbMode>
-              ariaLabel="Compare Original or Cleaned"
+              ariaLabel={
+                isCkb ? 'بەراوردکردنی سەرەکی یان پاککراوە' : 'Compare Original or Cleaned'
+              }
               className="ab"
               thumbClassName={abMode === 'cleaned' ? 'clean' : 'orig'}
               value={abMode}
@@ -304,7 +348,6 @@ export function SimpleWorkspace() {
               }}
               onBlur={endHoldOriginal}
               title={t.holdForOriginalTitle}
-              style={{ minHeight: '32px', padding: '0 12px' }}
             >
               <span>{t.holdForOriginal}</span>
             </button>
@@ -315,7 +358,6 @@ export function SimpleWorkspace() {
               aria-pressed={deltaMode && masterServed}
               onClick={() => getPlayer().toggleDeltaMode()}
               title={t.hearRemovedTitle}
-              style={{ minHeight: '32px', padding: '0 12px' }}
             >
               <span aria-hidden="true">Δ</span>
               <span>{t.hearRemoved}</span>
@@ -325,7 +367,7 @@ export function SimpleWorkspace() {
           <div className="sd-right">
             <select
               className="sd-save-select"
-              aria-label="Save file format"
+              aria-label={isCkb ? 'شێوازی فایلی پاشەکەوتکردن' : 'Save file format'}
               value={effectiveExportFormat}
               disabled={!canSaveFull || saving}
               onChange={handleFormatChange}
@@ -352,7 +394,7 @@ export function SimpleWorkspace() {
             </button>
           </div>
 
-          <div className="sd-trust" style={{ width: '100%' }}>
+          <div className="sd-trust">
             <span>
               {t.trustPrefix} · {loudnessMatch ? t.trustLevelMatchOn : t.trustLevelMatchOff}
             </span>

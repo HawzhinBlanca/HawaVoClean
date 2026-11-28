@@ -1,10 +1,61 @@
-import { useCallback, useEffect, useReducer, useRef } from 'react';
+import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import { ingestFile } from '../../state/actions';
 import { useI18n } from '../../state/i18n';
 import { INITIAL_MIC_TEST_STATE, micTestReducer, type MicTestPhase } from '../../state/machines';
+import { useReducedMotion } from '../../state/reducedMotion';
 import { jobInFlight, useStore } from '../../state/store';
+import '../../styles/meters-simple.css';
 
 const RECORD_DURATION_S = 5;
+const REDUCED_MOTION_LEVEL_INTERVAL_MS = 200;
+const NORMAL_LEVEL_INTERVAL_MS = 33;
+
+export const MIC_CAPTURE_PROCESSOR_NAME = 'hawavoclean-mic-capture';
+
+/** Inline AudioWorklet processor source for lock-free PCM capture + live RMS/peak telemetry. */
+export function buildMicWorkletModuleSource(): string {
+  return `
+class HawaMicCaptureProcessor extends AudioWorkletProcessor {
+  process(inputs) {
+    const input = inputs[0];
+    if (input && input[0] && input[0].length > 0) {
+      const ch = input[0];
+      const pcm = new Float32Array(ch.length);
+      let sumSq = 0;
+      let peak = 0;
+      for (let i = 0; i < ch.length; i++) {
+        const s = ch[i];
+        pcm[i] = s;
+        sumSq += s * s;
+        const a = s < 0 ? -s : s;
+        if (a > peak) peak = a;
+      }
+      const rms = Math.sqrt(sumSq / ch.length);
+      this.port.postMessage({ pcm, rms, peak }, [pcm.buffer]);
+    }
+    return true;
+  }
+}
+registerProcessor('${MIC_CAPTURE_PROCESSOR_NAME}', HawaMicCaptureProcessor);
+`;
+}
+
+/** Compute normalized RMS + peak amplitude from a mono Float32 PCM buffer. */
+export function computePcmLevel(samples: Float32Array): { rms: number; peak: number; visual: number } {
+  if (samples.length === 0) return { rms: 0, peak: 0, visual: 0 };
+  let sumSq = 0;
+  let peak = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const raw = samples[i] ?? 0;
+    const s = Number.isFinite(raw) ? raw : 0;
+    sumSq += s * s;
+    const a = s < 0 ? -s : s;
+    if (a > peak) peak = a;
+  }
+  const rms = Math.sqrt(sumSq / samples.length);
+  const visual = Math.min(1, Math.max(0.04, Math.max(rms * 3.8, peak * 0.9)));
+  return { rms, peak, visual };
+}
 
 /** Encode mono Float32 PCM samples [-1, 1] into a valid 16-bit RIFF WAVE buffer. */
 export function encodeWavPcm16(samples: Float32Array, sampleRate: number): ArrayBuffer {
@@ -57,6 +108,14 @@ function concatChunks(chunks: readonly Float32Array[]): Float32Array {
   return out;
 }
 
+interface WorkletPayload {
+  pcm?: Float32Array | ArrayBuffer;
+  rms?: number;
+  peak?: number;
+}
+
+type CaptureMode = 'idle' | 'worklet' | 'fallback';
+
 export interface MicTestButtonProps {
   /** Optional override for ingesting the recorded WAV file (defaults to `ingestFile`). */
   onRecorded?: (file: File) => void | Promise<void>;
@@ -64,16 +123,22 @@ export interface MicTestButtonProps {
 
 /**
  * 1-Click "Test with Mic (5s)" button for the Simple Studio welcome card.
- * Captures up to 5 seconds of live microphone PCM, encodes a 16-bit WAV file
- * client-side, and hands it straight to `ingestFile()` for instant testing.
+ * Captures up to 5 seconds of live microphone PCM via a modern inline Blob
+ * AudioWorkletNode (falling back to ScriptProcessorNode only in legacy/test
+ * environments without audioWorklet), paints a live GPU-composited input level
+ * meter during the countdown, encodes a 16-bit WAV file client-side, and hands
+ * it straight to `ingestFile()` for instant testing.
  */
-export function MicTestButton({ onRecorded }: MicTestButtonProps = {}) {
-  const { t } = useI18n();
+export function MicTestButton({ onRecorded }: MicTestButtonProps) {
+  const { t, locale } = useI18n();
+  const isCkb = locale === 'ckb';
+  const reducedMotion = useReducedMotion();
   const engineReady = useStore((s) => s.engineStatus === 'ready');
   const busy = useStore((s) => jobInFlight(s.job) || s.analyzing || Boolean(s.upload));
   const pushToast = useStore((s) => s.pushToast);
 
   const [micState, dispatch] = useReducer(micTestReducer, INITIAL_MIC_TEST_STATE);
+  const [captureMode, setCaptureMode] = useState<CaptureMode>('idle');
   const phaseRef = useRef<MicTestPhase>(micState.phase);
   phaseRef.current = micState.phase;
   const unmountedRef = useRef(false);
@@ -88,9 +153,29 @@ export function MicTestButton({ onRecorded }: MicTestButtonProps = {}) {
   const sampleRateRef = useRef(48000);
   const streamRef = useRef<MediaStream | null>(null);
   const ctxRef = useRef<AudioContext | null>(null);
+  const workletRef = useRef<AudioWorkletNode | null>(null);
   const procRef = useRef<ScriptProcessorNode | null>(null);
+  const levelFillRef = useRef<HTMLSpanElement | null>(null);
+  const lastLevelPaintRef = useRef<number>(0);
   const stopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const tickTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const paintInputLevel = useCallback(
+    (rms: number, peak: number) => {
+      const fill = levelFillRef.current;
+      if (!fill) return;
+      const now = Date.now();
+      const minGap = reducedMotion ? REDUCED_MOTION_LEVEL_INTERVAL_MS : NORMAL_LEVEL_INTERVAL_MS;
+      if (now - lastLevelPaintRef.current < minGap) return;
+      lastLevelPaintRef.current = now;
+      const safeRms = Number.isFinite(rms) ? Math.max(0, rms) : 0;
+      const safePeak = Number.isFinite(peak) ? Math.max(0, peak) : 0;
+      const visual = Math.min(1, Math.max(0.04, Math.max(safeRms * 3.8, safePeak * 0.9)));
+      fill.style.transform = `scaleX(${visual.toFixed(4)})`;
+      fill.dataset.hot = safePeak >= 0.85 ? 'true' : 'false';
+    },
+    [reducedMotion],
+  );
 
   const cleanupMedia = useCallback(() => {
     if (stopTimerRef.current !== null) {
@@ -100,6 +185,20 @@ export function MicTestButton({ onRecorded }: MicTestButtonProps = {}) {
     if (tickTimerRef.current !== null) {
       clearInterval(tickTimerRef.current);
       tickTimerRef.current = null;
+    }
+    if (workletRef.current) {
+      try {
+        workletRef.current.port.onmessage = null;
+        workletRef.current.port.close?.();
+      } catch {
+        // ignore
+      }
+      try {
+        workletRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      workletRef.current = null;
     }
     if (procRef.current) {
       procRef.current.onaudioprocess = null;
@@ -127,6 +226,11 @@ export function MicTestButton({ onRecorded }: MicTestButtonProps = {}) {
         void c.close().catch(() => undefined);
       }
     }
+    if (levelFillRef.current) {
+      levelFillRef.current.style.transform = 'scaleX(0.04)';
+      levelFillRef.current.dataset.hot = 'false';
+    }
+    lastLevelPaintRef.current = 0;
   }, []);
 
   const finishRecording = useCallback(async () => {
@@ -153,11 +257,13 @@ export function MicTestButton({ onRecorded }: MicTestButtonProps = {}) {
       }
       if (!unmountedRef.current) {
         phaseRef.current = 'idle';
+        setCaptureMode('idle');
         dispatch({ type: 'COMPLETE' });
       }
     } catch {
       if (!unmountedRef.current) {
         phaseRef.current = 'error';
+        setCaptureMode('idle');
         dispatch({ type: 'FAIL', notice: t.micUnavailable });
         pushToast(t.micUnavailable, 'err');
       }
@@ -172,6 +278,102 @@ export function MicTestButton({ onRecorded }: MicTestButtonProps = {}) {
       cleanupMedia();
     };
   }, [cleanupMedia]);
+
+  const attachCaptureNode = async (
+    ctx: AudioContext,
+    source: MediaStreamAudioSourceNode,
+    silentGain: GainNode,
+  ): Promise<CaptureMode> => {
+    const WorkletCtor =
+      typeof window !== 'undefined' && typeof window.AudioWorkletNode === 'function'
+        ? window.AudioWorkletNode
+        : typeof globalThis !== 'undefined' &&
+            typeof (globalThis as { AudioWorkletNode?: typeof AudioWorkletNode }).AudioWorkletNode ===
+              'function'
+          ? (globalThis as { AudioWorkletNode: typeof AudioWorkletNode }).AudioWorkletNode
+          : undefined;
+
+    const canWorklet = Boolean(
+      ctx.audioWorklet &&
+        typeof ctx.audioWorklet.addModule === 'function' &&
+        WorkletCtor &&
+        typeof Blob !== 'undefined' &&
+        typeof URL !== 'undefined' &&
+        typeof URL.createObjectURL === 'function',
+    );
+
+    if (canWorklet && WorkletCtor) {
+      let blobUrl: string | null = null;
+      try {
+        const blob = new Blob([buildMicWorkletModuleSource()], { type: 'application/javascript' });
+        blobUrl = URL.createObjectURL(blob);
+        await ctx.audioWorklet.addModule(blobUrl);
+        if (unmountedRef.current) return 'idle';
+        const worklet = new WorkletCtor(ctx, MIC_CAPTURE_PROCESSOR_NAME, {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          channelCount: 1,
+        });
+        worklet.port.onmessage = (ev: MessageEvent<WorkletPayload>) => {
+          if (phaseRef.current !== 'recording') return;
+          const data = ev.data;
+          if (!data) return;
+          const pcm =
+            data.pcm instanceof Float32Array
+              ? data.pcm
+              : data.pcm instanceof ArrayBuffer
+                ? new Float32Array(data.pcm)
+                : null;
+          if (pcm && pcm.length > 0) {
+            chunksRef.current.push(pcm);
+          }
+          if (typeof data.rms === 'number' || typeof data.peak === 'number') {
+            paintInputLevel(data.rms ?? 0, data.peak ?? 0);
+          } else if (pcm && pcm.length > 0) {
+            const lvl = computePcmLevel(pcm);
+            paintInputLevel(lvl.rms, lvl.peak);
+          }
+        };
+        source.connect(worklet);
+        worklet.connect(silentGain);
+        silentGain.connect(ctx.destination);
+        workletRef.current = worklet;
+        return 'worklet';
+      } catch {
+        // Fall through cleanly to legacy ScriptProcessorNode fallback
+      } finally {
+        if (blobUrl && typeof URL.revokeObjectURL === 'function') {
+          try {
+            URL.revokeObjectURL(blobUrl);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+
+    // Legacy fallback ONLY when AudioWorklet is unavailable (e.g., happy-dom or old WebViews).
+    if (typeof ctx.createScriptProcessor === 'function') {
+      const proc = ctx.createScriptProcessor(4096, 1, 1);
+      proc.onaudioprocess = (ev: AudioProcessingEvent) => {
+        if (phaseRef.current !== 'recording') return;
+        const ch = ev.inputBuffer.getChannelData(0);
+        if (ch && ch.length > 0) {
+          const copy = new Float32Array(ch);
+          chunksRef.current.push(copy);
+          const lvl = computePcmLevel(copy);
+          paintInputLevel(lvl.rms, lvl.peak);
+        }
+      };
+      source.connect(proc);
+      proc.connect(silentGain);
+      silentGain.connect(ctx.destination);
+      procRef.current = proc;
+      return 'fallback';
+    }
+
+    return 'fallback';
+  };
 
   const handleClick = async (): Promise<void> => {
     if (phaseRef.current === 'recording') {
@@ -231,25 +433,21 @@ export function MicTestButton({ onRecorded }: MicTestButtonProps = {}) {
       streamRef.current = stream;
       ctxRef.current = ctx;
 
+      if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+        await ctx.resume().catch(() => undefined);
+      }
+
       const source = ctx.createMediaStreamSource(stream);
       const silentGain = ctx.createGain();
       silentGain.gain.value = 0;
 
-      if (typeof ctx.createScriptProcessor === 'function') {
-        const proc = ctx.createScriptProcessor(4096, 1, 1);
-        proc.onaudioprocess = (ev: AudioProcessingEvent) => {
-          if (phaseRef.current !== 'recording') return;
-          const ch = ev.inputBuffer.getChannelData(0);
-          if (ch && ch.length > 0) {
-            chunksRef.current.push(new Float32Array(ch));
-          }
-        };
-        source.connect(proc);
-        proc.connect(silentGain);
-        silentGain.connect(ctx.destination);
-        procRef.current = proc;
+      const mode = await attachCaptureNode(ctx, source, silentGain);
+      if (unmountedRef.current) {
+        cleanupMedia();
+        return;
       }
 
+      setCaptureMode(mode);
       phaseRef.current = 'recording';
       dispatch({ type: 'START_RECORDING', durationS: RECORD_DURATION_S });
 
@@ -265,6 +463,7 @@ export function MicTestButton({ onRecorded }: MicTestButtonProps = {}) {
     } catch {
       cleanupMedia();
       phaseRef.current = 'error';
+      setCaptureMode('idle');
       dispatch({ type: 'FAIL', notice: t.micUnavailable });
       pushToast(t.micUnavailable, 'err');
     }
@@ -275,9 +474,24 @@ export function MicTestButton({ onRecorded }: MicTestButtonProps = {}) {
       <button
         type="button"
         className={`sw-mic-btn${recording ? ' recording' : ''}`}
+        data-capture-mode={captureMode}
+        data-reduced-motion={reducedMotion ? 'true' : 'false'}
         disabled={((!engineReady || busy) && !recording) || requesting || encoding}
         aria-pressed={recording}
         aria-busy={requesting || encoding || undefined}
+        aria-label={
+          recording
+            ? `${t.micRecordingPrefix} ${remainingS}s — ${t.micStopEarly}`
+            : requesting
+              ? isCkb
+                ? 'داواکردنی ڕێگەپێدانی مایکرۆفۆن…'
+                : 'Requesting microphone permission…'
+              : encoding
+                ? isCkb
+                  ? 'ئامادەکردنی تۆماری تاقیکردنەوە…'
+                  : 'Preparing test recording…'
+                : t.micTestBtn
+        }
         onClick={() => void handleClick()}
         title={recording ? t.micStopEarly : t.micTestBtn}
       >
@@ -289,6 +503,11 @@ export function MicTestButton({ onRecorded }: MicTestButtonProps = {}) {
               ? '…'
               : t.micTestBtn}
         </span>
+        {recording ? (
+          <span className="sw-mic-meter" dir="ltr" aria-hidden="true">
+            <span ref={levelFillRef} className="sw-mic-meter-fill" data-hot="false" />
+          </span>
+        ) : null}
       </button>
       {notice ? (
         <span className="sw-mic-notice" role="status">

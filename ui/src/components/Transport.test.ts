@@ -149,7 +149,15 @@ describe('Transport pro audition controls', () => {
     expect(loopBtn?.disabled).toBe(false);
     expect(mixSlider).not.toBeNull();
     expect(mixSlider?.getAttribute('aria-label')).toBe('Wet dry mix');
+    expect(mixSlider?.step).toBe('5');
     expect(mixSlider?.value).toBe('100');
+    // Zero inline style blocks on Transport pro controls & Wet/Dry Mix
+    const transportControls = host.querySelectorAll(
+      '.transport-pro, .transport-pro > .btn-level-match, .transport-mix, .transport-mix *',
+    );
+    for (const el of transportControls) {
+      expect(el.hasAttribute('style')).toBe(false);
+    }
 
     // Toggle Removed (Delta)
     act(() => {
@@ -273,8 +281,16 @@ describe('LiveMeter component', () => {
     });
     expect(host.textContent).toContain('-16.4');
     expect(host.textContent).toContain('-18.2');
+    const barM = host.querySelector<HTMLDivElement>('.live-meter-bar-m')!;
+    const barS = host.querySelector<HTMLDivElement>('.live-meter-bar-s')!;
+    expect(barM.style.transform).toMatch(/^scaleX\(/);
+    expect(barS.style.transform).toMatch(/^scaleX\(/);
+    expect(barM.style.width).toBe('');
+    expect(barS.style.width).toBe('');
+    expect(barM.dataset.tone).toBe('clip');
     const peakBtn = host.querySelector<HTMLButtonElement>('button.live-meter-peak');
     expect(peakBtn?.textContent).toBe('CLIP');
+    expect(peakBtn?.dataset.state).toBe('clip');
 
     // Clicking peak hold resets latch
     act(() => {
@@ -282,6 +298,7 @@ describe('LiveMeter component', () => {
     });
     expect(resetSpy).toHaveBeenCalledTimes(1);
     expect(peakBtn?.textContent).toBe('--.- dB');
+    expect(peakBtn?.dataset.state).toBe('ok');
 
     // Stopping cancels RAF
     act(() => {

@@ -171,13 +171,15 @@ kbd {
 /* ---------------------------------------------------------------- shell */
 .app {
   height: 100%;
-  min-width: 960px;
-  min-height: 640px;
+  min-width: 0;
+  width: 100%;
+  min-height: 600px;
   display: grid;
-  grid-template-rows: 46px 46px 34px minmax(0, 1fr) 28px;
+  grid-template-rows: 42px 44px minmax(0, 1fr) 24px;
   grid-template-columns: minmax(0, 1fr);
-  gap: var(--gap);
-  padding: var(--gap);
+  gap: 6px;
+  padding: 6px 8px;
+  overflow-x: hidden;
   background:
     radial-gradient(1200px 600px at 50% -200px, rgba(255, 255, 255, 0.035), transparent 60%),
     var(--page);
@@ -187,7 +189,17 @@ kbd {
    the chassis. An overlay can cover a control, and the moment something has
    gone wrong is the moment the controls matter most. */
 .app[data-offline='true'] {
-  grid-template-rows: 46px auto 46px 34px minmax(0, 1fr) 28px;
+  grid-template-rows: 42px auto 44px minmax(0, 1fr) 24px;
+}
+
+#root > .app[data-clip-loaded='true'] {
+  grid-template-rows: 36px 34px minmax(0, 1fr) 22px;
+  gap: 4px;
+  padding: 4px 8px;
+}
+
+#root > .app[data-clip-loaded='true'][data-offline='true'] {
+  grid-template-rows: 36px auto 34px minmax(0, 1fr) 22px;
 }
 
 .main {
@@ -413,6 +425,7 @@ kbd {
   align-items: center;
   gap: 10px;
   min-width: 0;
+  overflow: hidden;
 }
 
 .badge {
@@ -455,10 +468,45 @@ kbd {
 /* ---------------------------------------------------------------- source strip */
 .source {
   display: grid;
-  grid-template-columns: auto auto minmax(180px, 1fr) minmax(0, auto);
+  grid-template-columns: auto auto minmax(0, 1fr) minmax(0, auto);
   align-items: center;
-  gap: var(--pad-4);
-  padding: 0 var(--pad-5);
+  gap: var(--pad-3);
+  padding-inline: var(--pad-4);
+}
+
+.source > span:empty {
+  display: none;
+}
+
+.source:has(> span:empty) {
+  grid-template-columns: auto minmax(0, 1fr) minmax(0, auto);
+}
+
+.app[data-clip-loaded='true'] .source {
+  gap: var(--pad-2);
+  padding-inline: var(--pad-3);
+}
+
+.app[data-clip-loaded='true'] .source .btn {
+  height: 26px;
+  min-height: 26px;
+  padding-inline: 9px;
+}
+
+.app[data-clip-loaded='true'] .source .dropzone {
+  height: 26px;
+  min-height: 26px;
+  padding-inline: 9px;
+}
+
+.app[data-clip-loaded='true'] .source .clipinfo {
+  gap: 10px;
+}
+
+.app[data-clip-loaded='true'] .source .clipinfo .kv {
+  flex-direction: row;
+  align-items: baseline;
+  gap: 4px;
 }
 
 .btn {
@@ -648,7 +696,7 @@ kbd {
 .poly-track-picker {
   position: absolute;
   z-index: 7;
-  right: var(--pad-5);
+  inset-inline-end: var(--pad-5);
   top: calc(100% + 6px);
   width: min(560px, calc(100% - 24px));
   padding: var(--pad-3) var(--pad-4);
@@ -1771,7 +1819,7 @@ kbd {
 }
 
 .se-badge {
-  font-size: 10px;
+  font-size: var(--fs-label);
   letter-spacing: var(--ls-caps);
   text-transform: uppercase;
   padding: 2px 6px;
@@ -1813,7 +1861,7 @@ kbd {
 }
 
 .se-metric-label {
-  font-size: 10px;
+  font-size: var(--fs-label);
   letter-spacing: var(--ls-caps);
   text-transform: uppercase;
   color: var(--fg-4);
@@ -1844,7 +1892,7 @@ kbd {
 }
 
 .se-mp4-tag {
-  font-size: 10px;
+  font-size: var(--fs-label);
   font-weight: var(--fw-medium);
   letter-spacing: var(--ls-caps);
   text-transform: uppercase;
@@ -2104,8 +2152,7 @@ kbd {
    where the compact block shrinks the app's own gutters. */
 .errbar {
   position: fixed;
-  left: var(--gap);
-  right: var(--gap);
+  inset-inline: var(--gap);
   bottom: calc(var(--gap) + 28px + var(--pad-3));
   z-index: 40;
   display: grid;
@@ -2135,13 +2182,17 @@ kbd {
   font-weight: var(--fw-medium);
   letter-spacing: var(--ls-caps);
   font-size: var(--fs-label);
-  margin-right: 8px;
+  margin-inline-end: 8px;
   color: #ff9a9d;
 }
 
 .errbar .dismiss {
   color: #ffb3b5;
   display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  min-height: 28px;
   padding: 2px;
   border-radius: var(--r-xs);
 }
@@ -2154,25 +2205,28 @@ kbd {
 
 @media (max-height: 720px) {
   .app {
-    grid-template-rows: 40px 44px 32px minmax(0, 1fr) 24px;
-    gap: 10px;
-    padding: 10px;
+    grid-template-rows: 38px 38px minmax(0, 1fr) 22px;
+    gap: 5px;
+    padding: 5px 8px;
   }
 
-  /* The bar is `position: fixed`, so it does not inherit the app's compact
-     gutters — it has to restate them. This block shrinks the page inset to
-     10px and the footer to 24px; without this the bar kept the 12px/48px of
-     the default size and overhung every panel below it by 2px.
-     (Deliberately not `--gap: var(--pad-4)` on `.app`: --gap also feeds
-     `.main` and `.left`, which this block leaves at 12px on purpose.) */
   .errbar {
-    left: var(--pad-4);
-    right: var(--pad-4);
+    inset-inline: var(--pad-4);
     bottom: calc(var(--pad-4) + 24px + var(--pad-3));
   }
 
-  .app[data-offline='true'] {
-    grid-template-rows: 40px auto 44px 32px minmax(0, 1fr) 24px;
+  #root > .app[data-offline='true'] {
+    grid-template-rows: 38px auto 38px minmax(0, 1fr) 22px;
+  }
+
+  #root > .app[data-clip-loaded='true'] {
+    grid-template-rows: 36px 34px minmax(0, 1fr) 22px;
+    gap: 4px;
+    padding: 4px 8px;
+  }
+
+  #root > .app[data-clip-loaded='true'][data-offline='true'] {
+    grid-template-rows: 36px auto 34px minmax(0, 1fr) 22px;
   }
 
   .right {
@@ -2888,8 +2942,11 @@ kbd {
 .sc-close {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  min-height: 28px;
   gap: 6px;
-  padding: 2px 6px;
+  padding: 2px 8px;
   border-radius: var(--r-sm);
   color: var(--fg-3);
   transition: color var(--dur) var(--ease-out);
@@ -3286,7 +3343,7 @@ kbd {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  margin-left: auto;
+  margin-inline-start: auto;
 }
 
 .insp-action-btn {
@@ -3362,7 +3419,7 @@ kbd {
 }
 
 .batch-flag-count {
-  margin-left: 4px;
+  margin-inline-start: 4px;
   padding: 0 5px;
   border-radius: 999px;
   background: rgba(255, 184, 77, 0.22);
@@ -3376,4 +3433,245 @@ kbd {
   color: var(--fg-3);
   font-size: var(--fs-sm);
   text-align: center;
+}
+
+/* ---- WCAG 2.2 AA global target & typography floor overrides (outranks interaction.css) ---- */
+/* Prevent HeaderNow facts from colliding with header-right up to 1680px; the SourceStrip below already shows full clip metadata. */
+@media (max-width: 1680px) {
+  #root .hdr-now .hn-facts {
+    display: none;
+  }
+}
+
+#root .hdr-now .hn-kv {
+  flex-shrink: 0;
+}
+
+#root .hdr-now .hn-kv:first-child {
+  flex-shrink: 1;
+  min-width: 0;
+}
+
+#root .pro-console .playbtn {
+  width: 28px;
+  height: 28px;
+}
+
+#root .pro-console .seg.ab button {
+  padding-inline: 7px;
+  font-size: var(--fs-label);
+  letter-spacing: 0.04em;
+}
+
+#root .pro-console .transport .timecode {
+  min-width: max-content;
+  overflow: visible;
+  font-size: var(--fs-label);
+  padding: 0 2px;
+}
+
+#root .pro-console .transport .timecode .dur {
+  font-size: var(--fs-label);
+}
+
+@media (max-height: 830px) {
+  #root > .app[data-clip-loaded='true'] {
+    grid-template-rows: 36px 32px minmax(0, 1fr) 20px;
+    gap: 3px;
+    padding: 3px 8px;
+  }
+
+  #root > .app[data-clip-loaded='true'][data-offline='true'] {
+    grid-template-rows: 36px auto 32px minmax(0, 1fr) 20px;
+  }
+
+  #root .pro-console .transport {
+    row-gap: 4px;
+    column-gap: 5px;
+  }
+
+  #root .pro-console .transport .transport-pro {
+    gap: 3px 4px;
+  }
+
+  #root .pro-console .transport .transport-pro > .btn-level-match {
+    min-height: 24px;
+    height: 24px;
+    padding-inline: 6px;
+    gap: 4px;
+  }
+
+  #root .pro-console .transport .transport-mix {
+    min-height: 24px;
+    height: 24px;
+    padding-inline: 5px;
+    gap: 4px;
+  }
+
+  #root .pro-console .transport .transport-mix .mix-slider {
+    width: 52px;
+    min-height: 24px;
+    height: 24px;
+  }
+
+  #root .pro-console .live-meter {
+    min-height: 24px;
+    padding-block: 0;
+    padding-inline: 5px;
+    gap: 4px;
+  }
+
+  #root .pro-console .live-meter .live-meter-bars {
+    width: 48px;
+  }
+
+  #root .pro-console .live-meter .live-meter-peak {
+    min-height: 24px;
+    min-width: 44px;
+    padding-inline: 5px;
+  }
+}
+
+#root .lang-toggle {
+  min-width: 28px;
+  min-height: 28px;
+  padding-inline: 9px;
+}
+
+#root select.export-format-select,
+#root .actions .btn.small {
+  min-height: 24px;
+  height: 24px;
+}
+
+#root select.export-format-select {
+  min-width: 82px;
+  padding-inline: 5px;
+  box-sizing: border-box;
+}
+
+#root .up-cancel,
+#root .an-cancel,
+#root .dr-dismiss {
+  min-width: 24px;
+  min-height: 24px;
+  width: 24px;
+  height: 24px;
+}
+
+#root .wave-fit,
+#root .batch-btn {
+  min-height: 26px;
+  min-width: 26px;
+}
+
+#root .seg {
+  min-height: 28px;
+}
+
+#root .seg button {
+  min-height: 24px;
+}
+
+#root .batch-state-tag,
+#root .batch-inspect-badge,
+#root .batch-state-pill,
+#root .rc-badge.blocked {
+  font-size: var(--fs-label);
+}
+
+/* ---- Fluid Split-View scaling (>= 720px width, zero horizontal clipping) ---- */
+@media (max-width: 960px) {
+  .header {
+    gap: 8px;
+    padding-inline: 10px;
+  }
+
+  .wordmark .ver,
+  .header-mid .badge,
+  .engine .ver,
+  .hdr-cmd-hint {
+    display: none;
+  }
+
+  #root .header-right {
+    gap: 6px;
+  }
+
+  .hdr-mode-btn {
+    padding-inline: 8px;
+  }
+
+  .hdr-ai-btn {
+    padding-inline: 8px;
+  }
+
+  .source {
+    gap: 6px;
+    padding-inline: 8px;
+  }
+
+  .clipinfo {
+    gap: 8px;
+  }
+
+  .clipinfo .name {
+    max-width: 140px;
+  }
+
+  .clipinfo .origin {
+    display: none;
+  }
+
+  .main {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 820px) {
+  .wordmark .name {
+    font-size: var(--fs-md);
+    letter-spacing: 0.14em;
+  }
+
+  .engine .txt {
+    display: none;
+  }
+
+  .hdr-cmd-label {
+    display: none;
+  }
+
+  .source .dropzone .copy {
+    display: none;
+  }
+
+  .source .dropzone {
+    justify-content: center;
+    padding-inline: 6px;
+  }
+
+  .clipinfo .kv:nth-of-type(n + 2) {
+    display: none;
+  }
+}
+
+@media (max-width: 768px), (max-height: 640px) {
+  body {
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
+
+  #root {
+    height: auto;
+    min-height: 100%;
+  }
+
+  #root > .app {
+    height: auto;
+    min-height: 100vh;
+    min-height: 100dvh;
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
 }

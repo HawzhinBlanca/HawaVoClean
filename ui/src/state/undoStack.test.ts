@@ -128,4 +128,49 @@ describe('UndoStack<T>', () => {
     expect(clearedReset.present).toBe(0);
     expect(clearedReset.canUndo).toBe(false);
   });
+
+  it('tracks entry metadata (label, timestamp, detail) and supports RX 12-style jumpTo(index)', () => {
+    const s0 = createUndoStack('init', {
+      initialMeta: { label: 'Initial state', timestamp: 1000 },
+    });
+    const s1 = s0.push('step1', { label: 'HPF 90 Hz', timestamp: 2000, detail: 'was 80 Hz' });
+    const s2 = s1.push('step2', { label: 'De-Ess On', timestamp: 3000 });
+    const s3 = s2.push('step3', { label: 'Podcast preset', timestamp: 4000, detail: '-16 LUFS' });
+
+    expect(s3.length).toBe(4);
+    expect(s3.currentIndex).toBe(3);
+    expect(s3.meta).toEqual({ label: 'Podcast preset', timestamp: 4000, detail: '-16 LUFS' });
+    expect(s3.entries.map((e) => ({ i: e.index, label: e.label, cur: e.isCurrent, fut: e.isFuture }))).toEqual([
+      { i: 0, label: 'Initial state', cur: false, fut: false },
+      { i: 1, label: 'HPF 90 Hz', cur: false, fut: false },
+      { i: 2, label: 'De-Ess On', cur: false, fut: false },
+      { i: 3, label: 'Podcast preset', cur: true, fut: false },
+    ]);
+
+    // Jump backward to step 1 (moves step 2 and step 3 to future)
+    const jumpedBack = s3.jumpTo(1);
+    expect(jumpedBack.present).toBe('step1');
+    expect(jumpedBack.currentIndex).toBe(1);
+    expect(jumpedBack.past).toEqual(['init']);
+    expect(jumpedBack.future).toEqual(['step2', 'step3']);
+    expect(jumpedBack.meta).toEqual({ label: 'HPF 90 Hz', timestamp: 2000, detail: 'was 80 Hz' });
+    expect(jumpedBack.entries[2]?.isFuture).toBe(true);
+    expect(jumpedBack.entries[3]?.label).toBe('Podcast preset');
+
+    // Original stack remains frozen & untouched
+    expect(s3.present).toBe('step3');
+
+    // Jump forward into the redo branch
+    const jumpedForward = jumpedBack.jumpTo(3);
+    expect(jumpedForward.present).toBe('step3');
+    expect(jumpedForward.canUndo).toBe(true);
+    expect(jumpedForward.canRedo).toBe(false);
+    expect(jumpedForward.entries[1]?.detail).toBe('was 80 Hz');
+
+    // Out-of-range, non-integer, or current index is a safe no-op
+    expect(jumpedForward.jumpTo(-1)).toBe(jumpedForward);
+    expect(jumpedForward.jumpTo(4)).toBe(jumpedForward);
+    expect(jumpedForward.jumpTo(1.5)).toBe(jumpedForward);
+    expect(jumpedForward.jumpTo(3)).toBe(jumpedForward);
+  });
 });

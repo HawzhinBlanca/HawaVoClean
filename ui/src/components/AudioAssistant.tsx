@@ -16,7 +16,7 @@ import type {
 import { getPlayer } from '../audio/player';
 import { SPECTRAL_SELECTION_EVENT } from '../render/stftSpectrogram';
 import * as actions from '../state/actions';
-import { getLocale, setLocale, useI18n } from '../state/i18n';
+import { getLocale, setLocale, useI18n, type TranslationCatalog } from '../state/i18n';
 import {
   assistantReducer,
   deriveWorkspacePhase,
@@ -26,13 +26,6 @@ import { DEFAULT_STUDIO_RACK_SETTINGS, type StudioRackSettings } from '../state/
 import { getState, isProfileUnavailable, useStore } from '../state/store';
 import '../styles/assistant.css';
 
-const EXAMPLES = [
-  'Clean the voice and reduce room noise',
-  'Keep the speech, remove the music',
-  'Remove the dog barking',
-  'Remove room echo, fix harsh S sounds, cut rumble below 90 Hz, master for Podcast',
-  'Hear what was removed',
-];
 const CLEANUP_PROFILES: readonly CleanupProfile[] = ['production', 'studio', 'studio_pro', 'dereverb', 'lowband'];
 const BANDWIDTH_SHAPES: readonly BandwidthShape[] = ['unknown', 'silence', 'fullband', 'steep_lowpass'];
 const MAX_SEPARATION_DURATION_S = 3600;
@@ -83,37 +76,62 @@ function isImmediateControlOp(op: AudioPlan['operation']): boolean {
   return op === 'playback' || op === 'undo' || op === 'redo' || op === 'reset' || op === 'ui_action';
 }
 
-function collectPlanChips(plan: AudioPlan): string[] {
+function localizedProfileName(profile: CleanupProfile, isCkb: boolean, t: TranslationCatalog): string {
+  if (!isCkb) return profile.replace('_', ' ');
+  switch (profile) {
+    case 'studio_pro':
+      return t.profileStudioPro;
+    case 'dereverb':
+      return t.profileDereverb;
+    case 'studio':
+      return t.profileStudio;
+    case 'lowband':
+      return t.profileLowband;
+    case 'production':
+      return t.profileProduction;
+  }
+}
+
+function collectPlanChips(plan: AudioPlan, t: TranslationCatalog, isCkb: boolean): string[] {
   const chips: string[] = [];
   if (plan.hpf_enabled === false) {
-    chips.push('HPF Off');
+    chips.push(t.aaChipHpfOff);
   } else if (typeof plan.hpf_cutoff_hz === 'number') {
-    chips.push(`HPF ${Math.round(plan.hpf_cutoff_hz)} Hz`);
+    chips.push(`${t.proHpf} ${Math.round(plan.hpf_cutoff_hz)} Hz`);
   }
   if (plan.pro_repair) {
-    if (plan.pro_repair.deplosive) chips.push('De-Plosive');
-    if (plan.pro_repair.declick) chips.push('De-Click');
-    if (plan.pro_repair.declip) chips.push('De-Clip');
-    if (plan.pro_repair.deess) chips.push('De-Ess');
-    if (plan.pro_repair.tonal_restoration) chips.push('Tonal');
-    if (plan.pro_repair.level_rider) chips.push('Leveler');
+    if (plan.pro_repair.deplosive) chips.push(t.proDePlosive);
+    if (plan.pro_repair.declick) chips.push(t.deClick);
+    if (plan.pro_repair.declip) chips.push(t.deClip);
+    if (plan.pro_repair.deess) chips.push(t.proDeEss);
+    if (plan.pro_repair.tonal_restoration) chips.push(t.proTonal);
+    if (plan.pro_repair.level_rider) chips.push(t.proLeveler);
   }
   if (typeof plan.ambience_floor_db === 'number') {
-    chips.push(`Room ${Math.round(plan.ambience_floor_db)} dB`);
+    chips.push(`${t.aaChipRoom} ${Math.round(plan.ambience_floor_db)} dB`);
   }
   if (plan.delivery_preset) {
     const labelMap: Record<string, string> = {
-      match_input: 'Match Input',
-      podcast: 'Podcast -16 LUFS',
-      ebu_r128: 'Broadcast -23 LUFS',
-      atsc_a85: 'TV -24 LKFS',
-      dialogue_gated: 'Dialogue -27 LKFS',
-      streaming: 'Streaming -14 LUFS',
+      match_input: t.aaDeliveryMatchInput,
+      podcast: t.aaDeliveryPodcast,
+      ebu_r128: t.aaDeliveryBroadcast,
+      atsc_a85: t.aaDeliveryTv,
+      dialogue_gated: t.aaDeliveryDialogue,
+      streaming: t.aaDeliveryStreaming,
     };
     chips.push(labelMap[plan.delivery_preset] ?? plan.delivery_preset);
   }
   if (plan.stereo_mode && plan.stereo_mode !== 'auto') {
-    chips.push(plan.stereo_mode.replace(/_/g, ' '));
+    if (isCkb) {
+      const stereoMap: Record<string, string> = {
+        dual_mono_same: t.srStereoDualMono,
+        split_speakers: t.srStereoSplitSpeakers,
+        true_stereo_ms: t.srStereoTrueMs,
+      };
+      chips.push(stereoMap[plan.stereo_mode] ?? plan.stereo_mode.replace(/_/g, ' '));
+    } else {
+      chips.push(plan.stereo_mode.replace(/_/g, ' '));
+    }
   }
   if (plan.spectral_repair) {
     chips.push(
@@ -124,7 +142,12 @@ function collectPlanChips(plan: AudioPlan): string[] {
     chips.push(plan.export_format.toUpperCase());
   }
   if (plan.unit_override) {
-    chips.push(`Unit #${plan.unit_override.unit_id} · ${plan.unit_override.action}`);
+    const overrideAction = isCkb
+      ? plan.unit_override.action === 'force_original'
+        ? t.uiKeepOriginal
+        : t.uiForceCleaned
+      : plan.unit_override.action;
+    chips.push(`${t.unit} #${plan.unit_override.unit_id} · ${overrideAction}`);
   }
   return chips;
 }
@@ -555,40 +578,43 @@ export function AudioAssistant() {
     return endS > startS && fHighHz > fLowHz ? { startS, endS, fLowHz, fHighHz } : null;
   })();
 
+  const tRef = useRef(t);
+  tRef.current = t;
+
   const computeBlockReason = (candidate: AudioPlan | null): string | null => {
     if (!candidate) return null;
     if (isImmediateControlOp(candidate.operation)) return null;
-    if (!source || !original) return 'Load a recording before applying an edit.';
-    if (!engineReady) return 'The audio engine is offline.';
-    if (analyzing) return 'Wait for the recording to finish loading.';
-    if (running || submitting) return 'An audio edit is already in progress.';
+    if (!source || !original) return t.aaBlockLoadFirst;
+    if (!engineReady) return t.aaBlockEngineOffline;
+    if (analyzing) return t.aaBlockAnalyzing;
+    if (running || submitting) return t.aaBlockBusy;
     const candIsSep = candidate.operation === 'extract' || candidate.operation === 'remove';
     const candProfile: CleanupProfile = candidate.cleanup_profile ?? 'studio';
     const candCleanupCap = capabilities?.find((c) => c.capability_id === candProfile);
     if (candIsSep && (!separationCapability?.available || separationCapability.maturity === 'blocked')) {
-      return separationCapability?.reason || 'Sound separation is not installed yet. Voice cleanup is still available.';
+      return separationCapability?.reason || t.aaBlockSepNotInstalled;
     }
     if (candIsSep && (!Number.isFinite(original.duration_s) || original.duration_s > MAX_SEPARATION_DURATION_S || original.channels > 2)) {
-      return 'Sound separation currently supports recordings up to 60 minutes in mono or stereo. Open a shorter clip to try it.';
+      return t.aaBlockSepLimit;
     }
     if ((candidate.operation === 'clean' || candIsSep) && candidate.cleanup_profile && isProfileUnavailable(capabilities, candidate.cleanup_profile)) {
       return (
         candCleanupCap?.reason ||
         (candidate.cleanup_profile === 'studio_pro'
-          ? 'Studio Pro is unavailable on this machine.'
+          ? t.aaBlockStudioProUnavail
           : candidate.cleanup_profile === 'dereverb'
-            ? 'Dereverb is unavailable on this machine.'
-            : 'This cleanup option is unavailable.')
+            ? t.aaBlockDereverbUnavail
+            : t.aaBlockCleanupUnavail)
       );
     }
     if (candidate.operation === 'clean' && candCleanupCap && (!candCleanupCap.available || candCleanupCap.maturity === 'blocked')) {
-      return candCleanupCap.reason || 'This cleanup option is unavailable.';
+      return candCleanupCap.reason || t.aaBlockCleanupUnavail;
     }
     if (candidate.operation === 'restore' && (!restoreCapability?.available || restoreCapability.maturity === 'blocked')) {
-      return restoreCapability?.reason || 'Bandwidth restoration is currently unavailable.';
+      return restoreCapability?.reason || t.aaBlockRestoreUnavail;
     }
     if (candidate.operation === 'export' && candidate.export_format === 'video_mux' && original.has_video === false) {
-      return 'This recording has no video track to mux. Ask to export WAV, FLAC, or AAC instead.';
+      return t.aaBlockNoVideoMux;
     }
     return null;
   };
@@ -626,7 +652,7 @@ export function AudioAssistant() {
         const repairFn = getAction('applySpectralBoxRepair');
         if (repairFn) {
           const res = await repairFn(box.attenuation_db);
-          if (!res) applyFailed = getState().error || 'Spectral box repair could not run.';
+          if (!res) applyFailed = getState().error || tRef.current.aaErrSpectralRepair;
         }
         return;
       }
@@ -744,7 +770,7 @@ export function AudioAssistant() {
       await actions.startJob(strategy);
       const nextJobId = getState().job?.id ?? null;
       if (nextJobId === priorJob && currentSource.current === sourceKey) {
-        applyFailed = getState().error || 'The edit did not start. Check the processing message below.';
+        applyFailed = getState().error || tRef.current.aaErrEditNotStarted;
       } else if (nextJobId) {
         lastChatJobIdRef.current = nextJobId;
       }
@@ -774,7 +800,7 @@ export function AudioAssistant() {
     setMessages([...history, { role: 'user', content: message }]);
     setDraft('');
     dispatch({ type: 'START_PLAN' });
-    const timeout = window.setTimeout(() => ac.abort(new DOMException('The assistant took too long to answer.', 'TimeoutError')), 120000);
+    const timeout = window.setTimeout(() => ac.abort(new DOMException(tRef.current.aaErrTimeout, 'TimeoutError')), 120000);
     let settled = false;
     try {
       const next = await client.planAudio(
@@ -812,7 +838,7 @@ export function AudioAssistant() {
         settled = true;
         dispatch({
           type: 'PLAN_FAILED',
-          message: e instanceof Error ? e.message : 'The assistant could not answer. Please try again.',
+          message: e instanceof Error ? e.message : tRef.current.aaErrNoAnswer,
         });
       }
     } finally {
@@ -844,26 +870,27 @@ export function AudioAssistant() {
     if (!job || job.id !== lastChatJobIdRef.current) return;
     if (job.status?.state !== 'done' || !report) return;
     lastChatJobIdRef.current = null;
+    const tr = tRef.current;
     const parts: string[] = [];
     const lufs = report.output?.integrated_lufs;
     if (typeof lufs === 'number' && Number.isFinite(lufs)) {
-      parts.push(`Output ${lufs.toFixed(1)} LUFS`);
+      parts.push(`${tr.aaDoneOutput} ${lufs.toFixed(1)} LUFS`);
     }
     const peak = report.output?.true_peak_dbtp;
     if (typeof peak === 'number' && Number.isFinite(peak)) {
-      parts.push(`Peak ${peak.toFixed(1)} dBTP`);
+      parts.push(`${tr.aaDonePeak} ${peak.toFixed(1)} dBTP`);
     }
     const enhanced = report.summary?.enhanced;
     const total = report.summary?.units_total;
     if (typeof enhanced === 'number' && typeof total === 'number' && total > 0) {
-      parts.push(`${enhanced}/${total} units enhanced`);
+      parts.push(`${enhanced}/${total} ${tr.aaDoneUnitsEnhanced}`);
     }
-    const summary = parts.length > 0 ? `${parts.join(' · ')}.` : 'Processing complete.';
+    const summary = parts.length > 0 ? `${parts.join(' · ')}.` : tr.aaDoneProcessingComplete;
     setMessages((prev) => [
       ...prev,
       {
         role: 'assistant',
-        content: `Done! ${summary} Say "Hear what was removed", "Dial it back", or "Export WAV".`,
+        content: `${tr.aaDonePrefix} ${summary} ${tr.aaDoneNextHint}`,
       },
     ]);
   }, [job?.id, job?.status?.state, report]);
@@ -879,52 +906,67 @@ export function AudioAssistant() {
     writeAutoRunPref(next);
   };
 
+  const examples: readonly string[] = [
+    t.aaExampleClean,
+    t.aaExampleKeepSpeech,
+    t.aaExampleRemoveBark,
+    t.aaExamplePodcast,
+    t.aaExampleHearRemoved,
+  ];
   const hasReducedStrength = plan?.strength !== undefined && plan.strength < 1.0;
-  const planChips = plan ? collectPlanChips(plan) : [];
+  const planChips = plan ? collectPlanChips(plan, t, isCkb) : [];
   const provider = lastProvider || status?.provider;
   const providerLabel =
     status?.available === false
-      ? 'Setup needed'
+      ? t.aaProviderSetupNeeded
       : status?.active_mode === 'local_llm' || provider === 'ollama'
         ? status?.local_model
-          ? `Local AI · ${status.local_model}`
-          : 'Local AI'
+          ? `${t.aaProviderLocalAi} · ${status.local_model}`
+          : t.aaProviderLocalAi
         : provider === 'rules'
-          ? 'Studio Commands'
+          ? t.aaProviderStudioCommands
           : provider === 'auto'
-            ? 'Local first'
-            : 'Audio assistant';
+            ? t.aaProviderLocalFirst
+            : t.aaProviderAssistant;
 
   const planHeadline = (p: AudioPlan): string => {
-    if (p.operation === 'smart_safe') return 'Auto Smart Safe (benchmark & pick safest route)';
-    if (p.operation === 'clean') return `Clean the recording (${(p.cleanup_profile ?? 'studio').replace('_', ' ')})`;
-    if (p.operation === 'restore') return 'Restore missing high frequencies';
+    if (p.operation === 'smart_safe') return t.aaPlanSmartSafe;
+    if (p.operation === 'clean') {
+      return `${t.aaPlanCleanPrefix} (${localizedProfileName(p.cleanup_profile ?? 'studio', isCkb, t)})`;
+    }
+    if (p.operation === 'restore') return t.aaPlanRestore;
     if (p.operation === 'spectral_repair' && p.spectral_repair) {
-      return `Spectral box repair (${formatBandRange(p.spectral_repair.f_low_hz, p.spectral_repair.f_high_hz)})`;
+      return `${t.aaPlanSpectralRepair} (${formatBandRange(p.spectral_repair.f_low_hz, p.spectral_repair.f_high_hz)})`;
     }
     if (p.operation === 'preview') {
-      return `Audition fast warm preview${p.cleanup_profile ? ` (${p.cleanup_profile.replace('_', ' ')})` : ''}`;
+      return `${t.aaPlanPreview}${p.cleanup_profile ? ` (${localizedProfileName(p.cleanup_profile, isCkb, t)})` : ''}`;
     }
     if (p.operation === 'export' && p.export_format) {
-      return `Export cleaned master (${p.export_format.toUpperCase()})`;
+      return `${t.aaPlanExport} (${p.export_format.toUpperCase()})`;
     }
     if (p.operation === 'unit_override' && p.unit_override) {
-      return `Override unit #${p.unit_override.unit_id} (${p.unit_override.action})`;
+      const actionLabel = isCkb
+        ? p.unit_override.action === 'force_original'
+          ? t.uiKeepOriginal
+          : t.uiForceCleaned
+        : p.unit_override.action;
+      return `${t.aaPlanOverrideUnit} #${p.unit_override.unit_id} (${actionLabel})`;
     }
-    return `${p.operation === 'extract' ? 'Keep' : 'Remove'} ${p.target}${
+    return `${p.operation === 'extract' ? t.aaPlanKeep : t.aaPlanRemove} ${p.target}${
       (p.operation === 'extract' || p.operation === 'remove') && p.cleanup_profile
-        ? `, then clean the dialogue (${p.cleanup_profile.replace('_', ' ')})`
+        ? `${t.aaPlanThenClean} (${localizedProfileName(p.cleanup_profile, isCkb, t)})`
         : ''
     }`;
   };
 
   const followUpSuggestions: readonly string[] = cleanedPath
-    ? isCkb
-      ? ['بیستنی لابراوەکان', 'نەرمتری بکە', 'پاشەکەوتکردن WAV', 'ستۆدیۆی پرۆ']
-      : ['Hear what was removed', 'Dial it back', 'Export WAV 24-bit', 'Switch to Pro Studio']
-    : isCkb
-      ? ['کێشەی ئەم دەنگە چییە؟', 'پاککردنەوەی زیرەکی خۆکار', 'دەنگدانەوە لاببە و پۆدکاست']
-      : ["What's wrong with this audio?", 'Auto Smart Safe', 'Remove room echo, master for Podcast'];
+    ? [
+        t.aaFollowupHearRemoved,
+        t.aaFollowupDialBack,
+        t.aaFollowupExportWav,
+        t.aaFollowupSwitchPro,
+      ]
+    : [t.aaFollowupDiagnose, t.aaFollowupSmartSafe, t.aaFollowupDereverbPodcast];
 
   const clearConversation = (): void => {
     sequence.current += 1;
@@ -936,9 +978,7 @@ export function AudioAssistant() {
   return (
     <section className="audio-assistant" aria-labelledby="audio-assistant-title">
       <div className="aa-heading">
-        <h3 id="audio-assistant-title">
-          {isCkb ? 'دەتەوێت چۆن دەنگەکە ببیستیت؟' : 'What would you like to hear?'}
-        </h3>
+        <h3 id="audio-assistant-title">{t.aaTitle}</h3>
         <div className="aa-heading-meta">
           {messages.length > 0 && (
             <button
@@ -947,32 +987,28 @@ export function AudioAssistant() {
               disabled={planning || running}
               onClick={clearConversation}
             >
-              {isCkb ? 'سڕینەوە' : 'Clear'}
+              {t.clear}
             </button>
           )}
           <button
             type="button"
             className={`aa-autorun-btn${autoRun ? ' on' : ''}`}
             aria-pressed={autoRun}
-            title="When enabled, chat commands run immediately without clicking Apply"
+            title={t.aaAutoRunTitle}
             onClick={toggleAutoRun}
           >
-            {isCkb ? `جێبەجێی خۆکار: ${autoRun ? 'کارا' : 'ناکارا'}` : `Auto-Run: ${autoRun ? 'On' : 'Off'}`}
+            {autoRun ? t.aaAutoRunOn : t.aaAutoRunOff}
           </button>
           <span className="aa-provider">{providerLabel}</span>
         </div>
       </div>
-      <p className="aa-intro">
-        {isCkb
-          ? 'هەموو شتێک بە چات کۆنترۆڵ بکە — پاککردنەوە، لابردنی دەنگدانەوە، کەمکردنی س، فلتەری خوار، بەرزی دەنگ، پشکنین، لێدان، یان هەناردەکردن.'
-          : 'Control everything by chat — clean, dereverb, de-ess, HPF, loudness, spectral repair, preview, playback, undo, or export.'}
-      </p>
+      <p className="aa-intro">{t.aaIntro}</p>
       {messages.length > 0 && (
-        <div ref={transcript} className="aa-messages" role="log" aria-label="Audio edit conversation" aria-live="polite" aria-relevant="additions">
+        <div ref={transcript} className="aa-messages" role="log" aria-label={t.aaConversationAria} aria-live="polite" aria-relevant="additions">
           {messages.map((message, index) => (
             <div className={`aa-message aa-${message.role}`} key={`${index}-${message.role}`}>
               <span className="aa-speaker">
-                {message.role === 'user' ? (isCkb ? 'تۆ' : 'You') : isCkb ? 'هەوا' : 'Hawa'}
+                {message.role === 'user' ? t.aaSpeakerYou : t.aaSpeakerAssistant}
               </span>
               <p>{message.content}</p>
             </div>
@@ -980,7 +1016,7 @@ export function AudioAssistant() {
         </div>
       )}
       {messages.length > 0 && !planning && !running && (
-        <div className="aa-followups" role="group" aria-label="Suggested next chat actions">
+        <div className="aa-followups" role="group" aria-label={t.aaFollowupsAria}>
           {followUpSuggestions.map((suggestion) => (
             <button
               type="button"
@@ -995,8 +1031,8 @@ export function AudioAssistant() {
         </div>
       )}
       {!messages.length && (
-        <div className="aa-examples" aria-label="Example audio requests">
-          {EXAMPLES.map((example) => (
+        <div className="aa-examples" aria-label={t.aaExamplesAria}>
+          {examples.map((example) => (
             <button
               type="button"
               key={example}
@@ -1012,7 +1048,7 @@ export function AudioAssistant() {
         </div>
       )}
       {activeRegion && (
-        <div className="aa-region-pill" role="group" aria-label="Selected waveform region">
+        <div className="aa-region-pill" role="group" aria-label={t.aaRegionPillAria}>
           <span className="aa-region-label">
             {t.region}:{' '}
             <span className="mono">
@@ -1022,8 +1058,8 @@ export function AudioAssistant() {
           <button
             type="button"
             className="aa-region-clear"
-            aria-label={`Clear region ${formatClock(activeRegion.start_s)} to ${formatClock(activeRegion.end_s)}`}
-            title="Clear selected region"
+            aria-label={`${t.aaClearRegionPrefix} ${formatClock(activeRegion.start_s)} ${t.aaRangeTo} ${formatClock(activeRegion.end_s)}`}
+            title={t.aaClearRegionTitle}
             disabled={running || submitting}
             onClick={() => setSelectionRange(null)}
           >
@@ -1035,10 +1071,10 @@ export function AudioAssistant() {
         <div
           className="aa-region-pill aa-band-pill"
           role="group"
-          aria-label="Selected spectrogram frequency band"
+          aria-label={t.aaBandPillAria}
         >
           <span className="aa-region-label">
-            Band:{' '}
+            {t.aaBandLabel}:{' '}
             <span className="mono">
               {formatBandRange(activeSpectralBand.fLowHz, activeSpectralBand.fHighHz)} ·{' '}
               {formatClock(activeSpectralBand.startS)}–{formatClock(activeSpectralBand.endS)}
@@ -1047,8 +1083,8 @@ export function AudioAssistant() {
           <button
             type="button"
             className="aa-region-clear aa-band-clear"
-            aria-label={`Clear spectral band ${formatBandRange(activeSpectralBand.fLowHz, activeSpectralBand.fHighHz)} ${formatClock(activeSpectralBand.startS)} to ${formatClock(activeSpectralBand.endS)}`}
-            title="Clear selected frequency band"
+            aria-label={`${t.aaClearBandPrefix} ${formatBandRange(activeSpectralBand.fLowHz, activeSpectralBand.fHighHz)} ${formatClock(activeSpectralBand.startS)} ${t.aaRangeTo} ${formatClock(activeSpectralBand.endS)}`}
+            title={t.aaClearBandTitle}
             disabled={running || submitting}
             onClick={() => {
               setSpectralSelection(null);
@@ -1064,13 +1100,13 @@ export function AudioAssistant() {
         </div>
       )}
       <form onSubmit={(event) => void send(event)}>
-        <label className="sr-only" htmlFor="audio-assistant-message">Describe your audio edit</label>
+        <label className="sr-only" htmlFor="audio-assistant-message">{t.aaInputLabel}</label>
         <textarea
           id="audio-assistant-message"
           rows={2}
           maxLength={2000}
           value={draft}
-          placeholder="Ask anything: e.g. Remove echo, fix harsh S, HPF 90 Hz, master for Podcast…"
+          placeholder={t.aaInputPlaceholder}
           disabled={planning || running || submitting}
           onChange={(event) => {
             setDraft(event.target.value);
@@ -1092,10 +1128,10 @@ export function AudioAssistant() {
           }}
         />
         <div className="aa-compose-actions">
-          <span className="aa-privacy">Your audio stays on this device · Enter to send</span>
+          <span className="aa-privacy">{t.aaPrivacyNote}</span>
           {planning ? (
             <button className="aa-send" type="button" onClick={() => request.current?.abort()}>
-              Stop
+              {t.aaStopBtn}
             </button>
           ) : (
             <button
@@ -1103,28 +1139,28 @@ export function AudioAssistant() {
               type="submit"
               disabled={!draft.trim() || !engineReady || status?.available === false || running || submitting}
             >
-              {autoRun ? 'Run' : 'Make a plan'}
+              {autoRun ? t.aaRunBtn : t.aaMakePlanBtn}
             </button>
           )}
         </div>
       </form>
-      {planning && <p className="aa-hint" role="status">Working out your edit…</p>}
-      {status?.available === false && <p className="aa-hint">{status.reason || 'The local chat service needs to be set up.'}</p>}
+      {planning && <p className="aa-hint" role="status">{t.aaWorkingHint}</p>}
+      {status?.available === false && <p className="aa-hint">{status.reason || t.aaSetupRequiredHint}</p>}
       {status?.ollama_reachable && status.active_mode === 'deterministic_rules' && (
         <p className="aa-hint">
-          All studio commands work offline now. For open-ended free-form chat, pull a local Ollama model (e.g. <code>ollama pull qwen2.5:7b</code>).
+          {t.aaOllamaHintPrefix}<code>ollama pull qwen2.5:7b</code>).
         </p>
       )}
       {provider === 'rules' && !status?.ollama_reachable && (
-        <p className="aa-hint">Full studio commands are active offline. Add a local Ollama model for open-ended conversation.</p>
+        <p className="aa-hint">{t.aaRulesOnlyHint}</p>
       )}
       {error && <p className="aa-error" role="alert">{error}</p>}
       {plan && (
-        <div className="aa-plan" aria-label="Proposed audio edit">
-          <span className="caps">Your edit</span>
+        <div className="aa-plan" aria-label={t.aaProposedEditAria}>
+          <span className="caps">{t.aaYourEdit}</span>
           <p>{planHeadline(plan)}.</p>
           {planChips.length > 0 && (
-            <div className="aa-plan-chips" aria-label="Planned studio parameters">
+            <div className="aa-plan-chips" aria-label={t.aaPlannedParamsAria}>
               {planChips.map((chip) => (
                 <span className="aa-plan-chip mono" key={chip}>
                   {chip}
@@ -1134,30 +1170,30 @@ export function AudioAssistant() {
           )}
           {(hasReducedStrength || effectiveRange) && (
             <p className="aa-hint aa-plan-params">
-              {hasReducedStrength ? `Strength: ${Math.round((plan.strength ?? 1) * 100)}%` : ''}
+              {hasReducedStrength ? `${t.aaStrengthLabel}: ${Math.round((plan.strength ?? 1) * 100)}%` : ''}
               {hasReducedStrength && effectiveRange ? ' · ' : ''}
-              {effectiveRange ? `Range: ${formatClock(effectiveRange.start_s)}–${formatClock(effectiveRange.end_s)}` : ''}
+              {effectiveRange ? `${t.aaRangeLabel}: ${formatClock(effectiveRange.start_s)}–${formatClock(effectiveRange.end_s)}` : ''}
             </p>
           )}
           {isSeparation && (
             <label className="aa-quality">
-              Quality
+              {t.aaQualityLabel}
               <select
-                aria-label="Separation quality"
+                aria-label={t.aaQualityAria}
                 value={modelSize}
                 disabled={running || submitting}
                 onChange={(event) => setModelSize(event.target.value as 'small' | 'base' | 'large')}
               >
-                <option value="large">Best detail · larger model</option>
-                <option value="base">Balanced · medium model</option>
-                <option value="small">Faster · smaller model</option>
+                <option value="large">{t.aaQualityLarge}</option>
+                <option value="base">{t.aaQualityBase}</option>
+                <option value="small">{t.aaQualitySmall}</option>
               </select>
             </label>
           )}
-          {isSeparation && <p className="aa-hint">Separation is experimental. Listen to the result before exporting.</p>}
+          {isSeparation && <p className="aa-hint">{t.aaSepDisclosure}</p>}
           {isRestore && (
             <p className="aa-hint aa-restore-disclosure">
-              Guarded bandwidth restoration (experimental) — observed speech band stays locked; listen before exporting.
+              {t.aaRestoreDisclosure}
             </p>
           )}
           {blockReason && <p className="aa-hint" id="aa-apply-reason">{blockReason}</p>}
@@ -1168,9 +1204,9 @@ export function AudioAssistant() {
             aria-describedby={blockReason ? 'aa-apply-reason' : undefined}
             onClick={() => void apply()}
           >
-            {submitting ? 'Starting…' : 'Apply to recording'}
+            {submitting ? t.aaStartingBtn : t.aaApplyBtn}
           </button>
-          <p className="aa-hint">Listen with Original / Cleaned below, then save the result.</p>
+          <p className="aa-hint">{t.aaListenHint}</p>
         </div>
       )}
     </section>
