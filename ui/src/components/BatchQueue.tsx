@@ -13,6 +13,7 @@ import {
   retryBatchItem,
 } from '../state/actions';
 import type { DeliveryPresetId } from '../state/presets';
+import { useI18n, type TranslationCatalog } from '../state/i18n';
 import { useStore } from '../state/store';
 import type { BatchItem } from '../api/types';
 import {
@@ -25,14 +26,35 @@ import {
 } from './Icons';
 import { JobHistory } from './JobHistory';
 
-const DELIVERY_BADGE_LABEL: Record<DeliveryPresetId, string> = {
-  match_input: 'Match Input',
-  ebu_r128: 'EBU R128 (-23 LUFS)',
-  atsc_a85: 'ATSC A/85 (-24 LUFS)',
-  dialogue_gated: 'Dialogue (-27 LKFS)',
-  podcast: 'Podcast (-16 LUFS)',
-  streaming: 'Streaming (-14 LUFS)',
+const DELIVERY_BADGE_KEY: Record<DeliveryPresetId, keyof TranslationCatalog> = {
+  match_input: 'srDeliveryMatchLabel',
+  ebu_r128: 'bqDeliveryEbu',
+  atsc_a85: 'bqDeliveryAtsc',
+  dialogue_gated: 'bqDeliveryDialogue',
+  podcast: 'bqDeliveryPodcast',
+  streaming: 'bqDeliveryStreaming',
 };
+
+function batchStateLabel(state: string, t: TranslationCatalog): string {
+  switch (state) {
+    case 'queued':
+      return t.bqStateQueued;
+    case 'running':
+      return t.bqStateRunning;
+    case 'done':
+      return t.bqStateDone;
+    case 'failed':
+      return t.bqStateFailed;
+    case 'cancelled':
+      return t.bqStateCancelled;
+    case 'paused':
+      return t.bqStatePaused;
+    case 'interrupted':
+      return t.bqStateInterrupted;
+    default:
+      return state.toUpperCase();
+  }
+}
 
 /** Returns true when a batch item has failed, errored, or has reverted/flagged units. */
 export function isBatchItemFlagged(item: BatchItem): boolean {
@@ -62,16 +84,17 @@ function BatchItemRow({
   item: BatchItem;
   isInspecting: boolean;
 }) {
+  const { t } = useI18n();
   const name = baseName(item.input_path);
   const pct = Math.round(item.progress * 100);
   const statusText =
     item.state === 'failed'
-      ? (item.error?.message || item.message || 'Failed')
+      ? (item.error?.message || item.message || t.failed)
       : item.state === 'done'
-        ? 'Done'
+        ? t.done
         : item.state === 'cancelled'
-          ? 'Cancelled'
-          : `${item.stage || 'Processing'} · ${pct}%`;
+          ? t.cancelled
+          : `${item.stage || t.bqProcessing} · ${pct}%`;
 
   return (
     <div
@@ -88,8 +111,8 @@ function BatchItemRow({
             <span className="batch-item-name" title={item.input_path}>
               {name}
             </span>
-            {isInspecting && <span className="batch-inspect-badge">ON DECK</span>}
-            <span className={`batch-state-pill ${item.state}`}>{item.state.toUpperCase()}</span>
+            {isInspecting && <span className="batch-inspect-badge">{t.bqOnDeck}</span>}
+            <span className={`batch-state-pill ${item.state}`}>{batchStateLabel(item.state, t)}</span>
           </div>
           <div className="batch-item-sub-line">
             <span className="batch-item-status mono">{statusText}</span>
@@ -100,7 +123,7 @@ function BatchItemRow({
                 aria-valuenow={pct}
                 aria-valuemin={0}
                 aria-valuemax={100}
-                aria-label={`${item.seq}. ${name} progress: ${pct}%`}
+                aria-label={`${item.seq}. ${name} ${t.bqProgressWord}: ${pct}%`}
               >
                 <div className="batch-item-progress-fill" style={{ width: `${pct}%` }} />
               </div>
@@ -113,18 +136,18 @@ function BatchItemRow({
           type="button"
           className="batch-action-btn inspect-btn"
           onClick={() => void inspectBatchItem(item)}
-          title={`Inspect ${name} in transport decks without stopping queue`}
-          aria-label={`Inspect ${name} on deck`}
+          title={`${t.bqInspectTitlePrefix} ${name} ${t.bqInspectTitleSuffix}`}
+          aria-label={`${t.bqInspectBtn} ${name} ${t.bqInspectOnDeckSuffix}`}
         >
-          Inspect
+          {t.bqInspectBtn}
         </button>
         {(item.state === 'queued' || item.state === 'running') && (
           <button
             type="button"
             className="batch-action-btn cancel-btn"
             onClick={() => void cancelBatchItem(item.job_id)}
-            title={`Cancel ${name}`}
-            aria-label={`Cancel ${name}`}
+            title={`${t.cancelBtn} ${name}`}
+            aria-label={`${t.cancelBtn} ${name}`}
           >
             <IconCancel size={12} />
           </button>
@@ -134,8 +157,8 @@ function BatchItemRow({
             type="button"
             className="batch-action-btn retry-btn"
             onClick={() => void retryBatchItem(item.job_id)}
-            title={`Retry ${name}`}
-            aria-label={`Retry ${name}`}
+            title={`${t.bqRetryBtn} ${name}`}
+            aria-label={`${t.bqRetryBtn} ${name}`}
           >
             <IconRetry size={12} />
           </button>
@@ -146,6 +169,7 @@ function BatchItemRow({
 }
 
 export function BatchQueue() {
+  const { t, isRtl } = useI18n();
   const batch = useStore((s) => s.batch);
   const activeInspectJobId = useStore((s) => s.activeInspectJobId);
   const setBatch = useStore((s) => s.setBatch);
@@ -170,9 +194,9 @@ export function BatchQueue() {
             type="button"
             className="batch-btn subtle"
             onClick={() => setShowHistory(false)}
-            aria-label="Back to batch queue"
+            aria-label={t.bqBackToQueueAria}
           >
-            ← Back to Batch Queue ({batch.completed_items}/{batch.total_items})
+            {isRtl ? '→' : '←'} {t.bqBackToQueue} ({batch.completed_items}/{batch.total_items})
           </button>
         </div>
         <JobHistory />
@@ -186,35 +210,36 @@ export function BatchQueue() {
   const isRunning = batch.state === 'running' || batch.state === 'queued';
   const isPaused = batch.state === 'paused';
   const visibleJobs = flaggedOnly ? flaggedJobs : batch.jobs;
-  const deliveryLabel = DELIVERY_BADGE_LABEL[deliveryPreset] ?? deliveryPreset;
+  const deliveryKey = DELIVERY_BADGE_KEY[deliveryPreset];
+  const deliveryLabel = deliveryKey ? t[deliveryKey] : deliveryPreset;
 
   return (
-    <section className="panel batch-queue" aria-label="Batch Queue">
+    <section className="panel batch-queue" aria-label={t.bqTitle}>
       <div className="panel-head batch-head">
         <div className="batch-head-left">
           <h2 className="panel-title">
-            <span>Batch Queue</span>
-            <span className={`batch-state-tag ${batch.state}`}>{batch.state.toUpperCase()}</span>
+            <span>{t.bqTitle}</span>
+            <span className={`batch-state-tag ${batch.state}`}>{batchStateLabel(batch.state, t)}</span>
           </h2>
           <span className="batch-counts mono">
-            {batch.completed_items}/{batch.total_items} items ({pct}%)
+            {batch.completed_items}/{batch.total_items} {t.bqItemsWord} ({pct}%)
             {batch.failed_items > 0 && (
-              <span className="batch-failed-count"> · {batch.failed_items} failed</span>
+              <span className="batch-failed-count"> · {batch.failed_items} {t.bqFailedLower}</span>
             )}
             {batch.cancelled_items > 0 && (
-              <span className="batch-cancelled-count"> · {batch.cancelled_items} cancelled</span>
+              <span className="batch-cancelled-count"> · {batch.cancelled_items} {t.bqCancelledLower}</span>
             )}
           </span>
           <div className="batch-meta-bar">
             <span
               className="batch-delivery-badge"
-              title={`Active delivery target: ${deliveryLabel}`}
+              title={`${t.bqActiveDeliveryTitle} ${deliveryLabel}`}
             >
               {deliveryLabel}
             </span>
             <code
               className="batch-naming-badge"
-              title={`Batch output naming template: ${batchNamingTemplate}`}
+              title={`${t.bqNamingTemplateTitle} ${batchNamingTemplate}`}
             >
               {batchNamingTemplate}
             </code>
@@ -225,11 +250,11 @@ export function BatchQueue() {
             type="button"
             className={`batch-btn subtle batch-flag-toggle${flaggedOnly ? ' on' : ''}`}
             aria-pressed={flaggedOnly}
-            aria-label="Flagged only — filter flagged items"
-            title="Show only items with errors or reverted speech units"
+            aria-label={t.bqFlaggedOnlyAria}
+            title={t.bqFlaggedOnlyTitle}
             onClick={() => setFlaggedOnly((v) => !v)}
           >
-            <span>Flagged only</span>
+            <span>{t.bqFlaggedOnly}</span>
             {flaggedJobs.length > 0 ? (
               <span className="batch-flag-count mono">{flaggedJobs.length}</span>
             ) : null}
@@ -238,21 +263,21 @@ export function BatchQueue() {
             type="button"
             className="batch-btn subtle"
             onClick={() => setShowHistory(true)}
-            title="View single-job history runs"
-            aria-label="View history"
+            title={t.bqHistoryTitle}
+            aria-label={t.bqHistoryAria}
           >
-            <span>History</span>
+            <span>{t.bqHistoryBtn}</span>
           </button>
           {isRunning && (
             <button
               type="button"
               className="batch-btn"
               onClick={() => void pauseCurrentBatch()}
-              title="Pause remaining items in batch queue"
-              aria-label="Pause batch"
+              title={t.bqPauseTitle}
+              aria-label={t.bqPauseAria}
             >
               <IconPause size={12} />
-              <span>Pause</span>
+              <span>{t.pause}</span>
             </button>
           )}
           {isPaused && (
@@ -260,11 +285,11 @@ export function BatchQueue() {
               type="button"
               className="batch-btn"
               onClick={() => void resumeCurrentBatch()}
-              title="Resume paused batch queue"
-              aria-label="Resume batch"
+              title={t.bqResumeTitle}
+              aria-label={t.bqResumeAria}
             >
               <IconPlay size={12} />
-              <span>Resume</span>
+              <span>{t.bqResumeBtn}</span>
             </button>
           )}
           {!isTerminal && (
@@ -272,11 +297,11 @@ export function BatchQueue() {
               type="button"
               className="batch-btn danger"
               onClick={() => void cancelCurrentBatch()}
-              title="Cancel all remaining items in batch queue"
-              aria-label="Cancel batch"
+              title={t.bqCancelTitle}
+              aria-label={t.bqCancelAria}
             >
               <IconCancel size={12} />
-              <span>Cancel</span>
+              <span>{t.cancelBtn}</span>
             </button>
           )}
           {isTerminal && (
@@ -284,10 +309,10 @@ export function BatchQueue() {
               type="button"
               className="batch-btn subtle"
               onClick={() => setBatch(null)}
-              title="Dismiss batch queue view"
-              aria-label="Dismiss batch queue"
+              title={t.bqDismissTitle}
+              aria-label={t.bqDismissAria}
             >
-              <span>Dismiss</span>
+              <span>{t.bqDismissBtn}</span>
             </button>
           )}
         </div>
@@ -299,7 +324,7 @@ export function BatchQueue() {
         aria-valuenow={pct}
         aria-valuemin={0}
         aria-valuemax={100}
-        aria-label={`Batch progress ${pct}%`}
+        aria-label={`${t.bqBatchProgressAria} ${pct}%`}
       >
         <div className={`batch-progress-fill ${batch.state}`} style={{ width: `${pct}%` }} />
       </div>
@@ -307,10 +332,10 @@ export function BatchQueue() {
       <div className="batch-body">
         {flaggedOnly && visibleJobs.length === 0 ? (
           <p className="batch-empty-flagged" role="status">
-            No flagged items — all runs are clean so far.
+            {t.bqNoFlagged}
           </p>
         ) : (
-          <ul className="batch-list" aria-label={`Batch items (${visibleJobs.length})`}>
+          <ul className="batch-list" aria-label={`${t.bqItemsListAria} (${visibleJobs.length})`}>
             {visibleJobs.map((item) => (
               <li key={item.job_id}>
                 <BatchItemRow

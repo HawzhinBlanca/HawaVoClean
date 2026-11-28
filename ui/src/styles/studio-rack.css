@@ -3,6 +3,13 @@
  * 4px spacing rhythm, tabular numerals, and >=24x24px WCAG 2.2 AA hit targets.
  */
 
+/* Source strip inline button cluster (replaces inline flex style in SourceStrip.tsx) */
+.source-open-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
 /* ================================================================ STUDIO RACK */
 .studio-rack {
   display: flex;
@@ -241,6 +248,8 @@
   font-size: var(--fs-sm);
   font-weight: var(--fw-medium);
   color: var(--cyan-2);
+  direction: ltr;
+  unicode-bidi: isolate;
 }
 
 .sr-slider {
@@ -346,6 +355,8 @@
   font-family: var(--font-numeric);
   color: var(--fg-2);
   overflow-wrap: anywhere;
+  direction: ltr;
+  unicode-bidi: isolate;
 }
 
 /* ============================================================= TAKE SWITCHER */
@@ -394,7 +405,7 @@
   color: var(--fg-2);
   font-size: var(--fs-sm);
   font-weight: var(--fw-medium);
-  text-align: left;
+  text-align: start;
 }
 
 .ts-slot[data-active='true'][data-kind='original'] .ts-select-btn {
@@ -428,6 +439,8 @@
   border-radius: var(--r-xs);
   background: var(--display);
   color: var(--fg-2);
+  direction: ltr;
+  unicode-bidi: isolate;
 }
 
 .ts-metric[data-polarity='positive'] {
@@ -441,7 +454,7 @@
 .ts-actions {
   display: inline-flex;
   align-items: center;
-  border-left: 1px solid var(--hair);
+  border-inline-start: 1px solid var(--hair);
 }
 
 .ts-icon-btn {
@@ -545,6 +558,8 @@
   font-variant-numeric: tabular-nums;
   font-size: var(--fs-label);
   color: var(--cyan-2);
+  direction: ltr;
+  unicode-bidi: isolate;
 }
 
 .vp-collapse-btn {
@@ -603,7 +618,7 @@
 
 .vp-scrub {
   flex: 1 1 auto;
-  min-height: 24px;
+  min-height: 28px;
   accent-color: var(--cyan);
 }
 
@@ -631,5 +646,59 @@
   .sr-btn,
   .sr-pill {
     transition: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .studio-rack,
+  .sr-subpanel,
+  .sr-select,
+  .sr-btn,
+  .sr-pill,
+  .sr-text-input,
+  .sr-textarea,
+  .sr-hpf-row,
+  .take-switcher,
+  .ts-slot,
+  .ts-icon-btn,
+  .video-preview,
+  .video-preview-pill,
+  .vp-collapse-btn {
+    border: 1px solid ButtonText;
+    background: Canvas;
+    color: CanvasText;
+    box-shadow: none;
+  }
+
+  .sr-pill[aria-pressed='true'],
+  .ts-slot[data-active='true'],
+  .ts-icon-btn[aria-pressed='true'],
+  .sr-btn-primary {
+    border: 2px solid Highlight;
+    background: Highlight;
+    color: HighlightText;
+  }
+
+  .sr-led {
+    border: 1px solid ButtonText;
+    background: Canvas;
+    box-shadow: none;
+  }
+
+  .sr-pill[aria-pressed='true'] .sr-led {
+    border-color: HighlightText;
+    background: HighlightText;
+  }
+
+  .studio-rack button:focus-visible,
+  .studio-rack input:focus-visible,
+  .studio-rack select:focus-visible,
+  .studio-rack textarea:focus-visible,
+  .take-switcher button:focus-visible,
+  .video-preview button:focus-visible,
+  .video-preview input:focus-visible,
+  .video-preview-pill:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
   }
 }

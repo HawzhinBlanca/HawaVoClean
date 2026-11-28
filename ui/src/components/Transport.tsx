@@ -4,6 +4,7 @@ import { formatTime } from '../render/ticks';
 import { setAb, toggleLoudnessMatch, togglePlay } from '../state/actions';
 import { useI18n } from '../state/i18n';
 import { useStore, type AbMode } from '../state/store';
+import '../styles/meters-simple.css';
 import { IconPause, IconPlay, IconWarn } from './Icons';
 import { LiveMeter } from './LiveMeter';
 import { Segmented } from './Segmented';
@@ -84,9 +85,11 @@ export function Transport() {
       setAb('cleaned');
     }
   };
+
   // Key bindings live in one map (App.useKeyboardMap) so Space/A/B/D/L cannot be
   // claimed twice; this component only draws the transport.
   const mixPct = Math.round(wetDryMix * 100);
+  const offsetStr = `${gainOffsetDb >= 0 ? '+' : ''}${gainOffsetDb.toFixed(1)} dB`;
 
   return (
     <div className="transport">
@@ -95,20 +98,20 @@ export function Transport() {
         className={`playbtn${playing ? ' on' : ''}`}
         disabled={!hasAudio}
         onClick={togglePlay}
-        aria-label={playing ? 'Pause' : 'Play'}
-        title={playing ? 'Pause (space)' : 'Play (space)'}
+        aria-label={playing ? t.pause : t.play}
+        title={playing ? `${t.pause} (Space)` : `${t.play} (Space)`}
       >
         {playing ? <IconPause size={16} /> : <IconPlay size={16} />}
       </button>
       <Segmented<AbMode>
-        ariaLabel="A/B source"
+        ariaLabel={isCkb ? 'سەرچاوەی A/B' : 'A/B source'}
         className="ab"
         thumbClassName={abMode === 'cleaned' ? 'clean' : 'orig'}
         value={abMode}
         onChange={setAb}
         options={[
-          { value: 'original', label: isCkb ? 'سەرەکی' : 'Original', className: 'orig', disabled: !hasAudio },
-          { value: 'cleaned', label: isCkb ? 'پاککراوە' : 'Cleaned', className: 'clean', disabled: !masterServed },
+          { value: 'original', label: t.original, className: 'orig', disabled: !hasAudio },
+          { value: 'cleaned', label: t.cleaned, className: 'clean', disabled: !masterServed },
         ]}
       />
       <span className="timecode" dir="ltr">
@@ -116,37 +119,32 @@ export function Transport() {
         <span className="dim dur"> / {clock.d}</span>
       </span>
 
-      <div
-        className="transport-pro"
-        style={{
-          gridColumn: '1 / -1',
-          display: 'flex',
-          flexWrap: 'wrap',
-          alignItems: 'center',
-          gap: '6px',
-        }}
-      >
+      <div className="transport-pro">
         <button
           type="button"
           className={`btn-level-match${loudnessMatch && masterServed ? ' on' : ''}`}
           disabled={!hasAudio || !masterServed}
           onClick={toggleLoudnessMatch}
           aria-pressed={loudnessMatch}
-          aria-label="Level match A/B loudness"
+          aria-label={isCkb ? 'هاوتاکردنی بەرزی دەنگی A/B' : 'Level match A/B loudness'}
           title={
             hasAudio && masterServed
-              ? `Level match A/B: ${loudnessMatch ? 'ON' : 'OFF'} (${gainOffsetDb >= 0 ? '+' : ''}${gainOffsetDb.toFixed(1)} dB on Cleaned) — eliminates loudness bias`
-              : 'Level match requires both Original and Cleaned audio'
+              ? isCkb
+                ? `هاوتاکردنی بەرزی A/B: ${loudnessMatch ? 'چالاک' : 'ناچالاک'} (${offsetStr} لەسەر پاککراوە) — ڕێگری لە هەڵخەڵەتاندنی بەرزی دەکات`
+                : `Level match A/B: ${loudnessMatch ? 'ON' : 'OFF'} (${offsetStr} on Cleaned) — eliminates loudness bias`
+              : isCkb
+                ? 'هاوتاکردنی بەرزی پێویستی بە هەردوو دەنگی سەرەکی و پاککراوە هەیە'
+                : 'Level match requires both Original and Cleaned audio'
           }
-          style={{ minHeight: '28px', height: '28px', padding: '0 8px' }}
         >
           <span className="lm-label">{isCkb ? 'هاوتا' : 'Level Match'}</span>
           {masterServed && Number.isFinite(gainOffsetDb) && Math.abs(gainOffsetDb) > 0.05 ? (
             <span className="lm-badge mono" dir="ltr" aria-hidden="true">
-              {gainOffsetDb > 0 ? `+${gainOffsetDb.toFixed(1)}` : gainOffsetDb.toFixed(1)} dB
+              {offsetStr}
             </span>
           ) : null}
         </button>
+
         <button
           type="button"
           className="btn-level-match btn-hold-orig"
@@ -172,7 +170,6 @@ export function Transport() {
           onBlur={endHoldOrig}
           aria-label={t.holdForOriginal}
           title={t.holdForOriginalTitle}
-          style={{ minHeight: '28px', height: '28px', padding: '0 8px' }}
         >
           <span>{t.holdOrigShort}</span>
         </button>
@@ -183,9 +180,16 @@ export function Transport() {
           disabled={!hasAudio || !masterServed}
           onClick={() => getPlayer().toggleDeltaMode()}
           aria-pressed={deltaMode && masterServed}
-          aria-label="Removed — listen to removed audio only"
-          title="Listen to removed audio only (D)"
-          style={{ minHeight: '28px', height: '28px', padding: '0 8px' }}
+          aria-label={
+            isCkb
+              ? 'لابراو — تەنها گوێ لە دەنگە لابراوەکە بگرە'
+              : 'Removed — listen to removed audio only'
+          }
+          title={
+            isCkb
+              ? 'تەنها گوێ لە دەنگە لابراوەکە بگرە (D)'
+              : 'Listen to removed audio only (D)'
+          }
         >
           <span aria-hidden="true">Δ</span>
           <span>{isCkb ? 'لابراو' : 'Removed'}</span>
@@ -197,38 +201,15 @@ export function Transport() {
           disabled={!hasAudio}
           onClick={() => getPlayer().toggleLoop()}
           aria-pressed={loopEnabled}
-          aria-label="Loop selection or clip"
-          title="Loop selection or clip (L)"
-          style={{ minHeight: '28px', height: '28px', padding: '0 8px' }}
+          aria-label={isCkb ? 'دووبارەکردنەوەی بەش یان کلیپ' : 'Loop selection or clip'}
+          title={isCkb ? 'دووبارەکردنەوەی بەش یان کلیپ (L)' : 'Loop selection or clip (L)'}
         >
           <span>{isCkb ? 'دووبارە' : 'Loop'}</span>
         </button>
 
         {masterServed ? (
-          <div
-            className="transport-mix"
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '6px',
-              padding: '0 8px',
-              minHeight: '28px',
-              borderRadius: 'var(--r-sm, 4px)',
-              background: 'var(--panel-2, #1a1e24)',
-              border: '1px solid var(--hair, rgba(255, 255, 255, 0.07))',
-              fontSize: '11px',
-              color: 'var(--fg-3, #949daa)',
-            }}
-          >
-            <span
-              className="mix-label"
-              aria-hidden="true"
-              style={{
-                textTransform: 'uppercase',
-                letterSpacing: 'var(--ls-caps, 0.08em)',
-                fontWeight: 500,
-              }}
-            >
+          <div className="transport-mix">
+            <span className="mix-label" aria-hidden="true">
               {isCkb ? 'تێکەڵ' : 'Mix'}
             </span>
             <input
@@ -236,32 +217,19 @@ export function Transport() {
               className="mix-slider"
               min={0}
               max={100}
-              step={1}
+              step={5}
               value={mixPct}
               disabled={!hasAudio || !masterServed}
               onChange={(e) => getPlayer().setWetDryMix(Number(e.target.value) / 100)}
-              aria-label="Wet dry mix"
-              aria-valuetext={`${mixPct}% cleaned`}
-              title={`Wet/Dry mix: ${mixPct}% Cleaned / ${100 - mixPct}% Original`}
-              style={{
-                width: '74px',
-                height: '24px',
-                margin: 0,
-                accentColor: 'var(--cyan, #39d0ff)',
-                cursor: hasAudio && masterServed ? 'pointer' : 'not-allowed',
-              }}
+              aria-label={isCkb ? 'تێکەڵکردنی پاک و سەرەکی' : 'Wet dry mix'}
+              aria-valuetext={isCkb ? `${mixPct}% پاککراوە` : `${mixPct}% cleaned`}
+              title={
+                isCkb
+                  ? `تێکەڵکردن: ${mixPct}% پاککراوە / ${100 - mixPct}% سەرەکی`
+                  : `Wet/Dry mix: ${mixPct}% Cleaned / ${100 - mixPct}% Original`
+              }
             />
-            <span
-              className="mix-pct mono"
-              aria-hidden="true"
-              style={{
-                minWidth: '32px',
-                textAlign: 'right',
-                fontFamily: 'var(--font-mono, ui-monospace, monospace)',
-                fontVariantNumeric: 'tabular-nums',
-                color: 'var(--fg-2, #aab2bf)',
-              }}
-            >
+            <span className="mix-pct mono" dir="ltr" aria-hidden="true">
               {mixPct}%
             </span>
           </div>

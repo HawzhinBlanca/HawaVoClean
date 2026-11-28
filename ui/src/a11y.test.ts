@@ -1,13 +1,57 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import axe from 'axe-core';
+
+vi.mock('./render/WaveformHost', () => ({
+  WaveformHost: class {
+    refreshTheme() {}
+    setData() {}
+    clear() {}
+    setView() {}
+    setPlayhead() {}
+    setHover() {}
+    setHighlight() {}
+    setUnits() {}
+    setFocus() {}
+    requestStats() {}
+    get width() {
+      return 640;
+    }
+    dispose() {}
+  },
+}));
+
+vi.mock('./render/spectrum', () => ({
+  SPECTRUM_PLOT_INSETS: Object.freeze({ left: 33, right: 9, top: 11, bottom: 17 }),
+  SpectrumRenderer: class {
+    setCurve() {}
+    setFocus() {}
+    setLive() {}
+    setTiltDbPerOct() {}
+    setFrozen() {}
+    removedCoverage() {
+      return 0;
+    }
+    dispose() {}
+  },
+}));
+
 import type { AudioAnalysis, HawaVoCleanReport, UnitDecisionRecord } from './api/types';
+import { setLocale } from './state/i18n';
+import { DEFAULT_STUDIO_RACK_SETTINGS } from './state/presets';
 import { useStore } from './state/store';
 import { Header } from './components/Header';
 import { AudioAssistant } from './components/AudioAssistant';
+import { AudioStage } from './components/AudioStage';
 import { EngineBanner } from './components/EngineBanner';
+import { HistoryDrawer } from './components/HistoryDrawer';
+import { LiveMeter } from './components/LiveMeter';
+import { ModelManagerDrawer } from './components/ModelManagerDrawer';
+import { ProWorkspace } from './components/ProWorkspace';
 import { ProfileControl } from './components/ProfileControl';
+import { SimpleWorkspace } from './components/SimpleWorkspace';
+import { SlideOverDrawer } from './components/SlideOverDrawer';
 import { SmartExplanation } from './components/SmartExplanation';
 import { AdvancedControls } from './components/AdvancedControls';
 import { Transport } from './components/Transport';
@@ -20,6 +64,7 @@ import { VerdictStrip } from './components/VerdictStrip';
 import { UnitInspector } from './components/UnitInspector';
 import { TakeSwitcher } from './components/TakeSwitcher';
 import { VideoPreview } from './components/VideoPreview';
+import { RotaryKnob } from './components/controls/RotaryKnob';
 import { createUndoStack, shallowRecordEqual } from './state/undoStack';
 
 declare global {
@@ -33,6 +78,7 @@ let host: HTMLElement;
 let root: Root;
 
 beforeEach(() => {
+  setLocale('en');
   useStore.setState(pristine, true);
   host = document.createElement('div');
   document.body.appendChild(host);
@@ -44,6 +90,7 @@ afterEach(async () => {
     root.unmount();
   });
   host.remove();
+  setLocale('en');
 });
 
 async function runAxe(element: HTMLElement) {
@@ -553,5 +600,279 @@ describe('Accessibility & Axe-core Audit (D4.5)', () => {
     const { results, seriousOrCritical } = await runAxe(host);
     expect(seriousOrCritical).toEqual([]);
     expect(results.violations).toEqual([]);
+  });
+
+  it('SlideOverDrawer + HistoryDrawer traps keyboard focus, marks sibling .app inert, restores focus on Escape, and passes axe', async () => {
+    const rackStack = createUndoStack(DEFAULT_STUDIO_RACK_SETTINGS, {
+      equals: shallowRecordEqual,
+      initialMeta: { label: 'Initial rack settings', timestamp: 1000 },
+    }).push(
+      { ...DEFAULT_STUDIO_RACK_SETTINGS, hpfCutoffHz: 95 },
+      { label: 'HPF 95 Hz', timestamp: 2000 },
+    );
+    useStore.setState({ rackUndo: rackStack, rackSettings: rackStack.present });
+
+    let open = false;
+    const renderHarness = async () => {
+      await act(async () => {
+        root.render(
+          createElement(
+            'div',
+            null,
+            createElement(
+              'div',
+              { className: 'app' },
+              createElement(
+                'button',
+                {
+                  type: 'button',
+                  id: 'drawer-trigger',
+                  onClick: () => {
+                    open = true;
+                  },
+                },
+                'Open History',
+              ),
+              createElement('button', { type: 'button', id: 'bg-btn' }, 'Background Action'),
+            ),
+            createElement(
+              SlideOverDrawer,
+              {
+                open,
+                title: 'Edit History',
+                onClose: () => {
+                  open = false;
+                },
+              },
+              createElement(HistoryDrawer),
+            ),
+          ),
+        );
+      });
+    };
+
+    await renderHarness();
+    const trigger = host.querySelector<HTMLButtonElement>('#drawer-trigger')!;
+    const appShell = host.querySelector<HTMLElement>('.app')!;
+    trigger.focus();
+    expect(document.activeElement).toBe(trigger);
+
+    open = true;
+    await renderHarness();
+
+    const dialog = host.querySelector<HTMLElement>('.drawer-sheet[role="dialog"]')!;
+    expect(dialog).not.toBeNull();
+    expect(dialog.getAttribute('aria-modal')).toBe('true');
+    const labelledBy = dialog.getAttribute('aria-labelledby');
+    expect(labelledBy).toBeTruthy();
+    expect(document.getElementById(labelledBy!)?.textContent).toBe('Edit History');
+
+    // Sibling `.app` shell is marked inert while drawer is open
+    expect(appShell.hasAttribute('inert')).toBe(true);
+
+    // Focus moved into the dialog immediately on open
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    // Tab and Shift+Tab wrap strictly inside `.drawer-sheet` and never escape to `.app`
+    const focusables = Array.from(
+      dialog.querySelectorAll<HTMLElement>('button:not([disabled])'),
+    );
+    expect(focusables.length).toBeGreaterThanOrEqual(2);
+    const first = focusables[0]!;
+    const last = focusables[focusables.length - 1]!;
+
+    last.focus();
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement).toBe(first);
+
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+    expect(document.activeElement).toBe(last);
+
+    const { seriousOrCritical } = await runAxe(host);
+    expect(seriousOrCritical).toEqual([]);
+
+    // Escape closes drawer, removes inert, and restores exact caller focus
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(open).toBe(false);
+    await renderHarness();
+    expect(appShell.hasAttribute('inert')).toBe(false);
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it('ShortcutOverlay traps focus, restores caller focus on Escape, and passes axe in EN and Sorani ckb', async () => {
+    const renderOverlayHarness = async () => {
+      await act(async () => {
+        root.render(
+          createElement(
+            'div',
+            null,
+            createElement(
+              'div',
+              { className: 'app' },
+              createElement('button', { type: 'button', id: 'sc-trigger' }, 'Shortcuts'),
+            ),
+            createElement(ShortcutOverlay),
+          ),
+        );
+      });
+    };
+
+    await renderOverlayHarness();
+    const trigger = host.querySelector<HTMLButtonElement>('#sc-trigger')!;
+    trigger.focus();
+
+    await act(async () => {
+      setLocale('ckb');
+      useStore.setState({ shortcutsOpen: true });
+    });
+
+    const dialog = host.querySelector<HTMLElement>('.sc-panel[role="dialog"]')!;
+    expect(dialog).not.toBeNull();
+    expect(dialog.textContent).toContain('کورتەڕێکانی کیبۆرد');
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    expect(host.querySelector('.app')?.hasAttribute('inert')).toBe(true);
+
+    const { seriousOrCritical } = await runAxe(host);
+    expect(seriousOrCritical).toEqual([]);
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(useStore.getState().shortcutsOpen).toBe(false);
+    expect(host.querySelector('.app')?.hasAttribute('inert')).toBe(false);
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it('SimpleWorkspace passes axe-core in idle and loaded-clip states', async () => {
+    await act(async () => {
+      root.render(createElement(SimpleWorkspace));
+    });
+    let check = await runAxe(host);
+    expect(check.seriousOrCritical).toEqual([]);
+
+    await act(async () => {
+      useStore.setState({
+        engineStatus: 'ready',
+        source: { path: '/voice.wav', name: 'voice.wav', origin: 'file' },
+        original: fakeAnalysis({ path: '/voice.wav', has_video: false }),
+        cleanedPath: '/out/voice_clean.wav',
+        report: fakeReport(),
+      });
+    });
+    check = await runAxe(host);
+    expect(check.seriousOrCritical).toEqual([]);
+  });
+
+  it('ProWorkspace and AudioStage pass axe-core with spectral selection and open drawer', async () => {
+    useStore.setState({
+      engineStatus: 'ready',
+      source: { path: '/clip.wav', name: 'clip.wav', origin: 'file' },
+      original: fakeAnalysis({ path: '/clip.wav' }),
+      report: fakeReport(),
+      spectralSelection: { startS: 1, endS: 3, fLowHz: 220, fHighHz: 880 },
+    });
+
+    await act(async () => {
+      root.render(createElement(ProWorkspace));
+    });
+    let check = await runAxe(host);
+    expect(check.seriousOrCritical).toEqual([]);
+
+    await act(async () => {
+      root.render(createElement(AudioStage));
+    });
+    check = await runAxe(host);
+    expect(check.seriousOrCritical).toEqual([]);
+  });
+
+  it('RotaryKnob and LiveMeter pass axe-core across interactive and playback states', async () => {
+    await act(async () => {
+      root.render(
+        createElement(
+          'div',
+          null,
+          createElement(RotaryKnob, {
+            label: 'Clean Amount',
+            value: 75,
+            min: 10,
+            max: 100,
+            step: 5,
+            defaultValue: 75,
+            formatValue: (v) => `${v}%`,
+            onChange: () => undefined,
+          }),
+          createElement(LiveMeter, {
+            playing: false,
+            readLevels: () => ({
+              momentaryLufs: -18.5,
+              shortTermLufs: -19.2,
+              peakDbfs: -3.2,
+              truePeakHoldDbfs: -2.1,
+              nrDb: 7.4,
+              stereoCorrelation: 0.92,
+            }),
+          }),
+        ),
+      );
+    });
+    const { seriousOrCritical } = await runAxe(host);
+    expect(seriousOrCritical).toEqual([]);
+  });
+
+  it('ModelManagerDrawer inside SlideOverDrawer passes axe-core with models listed', async () => {
+    const getModels = vi.fn(async () => ({
+      models: [
+        {
+          model_id: 'dfn3',
+          display_name: 'DeepFilterNet3',
+          description: 'Low-latency speech denoiser.',
+          license: 'Apache-2.0',
+          used_by: ['studio'],
+          installed: true,
+          verified: true,
+          bundled: true,
+          downloadable: false,
+          size_bytes: 8_400_000,
+          approx_size_mb: 8,
+        },
+        {
+          model_id: 'mossformer2_se_48k',
+          display_name: 'MossFormer2 48k',
+          description: 'Studio Pro neural speech enhancement.',
+          license: 'Apache-2.0',
+          used_by: ['studio_pro'],
+          installed: false,
+          verified: false,
+          bundled: false,
+          downloadable: true,
+          size_bytes: 0,
+          approx_size_mb: 245,
+        },
+      ],
+    }));
+    useStore.setState({
+      engineStatus: 'ready',
+      client: { getModels } as unknown as NonNullable<ReturnType<typeof useStore.getState>['client']>,
+    });
+
+    await act(async () => {
+      root.render(
+        createElement(
+          SlideOverDrawer,
+          { open: true, title: 'Neural Models', onClose: () => undefined },
+          createElement(ModelManagerDrawer),
+        ),
+      );
+    });
+    const { seriousOrCritical } = await runAxe(host);
+    expect(seriousOrCritical).toEqual([]);
   });
 });

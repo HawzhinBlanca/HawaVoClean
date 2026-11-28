@@ -4,17 +4,15 @@
  * Features:
  *  - Genuine 2D STFT rendering via `StftCanvasRenderer` (WebGL2 texture upload
  *    with automatic lossless Canvas 2D `ImageData` fallback).
- *  - Supports server-provided 2D uint8 STFT tiles (`[nBins x widthCols]`),
- *    client-side radix-2 FFT STFT from PCM (`computeClientStft`), and
- *    analysis-backed 2D fallback (`synthesizeTileFromAnalysis`).
- *  - View mode switcher: Original / Cleaned / Removed (Δ).
- *  - Frequency scale switcher: Log / Mel / Linear (20 Hz – 24 kHz) with axis ticks.
- *  - Interactive 2D Time x Frequency box selection with Hz + timecode chip,
- *    Clear control, and `hawa:spectral-selection` CustomEvent dispatch.
+ *  - Zero-React-render pan/zoom: canvas repaint, selection overlay placement,
+ *    playhead sync, and debounced server tile refresh all run imperatively via
+ *    refs + `requestAnimationFrame` coalescing.
+ *  - Full English + Sorani Kurdish (`ckb`) localization via `useI18n()`.
  */
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -44,11 +42,12 @@ import { getPlayer } from '../audio/player';
 import { formatTime } from '../render/ticks';
 import { waveView } from '../render/viewWindow';
 import '../render/spectrogram.css';
+import '../styles/spectrum-pro.css';
 import { applySpectralBoxRepair, seekTo } from '../state/actions';
+import { useI18n } from '../state/i18n';
 import { jobInFlight, useStore } from '../state/store';
 
 const SPEC_HEIGHT = 160;
-const REDRAW_DEBOUNCE_MS = 40;
 const SERVER_FETCH_DEBOUNCE_MS = 120;
 const SERVER_TILE_CACHE_MAX = 16;
 const MIN_DRAG_PX = 4;
@@ -106,12 +105,6 @@ function formatTimecodeShort(seconds: number): string {
   return `${formatTime(whole, false)}.${String(hundredths).padStart(2, '0')}`;
 }
 
-function modeLabel(mode: SpectrogramViewMode): string {
-  if (mode === 'cleaned') return 'Cleaned';
-  if (mode === 'delta') return 'Removed (Δ)';
-  return 'Original';
-}
-
 export function SpectrogramDisplay({
   originalTile = null,
   cleanedTile = null,
@@ -121,17 +114,22 @@ export function SpectrogramDisplay({
   embedded = false,
   onRequestHide,
 }: SpectrogramDisplayProps) {
+  const { t, locale } = useI18n();
+  const isCkb = locale === 'ckb';
+
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const playheadRef = useRef<HTMLDivElement | null>(null);
+  const selectionBoxRef = useRef<HTMLDivElement | null>(null);
   const rendererRef = useRef<StftCanvasRenderer | null>(null);
-  const redrawTimer = useRef<number | null>(null);
+  const viewRafRef = useRef<number | null>(null);
   const fetchTimerRef = useRef<number | null>(null);
   const fetchAbortRef = useRef<AbortController | null>(null);
   const lastFetchKeyRef = useRef('');
   const tileCacheRef = useRef<Map<string, StftTile>>(new Map());
   const lastRenderKey = useRef('');
   const mountedRef = useRef(true);
+  const dragRectRef = useRef<DragRect | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -162,15 +160,26 @@ export function SpectrogramDisplay({
   const [viewMode, setViewMode] = useState<SpectrogramViewMode>(abMode);
   const [scale, setScale] = useState<FrequencyScale>('log');
   const [selection, setSelection] = useState<SpectralSelection | null>(null);
-  const [dragRect, setDragRect] = useState<DragRect | null>(null);
+  const [isDraggingBox, setIsDraggingBox] = useState(false);
   const [repairing, setRepairing] = useState(false);
   const [serverTile, setServerTile] = useState<{ key: string; tile: StftTile } | null>(null);
-  const [viewTick, setViewTick] = useState(0);
 
   const hasData = original !== null;
   const hasCleaned = cleaned !== null || cleanedTile !== null || cleanedPcm !== null;
   const canRepair =
     engineStatus === 'ready' && Boolean(client) && !running && !analyzing && !repairing;
+
+  const localizedModeLabel = (mode: SpectrogramViewMode): string => {
+    if (mode === 'cleaned') return t.cleaned;
+    if (mode === 'delta') return isCkb ? 'لابراو (Δ)' : 'Removed (Δ)';
+    return t.original;
+  };
+
+  const localizedScaleLabel = (sc: FrequencyScale): string => {
+    if (sc === 'log') return isCkb ? 'لۆگاریسمی' : 'Log';
+    if (sc === 'mel') return isCkb ? 'مێل' : 'Mel';
+    return isCkb ? 'هێڵی' : 'Linear';
+  };
 
   // Sync spectrogram view mode with global A/B deck changes.
   useEffect(() => {
@@ -194,8 +203,9 @@ export function SpectrogramDisplay({
   useEffect(() => {
     if (prevSourcePathRef.current === sourcePath) return;
     prevSourcePathRef.current = sourcePath;
+    dragRectRef.current = null;
+    setIsDraggingBox(false);
     setSelection(null);
-    setDragRect(null);
     setSpectralSelection(null);
     setServerTile(null);
     lastFetchKeyRef.current = '';
@@ -214,33 +224,44 @@ export function SpectrogramDisplay({
     return () => window.removeEventListener(SPECTRAL_SELECTION_EVENT, onSpectralEvent);
   }, [setSpectralSelection]);
 
-  // Sync local selection if cleared from store (e.g. AudioAssistant chip dismiss).
+  // Sync local selection whenever store spectralSelection changes (e.g. AudioStage numeric range or dismiss).
   useEffect(() => {
-    if (storeSpectralSelection === null && selection !== null) {
-      setSelection(null);
-    }
-  }, [storeSpectralSelection, selection]);
+    setSelection((prev) => {
+      if (prev === storeSpectralSelection) return prev;
+      if (
+        prev &&
+        storeSpectralSelection &&
+        prev.startS === storeSpectralSelection.startS &&
+        prev.endS === storeSpectralSelection.endS &&
+        prev.fLowHz === storeSpectralSelection.fLowHz &&
+        prev.fHighHz === storeSpectralSelection.fHighHz
+      ) {
+        return prev;
+      }
+      return storeSpectralSelection;
+    });
+  }, [storeSpectralSelection]);
 
   const effectiveMode: SpectrogramViewMode =
     viewMode === 'original' || !hasCleaned ? 'original' : viewMode;
 
-  // Fetch real 2D STFT / Delta tiles from POST /api/v1/spectrogram when visible & ready
-  // (debounced + abortable + cached), seamlessly falling back to client STFT/analysis.
-  useEffect(() => {
-    const abortPendingFetch = (): void => {
-      if (fetchTimerRef.current !== null) {
-        window.clearTimeout(fetchTimerRef.current);
-        fetchTimerRef.current = null;
+  const abortPendingFetch = useCallback((): void => {
+    if (fetchTimerRef.current !== null) {
+      window.clearTimeout(fetchTimerRef.current);
+      fetchTimerRef.current = null;
+    }
+    if (fetchAbortRef.current) {
+      fetchAbortRef.current.abort();
+      fetchAbortRef.current = null;
+      if (lastFetchKeyRef.current && !tileCacheRef.current.has(lastFetchKeyRef.current)) {
+        lastFetchKeyRef.current = '';
       }
-      if (fetchAbortRef.current) {
-        fetchAbortRef.current.abort();
-        fetchAbortRef.current = null;
-        if (lastFetchKeyRef.current && !tileCacheRef.current.has(lastFetchKeyRef.current)) {
-          lastFetchKeyRef.current = '';
-        }
-      }
-    };
+    }
+  }, []);
 
+  // Imperative debounced server tile fetcher — invoked both on dependency changes AND on
+  // waveView pan/zoom without ever triggering React re-renders during the gesture.
+  const scheduleServerTileFetch = useCallback((): void => {
     abortPendingFetch();
 
     if (!visible || engineStatus !== 'ready' || !client || typeof client.fetchSpectrogramTile !== 'function') {
@@ -327,9 +348,8 @@ export function SpectrogramDisplay({
           }
         });
     }, SERVER_FETCH_DEBOUNCE_MS);
-
-    return abortPendingFetch;
   }, [
+    abortPendingFetch,
     visible,
     engineStatus,
     client,
@@ -339,8 +359,15 @@ export function SpectrogramDisplay({
     effectiveMode,
     originalTile,
     cleanedTile,
-    viewTick,
   ]);
+
+  const scheduleServerTileFetchRef = useRef<() => void>(scheduleServerTileFetch);
+  scheduleServerTileFetchRef.current = scheduleServerTileFetch;
+
+  useEffect(() => {
+    scheduleServerTileFetch();
+    return abortPendingFetch;
+  }, [scheduleServerTileFetch, abortPendingFetch]);
 
   const sampleRate = original?.sample_rate ?? cleaned?.sample_rate ?? 48000;
   const maxFreqHz = Math.min(MAX_FREQ_HZ, Math.max(MIN_FREQ_HZ + 1, sampleRate / 2));
@@ -424,6 +451,55 @@ export function SpectrogramDisplay({
     return { start, end: start + Math.max(0, dur) };
   }, [activeTile, original]);
 
+  // Imperatively position the 2D selection overlay box via ref (zero React renders during pan/zoom/drag).
+  const syncSelectionBox = useCallback((): void => {
+    const boxEl = selectionBoxRef.current;
+    if (!boxEl) return;
+    const drag = dragRectRef.current;
+    if (drag) {
+      const left = Math.min(drag.x0, drag.x1) * 100;
+      const width = Math.abs(drag.x1 - drag.x0) * 100;
+      const top = Math.min(drag.y0, drag.y1) * 100;
+      const height = Math.abs(drag.y1 - drag.y0) * 100;
+      boxEl.style.display = '';
+      boxEl.style.left = `${left}%`;
+      boxEl.style.width = `${width}%`;
+      boxEl.style.top = `${top}%`;
+      boxEl.style.height = `${height}%`;
+      return;
+    }
+    if (!selection) {
+      boxEl.style.display = 'none';
+      return;
+    }
+    const v = getEffectiveView();
+    const span = v.end - v.start;
+    if (!(span > 0)) {
+      boxEl.style.display = 'none';
+      return;
+    }
+    const x0 = clamp01((selection.startS - v.start) / span);
+    const x1 = clamp01((selection.endS - v.start) / span);
+    if (x1 <= x0) {
+      boxEl.style.display = 'none';
+      return;
+    }
+    const yTop = freqToNormY(selection.fHighHz, scale, MIN_FREQ_HZ, maxFreqHz);
+    const yBot = freqToNormY(selection.fLowHz, scale, MIN_FREQ_HZ, maxFreqHz);
+    boxEl.style.display = '';
+    boxEl.style.left = `${x0 * 100}%`;
+    boxEl.style.width = `${(x1 - x0) * 100}%`;
+    boxEl.style.top = `${Math.min(yTop, yBot) * 100}%`;
+    boxEl.style.height = `${Math.max(1, Math.abs(yBot - yTop) * 100)}%`;
+  }, [selection, getEffectiveView, scale, maxFreqHz]);
+
+  const syncSelectionBoxRef = useRef<() => void>(syncSelectionBox);
+  syncSelectionBoxRef.current = syncSelectionBox;
+
+  useLayoutEffect(() => {
+    syncSelectionBox();
+  }, [syncSelectionBox, isDraggingBox, visible]);
+
   const emitSelection = useCallback(
     (next: SpectralSelection | null) => {
       setSelection(next);
@@ -474,24 +550,55 @@ export function SpectrogramDisplay({
   const redrawRef = useRef<() => void>(() => {});
   redrawRef.current = redraw;
 
-  const scheduleRedraw = useCallback(() => {
-    if (redrawTimer.current !== null) window.clearTimeout(redrawTimer.current);
-    redrawTimer.current = window.setTimeout(() => {
-      redrawTimer.current = null;
+  const paintPlayhead = useCallback(
+    (tSec: number): void => {
+      const el = playheadRef.current;
+      if (!el) return;
+      const v = getEffectiveView();
+      const span = v.end - v.start;
+      if (!(span > 0) || tSec < v.start || tSec > v.end) {
+        el.style.display = 'none';
+        return;
+      }
+      const pct = ((tSec - v.start) / span) * 100;
+      el.style.display = '';
+      el.style.left = `${pct.toFixed(3)}%`;
+    },
+    [getEffectiveView],
+  );
+
+  const paintPlayheadRef = useRef<(tSec: number) => void>(paintPlayhead);
+  paintPlayheadRef.current = paintPlayhead;
+  const lastPlayheadTimeRef = useRef<number>(getPlayer().time);
+
+  // Coalesce high-frequency pan/zoom/resize bursts onto a single requestAnimationFrame
+  // with ZERO React state updates.
+  const scheduleFrameSync = useCallback(() => {
+    if (viewRafRef.current !== null) return;
+    const run = (): void => {
+      viewRafRef.current = null;
       if (!mountedRef.current) return;
       redrawRef.current();
-    }, REDRAW_DEBOUNCE_MS);
+      syncSelectionBoxRef.current();
+      paintPlayheadRef.current(lastPlayheadTimeRef.current);
+    };
+    if (typeof requestAnimationFrame === 'function') {
+      viewRafRef.current = requestAnimationFrame(run);
+    } else {
+      run();
+    }
   }, []);
 
-  const scheduleRedrawRef = useRef<() => void>(scheduleRedraw);
-  scheduleRedrawRef.current = scheduleRedraw;
+  const scheduleFrameSyncRef = useRef<() => void>(scheduleFrameSync);
+  scheduleFrameSyncRef.current = scheduleFrameSync;
 
   // Mount/unmount StftCanvasRenderer ONLY when the spectrogram canvas mounts/unmounts
   // (visible or hasData toggling) so tile arrivals and scale/mode changes never tear
   // down the WebGL2 context, while loading a new clip cleanly rebinds the fresh canvas.
   useEffect(() => {
     if (!visible || !hasData) {
-      setDragRect(null);
+      dragRectRef.current = null;
+      setIsDraggingBox(false);
       rendererRef.current?.dispose();
       rendererRef.current = null;
       lastRenderKey.current = '';
@@ -503,10 +610,15 @@ export function SpectrogramDisplay({
     rendererRef.current = renderer;
     lastRenderKey.current = '';
 
-    const unsub = waveView.subscribe(() => {
+    const unsubView = waveView.subscribe(() => {
       if (!mountedRef.current) return;
-      setViewTick((n) => n + 1);
-      scheduleRedrawRef.current();
+      scheduleFrameSyncRef.current();
+      scheduleServerTileFetchRef.current();
+    });
+
+    const unsubPlayer = getPlayer().subscribe((snap) => {
+      lastPlayheadTimeRef.current = snap.time;
+      paintPlayheadRef.current(snap.time);
     });
 
     let ro: ResizeObserver | null = null;
@@ -517,57 +629,35 @@ export function SpectrogramDisplay({
         const rect = entry.contentRect;
         if (!(rect.width > 0) || !(rect.height > 0)) return;
         lastRenderKey.current = '';
-        scheduleRedrawRef.current();
+        scheduleFrameSyncRef.current();
       });
       ro.observe(stageRef.current);
     }
 
+    lastPlayheadTimeRef.current = getPlayer().time;
     redrawRef.current();
+    syncSelectionBoxRef.current();
+    paintPlayheadRef.current(lastPlayheadTimeRef.current);
 
     return () => {
       ro?.disconnect();
-      unsub();
-      if (redrawTimer.current !== null) {
-        window.clearTimeout(redrawTimer.current);
-        redrawTimer.current = null;
+      unsubView();
+      unsubPlayer();
+      if (viewRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(viewRafRef.current);
+        viewRafRef.current = null;
       }
       renderer.dispose();
       rendererRef.current = null;
     };
   }, [visible, hasData]);
 
-  // Live playhead tracking via direct DOM ref updates (zero React re-renders per frame).
-  useEffect(() => {
-    if (!visible || !hasData) return;
-    let lastTime = getPlayer().time;
-    const paintPlayhead = (t: number): void => {
-      lastTime = t;
-      const el = playheadRef.current;
-      if (!el) return;
-      const v = getEffectiveView();
-      const span = v.end - v.start;
-      if (!(span > 0) || t < v.start || t > v.end) {
-        el.style.display = 'none';
-        return;
-      }
-      const pct = ((t - v.start) / span) * 100;
-      el.style.display = '';
-      el.style.left = `${pct.toFixed(3)}%`;
-    };
-    const unsubPlayer = getPlayer().subscribe((snap) => paintPlayhead(snap.time));
-    const unsubView = waveView.subscribe(() => paintPlayhead(lastTime));
-    paintPlayhead(lastTime);
-    return () => {
-      unsubPlayer();
-      unsubView();
-    };
-  }, [visible, hasData, getEffectiveView]);
-
   // Redraw when active tile, view mode, or frequency scale changes.
   useEffect(() => {
     if (!visible) return;
     lastRenderKey.current = '';
     redrawRef.current();
+    syncSelectionBoxRef.current();
   }, [visible, activeTile, effectiveMode, scale]);
 
   // ── 2D Time x Frequency Box Selection pointer handlers ────────────────────
@@ -610,7 +700,7 @@ export function SpectrogramDisplay({
         // Synthetic pointer events in tests may not have an active pointer id.
       }
     }
-    setDragRect({
+    dragRectRef.current = {
       pointerId: e.pointerId,
       x0: x,
       y0: y,
@@ -618,36 +708,42 @@ export function SpectrogramDisplay({
       y1: y,
       startPxX: e.clientX,
       startPxY: e.clientY,
-    });
+    };
+    setIsDraggingBox(true);
   };
 
   const handlePointerMove = (e: ReactPointerEvent<HTMLDivElement>): void => {
-    if (!dragRect || dragRect.pointerId !== e.pointerId) return;
+    const drag = dragRectRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
     const box = getStageBox();
     if (!(box.width > 0) || !(box.height > 0)) return;
-    const x = clamp01((e.clientX - box.left) / box.width);
-    const y = clamp01((e.clientY - box.top) / box.height);
-    setDragRect((prev) => (prev && prev.pointerId === e.pointerId ? { ...prev, x1: x, y1: y } : prev));
+    drag.x1 = clamp01((e.clientX - box.left) / box.width);
+    drag.y1 = clamp01((e.clientY - box.top) / box.height);
+    syncSelectionBox();
   };
 
   const handlePointerCancel = (e: ReactPointerEvent<HTMLDivElement>): void => {
     releaseCaptureSafe(e.currentTarget, e.pointerId);
-    setDragRect((prev) => (prev && prev.pointerId === e.pointerId ? null : prev));
+    if (dragRectRef.current && dragRectRef.current.pointerId === e.pointerId) {
+      dragRectRef.current = null;
+      setIsDraggingBox(false);
+    }
   };
 
   const commitDrag = (e: ReactPointerEvent<HTMLDivElement>): void => {
-    if (!dragRect || dragRect.pointerId !== e.pointerId) return;
+    const drag = dragRectRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
     releaseCaptureSafe(e.currentTarget, e.pointerId);
     const box = getStageBox();
+    dragRectRef.current = null;
+    setIsDraggingBox(false);
     if (!(box.width > 0) || !(box.height > 0)) {
-      setDragRect(null);
       return;
     }
     const x1 = clamp01((e.clientX - box.left) / box.width);
     const y1 = clamp01((e.clientY - box.top) / box.height);
-    const dxPx = Math.abs(e.clientX - dragRect.startPxX);
-    const dyPx = Math.abs(e.clientY - dragRect.startPxY);
-    setDragRect(null);
+    const dxPx = Math.abs(e.clientX - drag.startPxX);
+    const dyPx = Math.abs(e.clientY - drag.startPxY);
 
     const v = getEffectiveView();
     const span = v.end - v.start;
@@ -660,10 +756,10 @@ export function SpectrogramDisplay({
       return;
     }
 
-    const xLo = Math.min(1 - 0.002, Math.min(dragRect.x0, x1));
-    const xHi = Math.min(1, Math.max(Math.max(dragRect.x0, x1), xLo + 0.002));
-    const yTop = Math.min(1 - 0.005, Math.min(dragRect.y0, y1));
-    const yBot = Math.min(1, Math.max(Math.max(dragRect.y0, y1), yTop + 0.005));
+    const xLo = Math.min(1 - 0.002, Math.min(drag.x0, x1));
+    const xHi = Math.min(1, Math.max(Math.max(drag.x0, x1), xLo + 0.002));
+    const yTop = Math.min(1 - 0.005, Math.min(drag.y0, y1));
+    const yBot = Math.min(1, Math.max(Math.max(drag.y0, y1), yTop + 0.005));
 
     const startS = Math.max(v.start, Math.min(v.end, v.start + xLo * span));
     const endS = Math.max(v.start, Math.min(v.end, v.start + xHi * span));
@@ -689,59 +785,38 @@ export function SpectrogramDisplay({
     }
   };
 
-  // Compute selection overlay CSS box (live drag preview takes precedence over committed box).
-  const overlayStyle = useMemo(() => {
-    if (dragRect) {
-      const left = Math.min(dragRect.x0, dragRect.x1) * 100;
-      const width = Math.abs(dragRect.x1 - dragRect.x0) * 100;
-      const top = Math.min(dragRect.y0, dragRect.y1) * 100;
-      const height = Math.abs(dragRect.y1 - dragRect.y0) * 100;
-      return {
-        left: `${left}%`,
-        width: `${width}%`,
-        top: `${top}%`,
-        height: `${height}%`,
-      };
-    }
-    if (!selection) return null;
-    const v = getEffectiveView();
-    const span = v.end - v.start;
-    if (!(span > 0)) return null;
-    const x0 = clamp01((selection.startS - v.start) / span);
-    const x1 = clamp01((selection.endS - v.start) / span);
-    if (x1 <= x0) return null;
-    const yTop = freqToNormY(selection.fHighHz, scale, MIN_FREQ_HZ, maxFreqHz);
-    const yBot = freqToNormY(selection.fLowHz, scale, MIN_FREQ_HZ, maxFreqHz);
-    return {
-      left: `${x0 * 100}%`,
-      width: `${(x1 - x0) * 100}%`,
-      top: `${Math.min(yTop, yBot) * 100}%`,
-      height: `${Math.max(1, Math.abs(yBot - yTop) * 100)}%`,
-    };
-  }, [dragRect, selection, getEffectiveView, scale, maxFreqHz]);
-
   if (!hasData) return null;
 
   const dbFloor = activeTile?.dbFloor ?? DEFAULT_DB_FLOOR;
   const dbCeil = activeTile?.dbCeil ?? DEFAULT_DB_CEIL;
+  const activeModeText = localizedModeLabel(effectiveMode);
+  const activeScaleText = localizedScaleLabel(scale);
+  const showSelectionOverlay = isDraggingBox || selection !== null;
 
   return (
-    <section className={`panel spectrogram-panel${embedded ? ' embedded' : ''}`} aria-label="STFT Spectrogram">
+    <section
+      className={`panel spectrogram-panel${embedded ? ' embedded' : ' standalone'}`}
+      aria-label={isCkb ? 'سپێکترۆگرامی STFT' : 'STFT Spectrogram'}
+    >
       <div className="panel-head">
         <h2 className="panel-title">
-          <span>Spectrogram</span>
-          <span className="sub">· {modeLabel(effectiveMode)}</span>
+          <span>{t.spectrogramLabel}</span>
+          <span className="sub">· {activeModeText}</span>
         </h2>
 
         <div className="spectrogram-controls">
-          <div className="spectrogram-seg" role="group" aria-label="Spectrogram view mode">
+          <div
+            className="spectrogram-seg"
+            role="group"
+            aria-label={isCkb ? 'دۆخی پیشاندانی سپێکترۆگرام' : 'Spectrogram view mode'}
+          >
             <button
               type="button"
               className={`spectrogram-seg-btn orig${effectiveMode === 'original' ? ' on' : ''}`}
               aria-pressed={effectiveMode === 'original'}
               onClick={() => setViewMode('original')}
             >
-              Original
+              {t.original}
             </button>
             <button
               type="button"
@@ -750,7 +825,7 @@ export function SpectrogramDisplay({
               disabled={!hasCleaned}
               onClick={() => setViewMode('cleaned')}
             >
-              Cleaned
+              {t.cleaned}
             </button>
             <button
               type="button"
@@ -758,13 +833,21 @@ export function SpectrogramDisplay({
               aria-pressed={effectiveMode === 'delta'}
               disabled={!hasCleaned}
               onClick={() => setViewMode('delta')}
-              title="Spectral difference: Original minus Cleaned"
+              title={
+                isCkb
+                  ? 'جیاوازی شەبەنگ: سەرەکی کەم پاککراوە'
+                  : 'Spectral difference: Original minus Cleaned'
+              }
             >
-              Removed (Δ)
+              {isCkb ? 'لابراو (Δ)' : 'Removed (Δ)'}
             </button>
           </div>
 
-          <div className="spectrogram-seg" role="group" aria-label="Frequency scale">
+          <div
+            className="spectrogram-seg"
+            role="group"
+            aria-label={isCkb ? 'پێوەری فریکوێنسی' : 'Frequency scale'}
+          >
             {(['log', 'mel', 'linear'] as const).map((sc) => (
               <button
                 key={sc}
@@ -773,7 +856,7 @@ export function SpectrogramDisplay({
                 aria-pressed={scale === sc}
                 onClick={() => setScale(sc)}
               >
-                {sc === 'log' ? 'Log' : sc === 'mel' ? 'Mel' : 'Linear'}
+                {localizedScaleLabel(sc)}
               </button>
             ))}
           </div>
@@ -789,19 +872,24 @@ export function SpectrogramDisplay({
                 setLocalVisible((v) => !v);
               }
             }}
-            title={visible ? 'Hide STFT spectrogram' : 'Show STFT spectrogram'}
+            title={
+              isCkb
+                ? visible
+                  ? 'شاردنەوەی سپێکترۆگرامی STFT'
+                  : 'پیشاندانی سپێکترۆگرامی STFT'
+                : visible
+                  ? 'Hide STFT spectrogram'
+                  : 'Show STFT spectrogram'
+            }
           >
-            {visible ? 'HIDE' : 'SHOW'}
+            {visible ? (isCkb ? 'شاردنەوە' : 'HIDE') : isCkb ? 'پیشاندان' : 'SHOW'}
           </button>
         </div>
       </div>
 
       {visible && (
         <div className="spectrogram-body">
-          <div
-            className="spectrogram-plot-wrap"
-            style={embedded ? undefined : { height: `${SPEC_HEIGHT}px` }}
-          >
+          <div className={`spectrogram-plot-wrap${embedded ? '' : ' standalone'}`}>
             <div className="spectrogram-axis" aria-hidden="true">
               {ticks.map((tick) => (
                 <span
@@ -819,7 +907,11 @@ export function SpectrogramDisplay({
               className="spectrogram-stage"
               tabIndex={0}
               role="region"
-              aria-label={`Interactive 2D ${scale} spectrogram of ${modeLabel(effectiveMode)} signal. Click to seek, drag to select a time and frequency region, press Escape to clear.`}
+              aria-label={
+                isCkb
+                  ? `سپێکترۆگرامی ٢ڕەهەندی ${activeScaleText} بۆ سیگناڵی ${activeModeText}. کرتە بکە بۆ گەڕان، ڕابکێشە بۆ هەڵبژاردنی کات و فریکوێنسی، Escape بۆ سڕینەوە.`
+                  : `Interactive 2D ${scale} spectrogram of ${activeModeText} signal. Click to seek, drag to select a time and frequency region, press Escape to clear.`
+              }
               onPointerDown={handlePointerDown}
               onPointerMove={handlePointerMove}
               onPointerUp={commitDrag}
@@ -830,8 +922,11 @@ export function SpectrogramDisplay({
                 ref={canvasRef}
                 className="spectrogram-canvas"
                 role="img"
-                aria-label={`2D STFT spectrogram of ${modeLabel(effectiveMode)} signal (${scale} scale)`}
-                style={embedded ? { width: '100%', height: '100%' } : { width: '100%', height: `${SPEC_HEIGHT}px` }}
+                aria-label={
+                  isCkb
+                    ? `سپێکترۆگرامی STFT ٢ڕەهەندی سیگناڵی ${activeModeText} (پێوەری ${activeScaleText})`
+                    : `2D STFT spectrogram of ${activeModeText} signal (${scale} scale)`
+                }
               />
               {ticks.map((tick) => (
                 <div
@@ -847,18 +942,18 @@ export function SpectrogramDisplay({
                 aria-hidden="true"
                 style={{ display: 'none' }}
               />
-              {overlayStyle && (
+              {showSelectionOverlay && (
                 <div
+                  ref={selectionBoxRef}
                   className="spectrogram-selection-box"
                   aria-hidden="true"
-                  style={overlayStyle}
                 />
               )}
             </div>
           </div>
 
           <div className="spectrogram-footer">
-            <div className="spectrogram-legend" aria-hidden="true">
+            <div className="spectrogram-legend" aria-hidden="true" dir="ltr">
               <span className="lo">{dbFloor} dB</span>
               <div className={`spectrogram-gradient${effectiveMode === 'delta' ? ' delta' : ''}`} />
               <span className="hi">{dbCeil} dB</span>
@@ -866,7 +961,7 @@ export function SpectrogramDisplay({
 
             {!embedded && selection && (
               <div className="spectrogram-selection-chip" role="status" aria-live="polite">
-                <span>
+                <span dir="ltr">
                   {formatTimecodeShort(selection.startS)} – {formatTimecodeShort(selection.endS)} ·{' '}
                   {formatFreqHz(selection.fLowHz)} – {formatFreqHz(selection.fHighHz)}
                 </span>
@@ -874,13 +969,23 @@ export function SpectrogramDisplay({
                   type="button"
                   className="spectrogram-repair-btn"
                   disabled={!canRepair}
-                  aria-label={`Attenuate band ${formatFreqHz(selection.fLowHz)} to ${formatFreqHz(selection.fHighHz)}`}
+                  aria-label={
+                    isCkb
+                      ? `کەمکردنەوەی باندی ${formatFreqHz(selection.fLowHz)} تا ${formatFreqHz(selection.fHighHz)}`
+                      : `Attenuate band ${formatFreqHz(selection.fLowHz)} to ${formatFreqHz(selection.fHighHz)}`
+                  }
                   title={
                     canRepair
-                      ? 'Surgically attenuate this time-frequency region on the Cleaned deck'
+                      ? isCkb
+                        ? 'کەمکردنەوەی وردی ئەم ناوچەی کات-فریکوێنسییە لەسەر دەنگی پاککراوە'
+                        : 'Surgically attenuate this time-frequency region on the Cleaned deck'
                       : engineStatus !== 'ready'
-                        ? 'Engine offline — reconnect to apply spectral repair'
-                        : 'Wait for active processing to finish'
+                        ? isCkb
+                          ? 'بزوێنەر لەسەر هێڵ نییە — دووبارە پەیوەست بکە بۆ چاککردنەوەی سپێکترۆگرام'
+                          : 'Engine offline — reconnect to apply spectral repair'
+                        : isCkb
+                          ? 'چاوەڕێی تەواوبوونی پرۆسەی ئێستا بکە'
+                          : 'Wait for active processing to finish'
                   }
                   onClick={() => {
                     if (!canRepair) return;
@@ -890,15 +995,21 @@ export function SpectrogramDisplay({
                     });
                   }}
                 >
-                  {repairing ? 'Repairing…' : 'Attenuate band'}
+                  {repairing
+                    ? isCkb
+                      ? 'چاککردنەوە…'
+                      : 'Repairing…'
+                    : isCkb
+                      ? 'کەمکردنەوەی باند'
+                      : 'Attenuate band'}
                 </button>
                 <button
                   type="button"
                   className="spectrogram-clear-btn"
-                  aria-label="Clear spectral selection"
+                  aria-label={isCkb ? 'سڕینەوەی هەڵبژاردنی سپێکترۆگرام' : 'Clear spectral selection'}
                   onClick={() => emitSelection(null)}
                 >
-                  Clear
+                  {t.clear}
                 </button>
               </div>
             )}

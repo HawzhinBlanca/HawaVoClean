@@ -1,9 +1,11 @@
 import { useRef, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import type { HawaVoCleanReport, Profile } from '../api/types';
+import { useI18n, type TranslationCatalog } from '../state/i18n';
 import '../styles/studio-rack.css';
 
 export const MAX_COMPARE_TAKES = 3;
 export const TAKE_SLOT_LABELS = ['Take A', 'Take B', 'Take C'] as const;
+const TAKE_SLOT_LETTERS = ['A', 'B', 'C'] as const;
 
 export interface TakeSnapshot {
   id: string;
@@ -29,12 +31,12 @@ export interface TakeSwitcherProps {
   className?: string | undefined;
 }
 
-const PROFILE_SHORT_LABEL: Record<Profile, string> = {
-  studio_pro: 'Studio Pro',
-  dereverb: 'Dereverb',
-  studio: 'Studio',
-  lowband: 'Low-band',
-  production: 'Production',
+const PROFILE_LABEL_KEY: Record<Profile, keyof TranslationCatalog> = {
+  studio_pro: 'profileStudioPro',
+  dereverb: 'profileDereverb',
+  studio: 'profileStudio',
+  lowband: 'profileLowband',
+  production: 'profileProduction',
 };
 
 /**
@@ -90,6 +92,7 @@ export function TakeSwitcher({
   disabled = false,
   className,
 }: TakeSwitcherProps) {
+  const { t, isRtl } = useI18n();
   const stripRef = useRef<HTMLDivElement | null>(null);
   const visibleTakes = takes.slice(0, MAX_COMPARE_TAKES);
 
@@ -105,11 +108,12 @@ export function TakeSwitcher({
     const currentIdx = buttons.indexOf(e.currentTarget);
     if (currentIdx === -1) return;
 
+    const stepForward = isRtl ? -1 : 1;
     let nextBtn: HTMLButtonElement | undefined;
     if (e.key === 'ArrowRight') {
-      nextBtn = buttons[(currentIdx + 1) % buttons.length];
+      nextBtn = buttons[(currentIdx + stepForward + buttons.length) % buttons.length];
     } else if (e.key === 'ArrowLeft') {
-      nextBtn = buttons[(currentIdx - 1 + buttons.length) % buttons.length];
+      nextBtn = buttons[(currentIdx - stepForward + buttons.length) % buttons.length];
     } else if (e.key === 'Home') {
       nextBtn = buttons[0];
     } else if (e.key === 'End') {
@@ -132,7 +136,7 @@ export function TakeSwitcher({
       ref={stripRef}
       className={`take-switcher${className ? ` ${className}` : ''}`}
       role="group"
-      aria-label="Multi-take comparison switcher"
+      aria-label={t.tsGroupAria}
     >
       <div
         className="ts-slot"
@@ -149,17 +153,22 @@ export function TakeSwitcher({
           onKeyDown={handleStripKeyDown}
           onClick={() => onSelect('original')}
         >
-          <span className="ts-slot-tag">Orig</span>
+          <span className="ts-slot-tag">{t.tsOrigTag}</span>
         </button>
       </div>
 
       {visibleTakes.map((take, index) => {
-        const slotLabel = TAKE_SLOT_LABELS[index] ?? `Take ${index + 1}`;
+        const defaultEnLabel = TAKE_SLOT_LABELS[index] ?? `Take ${index + 1}`;
+        const slotLetter = TAKE_SLOT_LETTERS[index];
+        const slotLabel = slotLetter ? `${t.tsTakeWord} ${slotLetter}` : `${t.tsTakeWord} ${index + 1}`;
         const isActive = activeId === take.id;
         const mos = formatMosDelta(take.mosDelta);
         const lufs = formatLufs(take.lufsOut);
         const displayName = take.label.trim() || slotLabel;
-        const showSlotPrefix = displayName.toLowerCase() !== slotLabel.toLowerCase();
+        const showSlotPrefix =
+          displayName.toLowerCase() !== slotLabel.toLowerCase() &&
+          displayName.toLowerCase() !== defaultEnLabel.toLowerCase();
+        const profileKey = PROFILE_LABEL_KEY[take.profile];
 
         return (
           <div
@@ -183,7 +192,7 @@ export function TakeSwitcher({
               <span className="ts-slot-tag">{slotLabel}</span>
               {showSlotPrefix ? <span className="ts-label-text">{displayName}</span> : null}
               <span className="ts-profile-badge">
-                {PROFILE_SHORT_LABEL[take.profile] ?? take.profile}
+                {profileKey ? t[profileKey] : take.profile}
               </span>
               {mos ? (
                 <span className="ts-metric" data-polarity={mos.polarity}>
@@ -199,10 +208,14 @@ export function TakeSwitcher({
                   <button
                     type="button"
                     className="ts-icon-btn"
-                    aria-label={take.pinned ? `Unpin ${slotLabel}` : `Pin ${slotLabel}`}
+                    aria-label={
+                      take.pinned
+                        ? `${t.tsUnpinPrefix} ${slotLabel}`
+                        : `${t.tsPinPrefix} ${slotLabel}`
+                    }
                     aria-pressed={Boolean(take.pinned)}
                     disabled={disabled}
-                    title={take.pinned ? 'Unpin take' : 'Pin take to protect from overwrite'}
+                    title={take.pinned ? t.tsUnpinTitle : t.tsPinTitle}
                     onClick={() => onTogglePin(take.id)}
                   >
                     <span aria-hidden="true">{take.pinned ? '★' : '☆'}</span>
@@ -212,9 +225,9 @@ export function TakeSwitcher({
                   <button
                     type="button"
                     className="ts-icon-btn"
-                    aria-label={`Remove ${slotLabel}`}
+                    aria-label={`${t.tsRemovePrefix} ${slotLabel}`}
                     disabled={disabled || Boolean(take.pinned)}
-                    title={take.pinned ? 'Unpin before removing' : `Remove ${slotLabel}`}
+                    title={take.pinned ? t.tsUnpinBeforeRemoving : `${t.tsRemovePrefix} ${slotLabel}`}
                     onClick={() => {
                       if (!take.pinned) {
                         onRemoveTake(take.id);
@@ -231,7 +244,7 @@ export function TakeSwitcher({
       })}
 
       {visibleTakes.length === 0 ? (
-        <span className="ts-empty-hint">Run cleanup to compare Take A–C</span>
+        <span className="ts-empty-hint">{t.tsEmptyHint}</span>
       ) : null}
     </div>
   );

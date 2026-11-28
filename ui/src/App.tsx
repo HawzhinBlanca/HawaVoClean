@@ -5,9 +5,9 @@ import { BatchQueue } from './components/BatchQueue';
 import { EngineBanner } from './components/EngineBanner';
 import { Footer } from './components/Footer';
 import { Header } from './components/Header';
+import { HistoryDrawer } from './components/HistoryDrawer';
 import { ModelManagerDrawer } from './components/ModelManagerDrawer';
 import { ProWorkspace } from './components/ProWorkspace';
-import { QuickChatBar } from './components/QuickChatBar';
 import { SimpleWorkspace } from './components/SimpleWorkspace';
 import { SlideOverDrawer } from './components/SlideOverDrawer';
 import { ShortcutOverlay } from './components/ShortcutOverlay';
@@ -185,10 +185,14 @@ function SyncedVideoPreview() {
 export default function App() {
   useKeyboardMap();
   usePlayerSync();
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const isCkb = locale === 'ckb';
   const phase = usePhase();
   const announcement = useJobAnnouncer();
   const dragOver = useDragWatch();
+  const source = useStore((s) => s.source);
+  const upload = useStore((s) => s.upload);
+  const analyzing = useStore((s) => s.analyzing);
   const abMode = useStore((s) => s.abMode);
   const cleanedPath = useStore((s) => s.cleanedPath);
   const previewActive = useStore((s) => s.previewActive);
@@ -201,7 +205,10 @@ export default function App() {
   const setBatchDrawerOpen = useStore((s) => s.setBatchDrawerOpen);
   const modelsDrawerOpen = useStore((s) => s.modelsDrawerOpen);
   const setModelsDrawerOpen = useStore((s) => s.setModelsDrawerOpen);
+  const historyDrawerOpen = useStore((s) => s.historyDrawerOpen);
+  const setHistoryDrawerOpen = useStore((s) => s.setHistoryDrawerOpen);
   const deck = abMode === 'cleaned' && (cleanedPath || previewActive) ? 'cleaned' : 'original';
+  const clipLoaded = Boolean(source && !upload && !analyzing);
   // The banner is a *row* of the shell grid, never an overlay: a bar that
   // floats over the chassis is a bar that can cover a control, and the one
   // moment the user most needs to reach the controls is the moment something
@@ -210,7 +217,7 @@ export default function App() {
     engineStatus === 'offline' || (engineStatus === 'connecting' && offlineSince !== null);
 
   // The desktop release gate challenges this listener from the real packaged
-  // BrowserWindow.  A successful response proves that the production React
+  // BrowserWindow. A successful response proves that the production React
   // bundle reached an App commit; loading index.html and preload alone is not
   // enough release evidence.
   useEffect(() => installRendererProofResponder(__UI_VERSION__), []);
@@ -220,11 +227,6 @@ export default function App() {
     const prevent = (e: DragEvent): void => {
       e.preventDefault();
     };
-    // The whole window highlights on drag-over, so the whole window has to
-    // accept the drop — anything else is a target that lies. The source strip
-    // handles its own drop first and marks the event handled; this only picks
-    // up the ones that landed anywhere else, and it still swallows the default
-    // so the shell can never navigate away from the app.
     const onWindowDrop = (e: DragEvent): void => {
       const handled = e.defaultPrevented;
       e.preventDefault();
@@ -233,10 +235,6 @@ export default function App() {
       const busy =
         st.engineStatus !== 'ready' ||
         Boolean(st.upload) ||
-        // Not `st.job?.status && !isTerminal(...)`: a job whose first status
-        // has not arrived yet has `status: null`, which that spelling reads as
-        // idle — so a file dropped in that window sailed past this guard and
-        // orphaned the run the engine had just accepted.
         jobInFlight(st.job);
       if (busy) return;
       void ingestDataTransfer(e.dataTransfer);
@@ -250,29 +248,34 @@ export default function App() {
   }, []);
 
   return (
-    <div
-      className="app"
-      data-hawa-renderer-contract={RENDERER_PROOF_CONTRACT}
-      data-hawa-ui-version={__UI_VERSION__}
-      data-phase={phase}
-      data-deck={deck}
-      data-drag={dragOver ? 'true' : 'false'}
-      data-engine={engineStatus}
-      data-offline={offline ? 'true' : 'false'}
-      data-workspace={workspaceMode}
-    >
-      <Header />
-      <EngineBanner />
-      <SourceStrip />
-      <QuickChatBar />
-      {/* The single place the app speaks. Polite: none of this is urgent
-          enough to cut across what the user is already reading. */}
-      <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
-        {announcement}
-      </p>
-      <SyncedVideoPreview />
-      {workspaceMode === 'simple' ? <SimpleWorkspace /> : <ProWorkspace />}
-      <Footer />
+    <>
+      <div
+        className="app"
+        data-hawa-renderer-contract={RENDERER_PROOF_CONTRACT}
+        data-hawa-ui-version={__UI_VERSION__}
+        data-phase={phase}
+        data-deck={deck}
+        data-drag={dragOver ? 'true' : 'false'}
+        data-engine={engineStatus}
+        data-offline={offline ? 'true' : 'false'}
+        data-workspace={workspaceMode}
+        data-clip-loaded={clipLoaded ? 'true' : 'false'}
+      >
+        <Header />
+        <EngineBanner />
+        <SourceStrip />
+        {/* The single place the app speaks. Polite: none of this is urgent
+            enough to cut across what the user is already reading. */}
+        <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+          {announcement}
+        </p>
+        <SyncedVideoPreview />
+        {workspaceMode === 'simple' ? <SimpleWorkspace /> : <ProWorkspace />}
+        <Footer />
+      </div>
+
+      {/* Modals and slide-over drawers are siblings of `.app` so opening one
+          cleanly marks `.app` itself `inert` via `useModalFocusTrap`. */}
       <SlideOverDrawer
         open={assistantDrawerOpen}
         title={t.drawerAiTitle}
@@ -289,13 +292,20 @@ export default function App() {
       </SlideOverDrawer>
       <SlideOverDrawer
         open={modelsDrawerOpen}
-        title="Neural Models"
+        title={isCkb ? 'مۆدێلە دەمارییەکان' : 'Neural Models'}
         onClose={() => setModelsDrawerOpen(false)}
       >
         <ModelManagerDrawer />
       </SlideOverDrawer>
+      <SlideOverDrawer
+        open={historyDrawerOpen}
+        title={isCkb ? 'مێژووی دەستکاری' : 'Edit History'}
+        onClose={() => setHistoryDrawerOpen(false)}
+      >
+        <HistoryDrawer />
+      </SlideOverDrawer>
       <ToastStack />
       <ShortcutOverlay />
-    </div>
+    </>
   );
 }

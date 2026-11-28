@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useReducer } from 'react';
 import type { ModelStatusV1 } from '../api/types';
+import { useI18n } from '../state/i18n';
 import { INITIAL_MODEL_MANAGER_STATE, modelManagerReducer } from '../state/machines';
 import { getState, useStore } from '../state/store';
+import '../styles/meters-simple.css';
 
-const USED_BY_LABEL: Readonly<Record<string, string>> = Object.freeze({
+const USED_BY_LABEL_EN: Readonly<Record<string, string>> = Object.freeze({
   studio: 'Studio',
   lowband: 'Lowband',
   studio_pro: 'Studio Pro',
@@ -11,6 +13,16 @@ const USED_BY_LABEL: Readonly<Record<string, string>> = Object.freeze({
   smart_safe: 'Smart Safe MOS',
   restore_source: 'Bandwidth Restoration',
   separate: 'Voice Separation',
+});
+
+const USED_BY_LABEL_CKB: Readonly<Record<string, string>> = Object.freeze({
+  studio: 'ستۆدیۆ',
+  lowband: 'باندی نزم',
+  studio_pro: 'ستۆدیۆ پرۆ',
+  dereverb: 'لابردنی دەنگدانەوە',
+  smart_safe: 'پاراستنی زیرەک MOS',
+  restore_source: 'گێڕانەوەی فریکوێنسی',
+  separate: 'جیاکردنەوەی دەنگ',
 });
 
 function formatModelSize(model: ModelStatusV1): string {
@@ -22,8 +34,9 @@ function formatModelSize(model: ModelStatusV1): string {
   return approx >= 10 ? `~${Math.round(approx)} MB` : `~${approx.toFixed(1)} MB`;
 }
 
-function formatUsedBy(usedBy: string[]): string {
-  return usedBy.map((id) => USED_BY_LABEL[id] ?? id).join(' · ');
+function formatUsedBy(usedBy: string[], isCkb: boolean): string {
+  const map = isCkb ? USED_BY_LABEL_CKB : USED_BY_LABEL_EN;
+  return usedBy.map((id) => map[id] ?? id).join(' · ');
 }
 
 /** Refresh engine v1 capabilities immediately after installing or verifying a model. */
@@ -41,6 +54,8 @@ export async function refreshCapabilities(): Promise<void> {
 }
 
 export function ModelManagerDrawer() {
+  const { locale } = useI18n();
+  const isCkb = locale === 'ckb';
   const client = useStore((s) => s.client);
   const engineStatus = useStore((s) => s.engineStatus);
   const setCapabilitiesV1 = useStore((s) => s.setCapabilitiesV1);
@@ -66,12 +81,17 @@ export function ModelManagerDrawer() {
         if (!signal?.aborted) {
           dispatch({
             type: 'LOAD_FAILED',
-            message: err instanceof Error ? err.message : 'Failed to inspect local neural models.',
+            message:
+              err instanceof Error
+                ? err.message
+                : isCkb
+                  ? 'پشکنینی مۆدێلە دەمارییە ناوخۆییەکان سەرکەوتوو نەبوو.'
+                  : 'Failed to inspect local neural models.',
           });
         }
       }
     },
-    [client, engineStatus],
+    [client, engineStatus, isCkb],
   );
 
   useEffect(() => {
@@ -90,8 +110,13 @@ export function ModelManagerDrawer() {
         setCapabilitiesV1(res.capabilities);
       }
       await refreshCapabilities();
-      const msg = res.result.message || `${model.display_name} downloaded and SHA-256 verified.`;
-      const updatedModels = Array.isArray(res.models) && res.models.length > 0 ? res.models : undefined;
+      const msg =
+        res.result.message ||
+        (isCkb
+          ? `${model.display_name} داگیرا و بە پەنجەمۆری SHA-256 پشتڕاست کرایەوە.`
+          : `${model.display_name} downloaded and SHA-256 verified.`);
+      const updatedModels =
+        Array.isArray(res.models) && res.models.length > 0 ? res.models : undefined;
       dispatch({
         type: 'INSTALL_SUCCESS',
         modelId: model.model_id,
@@ -106,7 +131,9 @@ export function ModelManagerDrawer() {
       const msg =
         err instanceof Error
           ? err.message
-          : `Failed to download and verify ${model.display_name}.`;
+          : isCkb
+            ? `داگرتن و پشتڕاستکردنەوەی ${model.display_name} سەرکەوتوو نەبوو.`
+            : `Failed to download and verify ${model.display_name}.`;
       dispatch({
         type: 'INSTALL_FAILED',
         modelId: model.model_id,
@@ -119,102 +146,47 @@ export function ModelManagerDrawer() {
   const verifiedCount = models.filter((m) => m.installed && m.verified).length;
 
   return (
-    <div
-      style={{
-        display: 'flex',
-        flexDirection: 'column',
-        gap: 'var(--pad-4)',
-        padding: 'var(--pad-5)',
-        overflowY: 'auto',
-        flex: 1,
-      }}
-    >
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: 'var(--pad-3)',
-          color: 'var(--fg-2)',
-          fontSize: 'var(--fs-sm)',
-        }}
-      >
-        <p style={{ margin: 0, lineHeight: 1.45 }}>
-          Every optional neural weight file is downloaded over HTTPS and verified against its pinned
-          SHA-256 digest before activation.
+    <div className="mm-drawer">
+      <div className="mm-header">
+        <p className="mm-intro">
+          {isCkb
+            ? 'هەموو فایلێکی کێشی دەماری هەڵبژێردراو لە ڕێگەی HTTPS دادەگیرێت و پێش کارپێکردن بە پەنجەمۆری SHA-256 پشتڕاست دەکرێتەوە.'
+            : 'Every optional neural weight file is downloaded over HTTPS and verified against its pinned SHA-256 digest before activation.'}
         </p>
         <button
           type="button"
-          className="hdr-mode-btn"
+          className="hdr-mode-btn mm-refresh-btn"
           disabled={loading || installingId !== null || engineStatus !== 'ready'}
           onClick={() => void loadModels()}
-          aria-label="Refresh neural model status"
-          style={{ flexShrink: 0 }}
+          aria-label={isCkb ? 'نوێکردنەوەی دۆخی مۆدێلە دەمارییەکان' : 'Refresh neural model status'}
         >
-          {loading ? 'Checking…' : 'Refresh'}
+          {loading ? (isCkb ? 'پشکنین…' : 'Checking…') : isCkb ? 'نوێکردنەوە' : 'Refresh'}
         </button>
       </div>
 
       {engineStatus !== 'ready' ? (
-        <p
-          role="status"
-          style={{
-            margin: 0,
-            padding: 'var(--pad-4)',
-            borderRadius: 'var(--r)',
-            background: 'var(--panel-2)',
-            border: '1px solid var(--hair)',
-            color: 'var(--fg-2)',
-            fontSize: 'var(--fs-sm)',
-          }}
-        >
-          Waiting for the local HawaVoClean engine to connect before listing models.
+        <p role="status" className="mm-notice">
+          {isCkb
+            ? 'چاوەڕێی پەیوەستبوونی بزوێنەری ناوخۆیی هاواڤۆکلین دەکات پێش پیشاندانی مۆدێلەکان.'
+            : 'Waiting for the local HawaVoClean engine to connect before listing models.'}
         </p>
       ) : null}
 
       {loadError ? (
-        <div
-          role="alert"
-          style={{
-            padding: 'var(--pad-4)',
-            borderRadius: 'var(--r)',
-            background: 'var(--err-bg)',
-            border: '1px solid var(--err)',
-            color: 'var(--fg)',
-            fontSize: 'var(--fs-sm)',
-          }}
-        >
+        <div role="alert" className="mm-error">
           {loadError}
         </div>
       ) : null}
 
       {models.length > 0 ? (
-        <p
-          role="status"
-          aria-live="polite"
-          style={{
-            margin: 0,
-            fontSize: 'var(--fs-label)',
-            letterSpacing: 'var(--ls-caps)',
-            textTransform: 'uppercase',
-            color: 'var(--fg-3)',
-          }}
-        >
-          {verifiedCount} of {models.length} models installed &amp; verified
+        <p role="status" aria-live="polite" className="mm-summary">
+          {isCkb
+            ? `${verifiedCount} لە ${models.length} مۆدێل دامەزراون و پشتڕاست کراونەتەوە`
+            : `${verifiedCount} of ${models.length} models installed & verified`}
         </p>
       ) : null}
 
-      <ul
-        aria-label="Neural models"
-        style={{
-          listStyle: 'none',
-          margin: 0,
-          padding: 0,
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 'var(--pad-4)',
-        }}
-      >
+      <ul className="mm-list" aria-label={isCkb ? 'مۆدێلە دەمارییەکان' : 'Neural models'}>
         {models.map((model) => {
           const isReady = model.installed && model.verified;
           const isTampered = model.installed && !model.verified;
@@ -222,130 +194,72 @@ export function ModelManagerDrawer() {
           const feedback = feedbackById[model.model_id];
 
           const badgeText = isReady
-            ? 'Installed · Verified'
+            ? isCkb
+              ? 'دامەزراوە · پشتڕاستکراو'
+              : 'Installed · Verified'
             : isTampered
-              ? 'Digest Mismatch'
+              ? isCkb
+                ? 'ناگونجانی پەنجەمۆر'
+                : 'Digest Mismatch'
               : model.downloadable
-                ? 'Available to Download'
-                : 'Bundled';
+                ? isCkb
+                  ? 'بەردەستە بۆ داگرتن'
+                  : 'Available to Download'
+                : isCkb
+                  ? 'هاوپێچکراو'
+                  : 'Bundled';
 
-          const badgeColor = isReady
-            ? 'var(--ok)'
-            : isTampered
-              ? 'var(--err)'
-              : 'var(--amber)';
+          const badgeTone = isReady ? 'ok' : isTampered ? 'err' : 'warn';
 
           return (
-            <li
-              key={model.model_id}
-              data-model-id={model.model_id}
-              style={{
-                padding: 'var(--pad-4)',
-                borderRadius: 'var(--r)',
-                background: 'var(--panel-2)',
-                border: '1px solid var(--hair)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 'var(--pad-3)',
-              }}
-            >
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'flex-start',
-                  justifyContent: 'space-between',
-                  gap: 'var(--pad-3)',
-                }}
-              >
-                <div style={{ minWidth: 0 }}>
-                  <h3
-                    style={{
-                      margin: 0,
-                      fontSize: 'var(--fs-md)',
-                      fontWeight: 'var(--fw-medium)',
-                      color: 'var(--fg)',
-                    }}
-                  >
-                    {model.display_name}
-                  </h3>
-                  <div
-                    style={{
-                      marginTop: '2px',
-                      fontSize: 'var(--fs-label)',
-                      color: 'var(--fg-3)',
-                    }}
-                  >
-                    {formatUsedBy(model.used_by)}
-                  </div>
+            <li key={model.model_id} data-model-id={model.model_id} className="mm-card">
+              <div className="mm-card-head">
+                <div className="mm-card-identity">
+                  <h3 className="mm-card-title">{model.display_name}</h3>
+                  <div className="mm-card-usedby">{formatUsedBy(model.used_by, isCkb)}</div>
                 </div>
-                <span
-                  className="badge"
-                  style={{
-                    flexShrink: 0,
-                    color: badgeColor,
-                    borderColor: badgeColor,
-                  }}
-                >
+                <span className="badge mm-badge" data-tone={badgeTone}>
                   {badgeText}
                 </span>
               </div>
 
-              <p
-                style={{
-                  margin: 0,
-                  fontSize: 'var(--fs-sm)',
-                  color: 'var(--fg-2)',
-                  lineHeight: 1.45,
-                }}
-              >
-                {model.description}
-              </p>
+              <p className="mm-card-desc">{model.description}</p>
 
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  flexWrap: 'wrap',
-                  gap: 'var(--pad-3)',
-                  fontSize: 'var(--fs-label)',
-                  color: 'var(--fg-3)',
-                  fontFamily: 'var(--font-numeric)',
-                }}
-              >
+              <div className="mm-card-foot">
                 <span>
-                  License: {model.license} · Size: {formatModelSize(model)}
-                  {model.bundled ? ' · Bundled' : ''}
+                  {isCkb
+                    ? `مۆڵەت: ${model.license} · قەبارە: ${formatModelSize(model)}${model.bundled ? ' · هاوپێچکراو' : ''}`
+                    : `License: ${model.license} · Size: ${formatModelSize(model)}${model.bundled ? ' · Bundled' : ''}`}
                 </span>
 
                 {model.downloadable && !isReady ? (
                   <button
                     type="button"
-                    className="hdr-ai-btn"
+                    className="hdr-ai-btn mm-install-btn"
                     disabled={installingId !== null}
                     aria-busy={isInstalling}
                     onClick={() => void handleInstall(model)}
-                    style={{ fontFamily: 'var(--font-sans)' }}
                   >
                     {isInstalling
-                      ? 'Downloading & Verifying…'
+                      ? isCkb
+                        ? 'داگرتن و پشتڕاستکردنەوە…'
+                        : 'Downloading & Verifying…'
                       : isTampered
-                        ? 'Re-download & Verify'
-                        : 'Download & Verify'}
+                        ? isCkb
+                          ? 'دووبارە داگرتن و پشتڕاستکردنەوە'
+                          : 'Re-download & Verify'
+                        : isCkb
+                          ? 'داگرتن و پشتڕاستکردنەوە'
+                          : 'Download & Verify'}
                   </button>
                 ) : null}
               </div>
 
               {isInstalling ? (
-                <div
-                  role="status"
-                  aria-live="polite"
-                  style={{
-                    fontSize: 'var(--fs-sm)',
-                    color: 'var(--cyan-2)',
-                  }}
-                >
-                  Streaming over HTTPS and verifying SHA-256 digest…
+                <div role="status" aria-live="polite" className="mm-installing">
+                  {isCkb
+                    ? 'داگرتن لە ڕێگەی HTTPS و پشتڕاستکردنەوەی پەنجەمۆری SHA-256…'
+                    : 'Streaming over HTTPS and verifying SHA-256 digest…'}
                 </div>
               ) : null}
 
@@ -353,10 +267,8 @@ export function ModelManagerDrawer() {
                 <div
                   role={feedback.kind === 'err' ? 'alert' : 'status'}
                   aria-live={feedback.kind === 'err' ? 'assertive' : 'polite'}
-                  style={{
-                    fontSize: 'var(--fs-sm)',
-                    color: feedback.kind === 'err' ? 'var(--err)' : 'var(--ok)',
-                  }}
+                  className="mm-feedback"
+                  data-kind={feedback.kind}
                 >
                   {feedback.text}
                 </div>

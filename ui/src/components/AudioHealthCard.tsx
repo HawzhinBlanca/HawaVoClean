@@ -2,6 +2,7 @@ import { updateRackSettings } from '../state/actions';
 import { useI18n } from '../state/i18n';
 import { scheduleLivePreview } from '../state/liveAudition';
 import { isProfileUnavailable, jobInFlight, useStore } from '../state/store';
+import '../styles/meters-simple.css';
 import { IconBolt, IconCheck } from './Icons';
 import { sourceHasVideo } from './VideoPreview';
 
@@ -37,7 +38,11 @@ export function AudioHealthCard() {
 
   if (analyzing || !original) {
     return (
-      <div className="health-card" role="region" aria-label="Audio health check">
+      <div
+        className="health-card"
+        role="region"
+        aria-label={isCkb ? 'پشکنینی تەندروستی دەنگ' : 'Audio health check'}
+      >
         <div className="hc-headline">
           <span className="se-spinner" aria-hidden="true" />
           <span>
@@ -64,61 +69,75 @@ export function AudioHealthCard() {
       chips.push({
         label: `${t.healthNoiseReducedPrefix}${Math.round(origNoise - cleanNoise)}${t.healthNoiseReducedSuffix}`,
         severity: 'good',
-        title: `Noise floor improved from ${origNoise.toFixed(1)} dB to ${cleanNoise.toFixed(1)} dB`,
+        title: isCkb
+          ? `ئاستی ژاوەژاو لە ${origNoise.toFixed(1)} dB بۆ ${cleanNoise.toFixed(1)} dB باشتر کرا`
+          : `Noise floor improved from ${origNoise.toFixed(1)} dB to ${cleanNoise.toFixed(1)} dB`,
       });
     } else if (enhanced > 0) {
       chips.push({
         label: t.healthVoiceCleaned,
         severity: 'good',
-        title: `${enhanced} of ${total} speech segments enhanced`,
+        title: isCkb
+          ? `${enhanced} لە ${total} بەشی قسەکردن باشتر کران`
+          : `${enhanced} of ${total} speech segments enhanced`,
       });
     } else {
       chips.push({
         label: t.healthVoicePreserved,
         severity: 'good',
-        title: 'Your recording was already clean, so original vocal fidelity was preserved.',
+        title: isCkb
+          ? 'تۆمارەکەت خۆی پاک بوو، بۆیە کوالێتی سەرەکی دەنگەکە بە تەواوی پارێزرا.'
+          : 'Your recording was already clean, so original vocal fidelity was preserved.',
       });
     }
     chips.push({
       label: t.healthSafetyVerified,
       severity: 'info',
-      title: `Guard checked ${total} speech segments automatically.`,
+      title: isCkb
+        ? `پشکنەری پاراستن بە خۆکاری ${total} بەشی قسەکردنی پشکنی.`
+        : `Guard checked ${total} speech segments automatically.`,
     });
   } else {
     if (origNoise !== null && Number.isFinite(origNoise)) {
+      const noiseTitle = isCkb
+        ? `ئاستی پێوانەکراوی ژاوەژاوی باکگراوند: ${origNoise.toFixed(1)} dB`
+        : `Measured background noise floor: ${origNoise.toFixed(1)} dB`;
       if (origNoise > -45) {
         chips.push({
           label: t.healthHeavyNoise,
           severity: 'high',
-          title: `Measured background noise floor: ${origNoise.toFixed(1)} dB`,
+          title: noiseTitle,
         });
       } else if (origNoise > -55) {
         chips.push({
           label: t.healthNoticeableNoise,
           severity: 'high',
-          title: `Measured background noise floor: ${origNoise.toFixed(1)} dB`,
+          title: noiseTitle,
         });
       } else {
         chips.push({
           label: t.healthLowNoise,
           severity: 'good',
-          title: `Measured background noise floor: ${origNoise.toFixed(1)} dB`,
+          title: noiseTitle,
         });
       }
     }
 
     if (origLufs !== null && Number.isFinite(origLufs)) {
+      const lufsTitle = isCkb
+        ? `بەرزی گشتی دەنگ: ${origLufs.toFixed(1)} LUFS`
+        : `Integrated loudness: ${origLufs.toFixed(1)} LUFS`;
       if (origLufs < -26) {
         chips.push({
           label: t.healthVoiceQuiet,
           severity: 'info',
-          title: `Integrated loudness: ${origLufs.toFixed(1)} LUFS`,
+          title: lufsTitle,
         });
       } else if (origLufs > -13) {
         chips.push({
           label: t.healthLoudRecording,
           severity: 'info',
-          title: `Integrated loudness: ${origLufs.toFixed(1)} LUFS`,
+          title: lufsTitle,
         });
       }
     }
@@ -127,14 +146,16 @@ export function AudioHealthCard() {
       chips.push({
         label: t.healthDistortionPeaks,
         severity: 'high',
-        title: `Peak level: ${origPeak.toFixed(1)} dBTP`,
+        title: isCkb
+          ? `ئاستی لوتکە: ${origPeak.toFixed(1)} dBTP`
+          : `Peak level: ${origPeak.toFixed(1)} dBTP`,
       });
     }
 
     chips.push({
       label: `${hasVideo ? t.healthVideoWithAudio : t.healthAudioRecording} · ${fmtMinSec(original.duration_s)}`,
       severity: 'info',
-      title: `${Math.round(original.sample_rate / 1000)} kHz · ${original.channels}ch`,
+      title: `${Math.round(original.sample_rate / 1000)} kHz · ${original.channels}${t.channelsSuffix}`,
     });
   }
 
@@ -156,21 +177,21 @@ export function AudioHealthCard() {
       next.strength = Math.max(next.strength, 0.85);
       next.hpfEnabled = true;
       next.hpfCutoffHz = Math.max(80, next.hpfCutoffHz);
-      tuned.push(targetProfile === 'studio_pro' ? 'Studio Pro' : 'Studio');
+      tuned.push(targetProfile === 'studio_pro' ? t.profileStudioPro : t.profileStudio);
     } else if (origNoise !== null && Number.isFinite(origNoise) && origNoise > -55) {
       setProfile('studio');
       next.strength = Math.max(next.strength, 0.72);
       next.hpfEnabled = true;
-      tuned.push('Studio');
+      tuned.push(t.profileStudio);
     }
     if (origPeak !== null && Number.isFinite(origPeak) && origPeak > -0.3) {
       next.declip = true;
-      tuned.push('De-Clip');
+      tuned.push(t.deClip);
     }
     if (origLufs !== null && Number.isFinite(origLufs) && origLufs < -26) {
       next.levelRider = true;
       next.deliveryPreset = 'podcast';
-      tuned.push('Leveler + Podcast');
+      tuned.push(isCkb ? 'هاوسەنگکەر + پۆدکاست' : 'Leveler + Podcast');
     }
     updateRackSettings(next);
     scheduleLivePreview();
@@ -189,7 +210,11 @@ export function AudioHealthCard() {
       : t.healthHeadlineReady;
 
   return (
-    <div className="health-card" role="region" aria-label="Audio health diagnosis">
+    <div
+      className="health-card"
+      role="region"
+      aria-label={isCkb ? 'دەستنیشانکردنی تەندروستی دەنگ' : 'Audio health diagnosis'}
+    >
       <div className="hc-headline">
         {report ? <IconCheck size={16} /> : <IconBolt size={16} />}
         <span>{headline}</span>
@@ -209,7 +234,11 @@ export function AudioHealthCard() {
           </button>
         ) : null}
       </div>
-      <div className="hc-chips" role="list" aria-label="Detected audio traits">
+      <div
+        className="hc-chips"
+        role="list"
+        aria-label={isCkb ? 'تایبەتمەندییە دۆزراوەکانی دەنگ' : 'Detected audio traits'}
+      >
         {chips.map((c) => (
           <span key={c.label} className={`hc-chip sev-${c.severity}`} role="listitem" title={c.title}>
             <span className="hc-dot" aria-hidden="true" />

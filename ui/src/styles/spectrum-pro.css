@@ -1,0 +1,1045 @@
+/* ============================================================================
+ * HawaVoClean Studio — Pro-Audio Direct Manipulation Stylesheet (Lane 2)
+ *
+ * Covers:
+ *  - RotaryKnob DAW ergonomics (GPU-light vector strokes, inline numeric edit,
+ *    full-dial focus/hit box >= 28px, >= 11px typography floor)
+ *  - SpectrumDisplay FabFilter Pro-Q 4 interactive band nodes, HPF node/curve,
+ *    keyboard Band Solo stepper (WCAG 2.2 AA 2.5.7), hover & piano ruler
+ *  - AudioStage keyboard numeric 2D spectral box & live band audition popover
+ *  - SpectrogramDisplay typography/target floors & standalone sizing
+ *  - Full @media (forced-colors: active) & RTL logical properties
+ * ========================================================================== */
+
+/* ----------------------------------------------------- RotaryKnob Pro Upgrades */
+.rotary-knob[data-size='hero'] .rk-dial-wrap {
+  width: 122px;
+  height: 122px;
+}
+
+.rotary-knob[data-size='md'] .rk-dial-wrap {
+  width: 70px;
+  height: 70px;
+}
+
+.rotary-knob[data-size='sm'] .rk-dial-wrap {
+  width: 52px;
+  height: 52px;
+}
+
+.rotary-knob .rk-dial-wrap[data-editing='true'] {
+  cursor: text;
+}
+
+/* Full-dial accessible range input: avoids 1x1px rect in target-size audits */
+.rotary-knob .rk-sr-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  min-width: 28px;
+  min-height: 28px;
+  margin: 0;
+  padding: 0;
+  clip-path: none;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.rotary-knob:has(.rk-sr-input:focus-visible) .rk-dial-wrap,
+.rotary-knob:has(.rk-inline-input:focus-visible) .rk-dial-wrap {
+  outline: 2px solid var(--cyan-2);
+  outline-offset: 4px;
+}
+
+/* Crisp GPU-light vector strokes (replaces expensive blur/drop-shadow filters) */
+.rotary-knob .rk-arc.accent-cyan,
+.rotary-knob .rk-arc.accent-amber,
+.rotary-knob .rk-arc.accent-coral,
+.rotary-knob .rk-arc.accent-emerald {
+  filter: none;
+}
+
+.rk-halo {
+  fill: none;
+  pointer-events: none;
+}
+
+.rk-halo.accent-cyan {
+  stroke: color-mix(in oklab, var(--cyan) 24%, transparent);
+}
+
+.rk-halo.accent-amber {
+  stroke: color-mix(in oklab, var(--amber) 24%, transparent);
+}
+
+.rk-halo.accent-coral {
+  stroke: color-mix(in oklab, var(--coral) 24%, transparent);
+}
+
+.rk-halo.accent-emerald {
+  stroke: color-mix(in oklab, var(--ok) 24%, transparent);
+}
+
+.rk-tick {
+  stroke-linecap: round;
+  stroke: color-mix(in oklab, var(--fg) 16%, transparent);
+}
+
+.rk-tick.lit.accent-cyan {
+  stroke: var(--cyan);
+}
+
+.rk-tick.lit.accent-amber {
+  stroke: var(--amber);
+}
+
+.rk-tick.lit.accent-coral {
+  stroke: var(--coral);
+}
+
+.rk-tick.lit.accent-emerald {
+  stroke: var(--ok);
+}
+
+.rk-bevel-ring {
+  fill: var(--display);
+}
+
+.rk-cap-surface {
+  stroke-width: 1.6;
+}
+
+.rk-cap-stop-hi {
+  stop-color: var(--panel-3);
+}
+
+.rk-cap-stop-mid {
+  stop-color: var(--panel-2);
+}
+
+.rk-cap-stop-lo {
+  stop-color: var(--display);
+}
+
+.rk-rim-stop-hi {
+  stop-color: color-mix(in oklab, var(--fg) 26%, transparent);
+}
+
+.rk-rim-stop-mid {
+  stop-color: color-mix(in oklab, var(--fg) 6%, transparent);
+}
+
+.rk-rim-stop-lo {
+  stop-color: var(--hair-dark);
+}
+
+.rk-notch {
+  stroke-width: 2.4;
+  stroke-linecap: round;
+}
+
+.rk-notch.accent-cyan {
+  stroke: var(--cyan-2);
+}
+
+.rk-notch.accent-amber {
+  stroke: var(--amber-2);
+}
+
+.rk-notch.accent-coral {
+  stroke: var(--coral-2);
+}
+
+.rk-notch.accent-emerald {
+  stroke: var(--ok);
+}
+
+.rk-tip-halo {
+  fill: none;
+  stroke-width: 2.2;
+}
+
+.rk-tip-halo.accent-cyan {
+  stroke: color-mix(in oklab, var(--cyan) 36%, transparent);
+}
+
+.rk-tip-halo.accent-amber {
+  stroke: color-mix(in oklab, var(--amber) 36%, transparent);
+}
+
+.rk-tip-halo.accent-coral {
+  stroke: color-mix(in oklab, var(--coral) 36%, transparent);
+}
+
+.rk-tip-halo.accent-emerald {
+  stroke: color-mix(in oklab, var(--ok) 36%, transparent);
+}
+
+.rk-tip-dot.accent-cyan {
+  fill: var(--cyan-2);
+}
+
+.rk-tip-dot.accent-amber {
+  fill: var(--amber-2);
+}
+
+.rk-tip-dot.accent-coral {
+  fill: var(--coral-2);
+}
+
+.rk-tip-dot.accent-emerald {
+  fill: var(--ok);
+}
+
+/* Enforce >= 11px floor on knob readouts and tags */
+.rotary-knob[data-size='sm'] .rk-val-num,
+.rotary-knob .rk-val-sub,
+.rotary-knob .rk-fine-tag {
+  font-size: var(--fs-label, 11px);
+}
+
+.rk-inline-input {
+  pointer-events: auto;
+  width: min(86px, calc(100% - 8px));
+  min-width: 48px;
+  min-height: 28px;
+  padding: 2px 5px;
+  border-radius: var(--r-sm, 4px);
+  border: 1.5px solid var(--cyan);
+  background: var(--display);
+  color: var(--fg);
+  font-family: var(--font-numeric);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--fs-label, 11px);
+  font-weight: 600;
+  text-align: center;
+  box-shadow: var(--elev-2);
+  outline: none;
+  z-index: 6;
+}
+
+.rotary-knob[data-size='hero'] .rk-inline-input {
+  width: 92px;
+  min-height: 30px;
+  font-size: 14px;
+}
+
+.rk-inline-input:focus-visible {
+  outline: 2px solid var(--cyan-2);
+  outline-offset: 1px;
+}
+
+/* ----------------------------------------------------- SpectrumDisplay Pro-Q 4 */
+#root .panel.spectrum-panel,
+.panel.spectrum-panel {
+  grid-template-rows: auto minmax(0, 1fr) auto;
+}
+
+#root .panel.spectrum-panel > .panel-head,
+.panel.spectrum-panel > .panel-head {
+  height: auto;
+  min-height: 32px;
+  padding-block: 3px;
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+
+#root .panel.spectrum-panel > .panel-head > .panel-title,
+.panel.spectrum-panel > .panel-head > .panel-title {
+  flex: 0 0 auto;
+}
+
+.spec-head-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+@media (max-width: 900px) {
+  .spec-head-tools {
+    gap: 4px;
+  }
+
+  #root .panel.spectrum-panel .spec-inline-telemetry,
+  .panel.spectrum-panel .spec-inline-telemetry {
+    display: none;
+  }
+
+  #root .panel.spectrum-panel .spectrum-body,
+  .panel.spectrum-panel .spectrum-body {
+    padding: 4px 8px 4px;
+    gap: 4px;
+  }
+
+  #root .panel.spectrum-panel .spectrum-display,
+  .panel.spectrum-panel .spectrum-display {
+    min-height: 68px;
+  }
+}
+
+.spectrum-panel .spec-hpf-chip {
+  min-height: 28px;
+  min-width: 28px;
+  padding: 2px 10px;
+  font-size: var(--fs-label, 11px);
+  cursor: pointer;
+  transition:
+    border-color 130ms ease-out,
+    background-color 130ms ease-out,
+    color 130ms ease-out;
+}
+
+.spectrum-panel .spec-hpf-chip:hover:not(:disabled) {
+  border-color: var(--cyan);
+  color: var(--fg);
+}
+
+.spectrum-panel .spec-hpf-chip:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.spectrum-panel .spec-hpf-chip:focus-visible {
+  outline: 2px solid var(--cyan-2);
+  outline-offset: 2px;
+}
+
+.spectrum-panel .sit-k,
+.spectrum-panel .sit-v {
+  font-size: var(--fs-label, 11px);
+}
+
+.spectrum-display {
+  position: relative;
+}
+
+.spectrum-display[data-solo-active='true'] {
+  cursor: crosshair;
+}
+
+.spec-plot-overlay {
+  position: absolute;
+  pointer-events: none;
+  z-index: 2;
+}
+
+/* HPF SVG roll-off curve & stops */
+.spec-hpf-stop-start {
+  stop-color: color-mix(in oklab, var(--cyan) 24%, transparent);
+}
+
+.spec-hpf-stop-mid {
+  stop-color: color-mix(in oklab, var(--cyan) 7%, transparent);
+}
+
+.spec-hpf-stop-end {
+  stop-color: transparent;
+}
+
+.spec-hpf-curve-stroke {
+  fill: none;
+  stroke: color-mix(in oklab, var(--cyan-2) 86%, transparent);
+  stroke-width: 1.5;
+}
+
+/* Shaded repair bands driven by CSS custom properties */
+.spectrum-panel .spec-band-overlay {
+  left: var(--band-left, 0%);
+  width: var(--band-width, 0%);
+  font-size: var(--fs-label, 11px);
+  padding-top: 3px;
+  opacity: 0.32;
+  overflow: hidden;
+  transition: opacity 140ms ease-out;
+}
+
+.spectrum-panel .spec-band-range {
+  display: block;
+  max-width: calc(100% - 6px);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-transform: none;
+  letter-spacing: 0.02em;
+  line-height: 1.1;
+  font-size: var(--fs-label, 11px);
+}
+
+@media (max-width: 980px) {
+  .spectrum-panel .spec-band-range {
+    display: none;
+  }
+}
+
+.spectrum-panel .spec-band-overlay[data-active='true'] {
+  opacity: 1;
+}
+
+.spectrum-panel .spec-band-overlay[data-active='false'] {
+  background: transparent;
+}
+
+.spectrum-panel .spec-band-overlay.band-deplosive {
+  background: linear-gradient(
+    180deg,
+    color-mix(in oklab, var(--amber) 16%, transparent),
+    color-mix(in oklab, var(--amber) 2%, transparent)
+  );
+  border-inline-end: 1px dashed color-mix(in oklab, var(--amber) 48%, transparent);
+  color: var(--amber-2);
+}
+
+.spectrum-panel .spec-band-overlay.band-tonal {
+  background: linear-gradient(
+    180deg,
+    color-mix(in oklab, var(--ok) 15%, transparent),
+    color-mix(in oklab, var(--ok) 2%, transparent)
+  );
+  border-inline: 1px dashed color-mix(in oklab, var(--ok) 44%, transparent);
+  color: var(--ok);
+}
+
+.spectrum-panel .spec-band-overlay.band-deess {
+  background: linear-gradient(
+    180deg,
+    color-mix(in oklab, var(--coral) 16%, transparent),
+    color-mix(in oklab, var(--coral) 2%, transparent)
+  );
+  border-inline: 1px dashed color-mix(in oklab, var(--coral) 48%, transparent);
+  color: var(--coral-2);
+}
+
+.spectrum-panel .spec-band-overlay[data-active='false'].band-deplosive,
+.spectrum-panel .spec-band-overlay[data-active='false'].band-tonal,
+.spectrum-panel .spec-band-overlay[data-active='false'].band-deess {
+  background: transparent;
+}
+
+/* Direct-manipulation FabFilter-style interactive band node cluster */
+.spec-band-node-group {
+  position: absolute;
+  left: var(--band-node-x, 50%);
+  top: 72%;
+  transform: translate(-50%, -50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  pointer-events: auto;
+  z-index: 4;
+}
+
+.spec-band-node {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1.5px dashed var(--hair-strong);
+  background: color-mix(in oklab, var(--display) 86%, transparent);
+  color: var(--fg-3);
+  font-family: var(--font-sans);
+  font-size: var(--fs-label, 11px);
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    border-color 130ms ease-out,
+    background-color 130ms ease-out,
+    color 130ms ease-out,
+    transform 130ms ease-out;
+}
+
+.spec-band-node:hover {
+  color: var(--fg);
+  border-style: solid;
+}
+
+.spec-band-node:focus-visible {
+  outline: 2px solid var(--cyan-2);
+  outline-offset: 2px;
+}
+
+.spec-band-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--fg-4);
+  flex-shrink: 0;
+}
+
+.spec-band-node.band-deplosive[data-active='true'] {
+  border-style: solid;
+  border-color: var(--amber);
+  background: color-mix(in oklab, var(--amber) 22%, var(--display));
+  color: var(--amber-2);
+}
+
+.spec-band-node.band-deplosive[data-active='true'] .spec-band-dot {
+  background: var(--amber-2);
+}
+
+.spec-band-node.band-tonal[data-active='true'] {
+  border-style: solid;
+  border-color: var(--ok);
+  background: color-mix(in oklab, var(--ok) 22%, var(--display));
+  color: var(--ok);
+}
+
+.spec-band-node.band-tonal[data-active='true'] .spec-band-dot {
+  background: var(--ok);
+}
+
+.spec-band-node.band-deess[data-active='true'] {
+  border-style: solid;
+  border-color: var(--coral);
+  background: color-mix(in oklab, var(--coral) 22%, var(--display));
+  color: var(--coral-2);
+}
+
+.spec-band-node.band-deess[data-active='true'] .spec-band-dot {
+  background: var(--coral-2);
+}
+
+.spec-band-solo-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--hair-strong);
+  background: color-mix(in oklab, var(--display) 90%, transparent);
+  color: var(--fg-3);
+  font-family: var(--font-mono);
+  font-size: var(--fs-label, 11px);
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    border-color 130ms ease-out,
+    background-color 130ms ease-out,
+    color 130ms ease-out;
+}
+
+.spec-band-solo-btn:hover:not(:disabled) {
+  border-color: var(--cyan);
+  color: var(--cyan-2);
+}
+
+.spec-band-solo-btn[aria-pressed='true'] {
+  border-color: var(--cyan);
+  background: color-mix(in oklab, var(--cyan) 28%, var(--display));
+  color: var(--cyan-2);
+}
+
+.spec-band-solo-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.spec-band-solo-btn:focus-visible {
+  outline: 2px solid var(--cyan-2);
+  outline-offset: 2px;
+}
+
+/* Interactive HPF Node (>= 28x28px hit target) */
+.spec-hpf-node {
+  position: absolute;
+  left: var(--hpf-x, 20%);
+  top: 32%;
+  transform: translate(-50%, -50%);
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 2px solid var(--cyan-2);
+  background: color-mix(in oklab, var(--cyan) 28%, var(--display));
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--cyan) 16%, transparent);
+  cursor: ew-resize;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: auto;
+  z-index: 5;
+  padding: 0;
+  transition:
+    border-color 130ms ease-out,
+    background-color 130ms ease-out,
+    box-shadow 130ms ease-out;
+}
+
+.spec-hpf-node[data-enabled='false'] {
+  border: 1.5px dashed var(--fg-4);
+  background: color-mix(in oklab, var(--panel) 84%, transparent);
+  box-shadow: none;
+}
+
+.spec-hpf-node:focus-visible {
+  outline: 2px solid var(--cyan-2);
+  outline-offset: 2px;
+}
+
+.spec-hpf-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--cyan-2);
+}
+
+.spec-hpf-node[data-enabled='false'] .spec-hpf-dot {
+  background: var(--fg-4);
+}
+
+/* Real-time Band Solo visual sweep column */
+.spec-solo-band {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: var(--solo-left, 50%);
+  width: var(--solo-width, 4%);
+  background: linear-gradient(
+    180deg,
+    color-mix(in oklab, var(--cyan) 28%, transparent),
+    color-mix(in oklab, var(--ok) 12%, transparent)
+  );
+  border-inline: 1px solid color-mix(in oklab, var(--cyan-2) 76%, transparent);
+  pointer-events: none;
+  z-index: 3;
+}
+
+.spec-solo-tag {
+  position: absolute;
+  top: 4px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 2px 7px;
+  border-radius: var(--r-sm, 4px);
+  background: color-mix(in oklab, var(--display) 94%, transparent);
+  border: 1px solid color-mix(in oklab, var(--cyan) 58%, transparent);
+  color: var(--cyan-2);
+  font-size: var(--fs-label, 11px);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+/* Keyboard Band Solo Stepper (WCAG 2.2 AA 2.5.7) */
+.spec-solo-stepper {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: var(--r-sm, 4px);
+  border: 1px solid color-mix(in oklab, var(--cyan) 44%, var(--hair));
+  background: color-mix(in oklab, var(--cyan) 10%, var(--panel-2));
+  font-size: var(--fs-label, 11px);
+  color: var(--fg);
+}
+
+.spec-solo-sweep-slider {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--cyan);
+  background: var(--display);
+  color: var(--cyan-2);
+  font-family: var(--font-numeric);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--fs-label, 11px);
+  font-weight: 600;
+  cursor: ew-resize;
+}
+
+.spec-solo-sweep-slider:focus-visible {
+  outline: 2px solid var(--cyan-2);
+  outline-offset: 2px;
+}
+
+.spec-solo-step-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.spec-solo-step-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0 7px;
+  border-radius: var(--r-sm, 4px);
+  border: 1px solid var(--hair-strong);
+  background: var(--panel-2);
+  color: var(--fg);
+  font-family: var(--font-mono);
+  font-size: var(--fs-label, 11px);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.spec-solo-step-btn:hover {
+  border-color: var(--cyan);
+  color: var(--cyan-2);
+}
+
+.spec-solo-step-btn:focus-visible {
+  outline: 2px solid var(--cyan-2);
+  outline-offset: 2px;
+}
+
+.spec-solo-hint {
+  color: var(--fg-3);
+  font-size: var(--fs-label, 11px);
+  margin-inline-start: auto;
+}
+
+/* Hover crosshair & readout driven by CSS vars */
+.spectrum-panel .spec-hover-line {
+  left: var(--hover-x, 0%);
+}
+
+.spectrum-panel .spec-hover-pill {
+  left: var(--hover-pill-x, 50%);
+  top: var(--hover-pill-y, 20%);
+  font-size: var(--fs-label, 11px);
+  background: color-mix(in oklab, var(--display) 94%, transparent);
+}
+
+/* Piano ruler & legend: never squash in flex column, keep labels readable in split view */
+.spectrum-panel .spec-piano-ruler {
+  flex: 0 0 auto;
+  height: 18px;
+  min-height: 18px;
+}
+
+.spectrum-panel .spec-piano-note {
+  left: var(--oct-x, 0%);
+  font-size: var(--fs-label, 11px);
+  background: color-mix(in oklab, var(--display) 86%, transparent);
+}
+
+.spectrum-panel .spec-legend {
+  flex: 0 0 auto;
+  height: auto;
+  min-height: 16px;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+
+.spectrum-panel .spec-legend .item .txt {
+  display: inline;
+}
+
+/* ----------------------------------------------------- AudioStage Pro Upgrades */
+.as-stack .as-blend-slider {
+  min-height: 28px;
+  height: 28px;
+  min-width: 96px;
+}
+
+.as-blend-pct {
+  font-size: var(--fs-label, 11px);
+  color: var(--cyan-2);
+  min-width: 34px;
+}
+
+.as-wave-layer {
+  opacity: var(--as-wave-opacity, 1);
+  pointer-events: auto;
+}
+
+.as-stack[data-spec-active='true'] .as-wave-layer {
+  pointer-events: none;
+}
+
+.as-spec-layer {
+  opacity: var(--as-spec-opacity, 0);
+  pointer-events: none;
+}
+
+.as-stack[data-spec-active='true'] .as-spec-layer {
+  pointer-events: auto;
+}
+
+.as-stack .as-tool-btn {
+  min-width: 28px;
+  min-height: 28px;
+  height: auto;
+  padding: 0 9px;
+  font-size: var(--fs-label, 11px);
+}
+
+.as-stack .as-tool-btn[aria-expanded='true'] {
+  border-color: var(--cyan);
+  background: color-mix(in oklab, var(--cyan) 22%, var(--display-2));
+  color: var(--cyan-2);
+}
+
+.as-stack .as-tool-btn:focus-visible {
+  outline: 2px solid var(--cyan-2);
+  outline-offset: 2px;
+}
+
+.as-stack .as-repair-popover {
+  max-width: min(640px, calc(100% - 24px));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.as-repair-freq {
+  font-size: var(--fs-label, 11px);
+  color: var(--coral-2);
+  white-space: nowrap;
+}
+
+.as-repair-popover .sr-btn {
+  min-height: 28px;
+  min-width: 28px;
+  font-size: var(--fs-label, 11px);
+}
+
+.as-audition-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.as-audition-btn[aria-pressed='true'] {
+  border-color: var(--ok);
+  background: color-mix(in oklab, var(--ok) 22%, var(--display));
+  color: var(--ok);
+}
+
+.as-audition-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--fg-4);
+  flex-shrink: 0;
+}
+
+.as-audition-btn[aria-pressed='true'] .as-audition-dot {
+  background: var(--ok);
+}
+
+.as-numeric-form {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(84px, 1fr));
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--hair);
+}
+
+@media (max-width: 760px) {
+  .as-numeric-form {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.as-numeric-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.as-numeric-label {
+  font-size: var(--fs-label, 11px);
+  font-weight: 500;
+  color: var(--fg-2);
+  white-space: nowrap;
+}
+
+.as-numeric-input {
+  width: 100%;
+  min-width: 0;
+  min-height: 28px;
+  padding: 2px 7px;
+  border-radius: var(--r-sm, 4px);
+  border: 1px solid var(--hair-strong);
+  background: var(--display);
+  color: var(--fg);
+  font-family: var(--font-numeric);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--fs-label, 11px);
+}
+
+.as-numeric-input:focus-visible {
+  outline: 2px solid var(--cyan-2);
+  outline-offset: 1px;
+  border-color: var(--cyan);
+}
+
+.as-numeric-error {
+  grid-column: 1 / -1;
+  font-size: var(--fs-label, 11px);
+  color: var(--err);
+}
+
+/* ----------------------------------------------------- SpectrogramDisplay Floors */
+.spectrogram-plot-wrap.standalone {
+  height: 160px;
+}
+
+.spectrogram-panel .spectrogram-canvas {
+  width: 100%;
+  height: 100%;
+}
+
+.spectrogram-panel.standalone .spectrogram-canvas {
+  height: 160px;
+}
+
+.spectrogram-panel .spectrogram-axis,
+.spectrogram-panel .spectrogram-legend {
+  font-size: var(--fs-label, 11px);
+}
+
+.spectrogram-panel .spectrogram-seg-btn,
+.spectrogram-panel .spectrogram-clear-btn,
+.spectrogram-panel .spectrogram-repair-btn,
+.spectrogram-panel .wave-fit {
+  min-height: 28px;
+  min-width: 28px;
+  font-size: var(--fs-label, 11px);
+}
+
+/* ----------------------------------------------------- Reduced Motion */
+@media (prefers-reduced-motion: reduce) {
+  .spec-band-overlay,
+  .spec-band-node,
+  .spec-band-solo-btn,
+  .spec-hpf-node,
+  .spectrum-panel .spec-hpf-chip {
+    transition: none;
+  }
+}
+
+/* ----------------------------------------------------- Forced Colors (WCAG 2.2 AA) */
+@media (forced-colors: active) {
+  .rk-track,
+  .rk-tick {
+    stroke: GrayText;
+  }
+
+  .rk-arc.accent-cyan,
+  .rk-arc.accent-amber,
+  .rk-arc.accent-coral,
+  .rk-arc.accent-emerald,
+  .rk-tick.lit.accent-cyan,
+  .rk-tick.lit.accent-amber,
+  .rk-tick.lit.accent-coral,
+  .rk-tick.lit.accent-emerald,
+  .rk-notch {
+    stroke: Highlight;
+  }
+
+  .rk-cap-surface {
+    fill: Canvas;
+    stroke: CanvasText;
+  }
+
+  .rk-bevel-ring {
+    fill: Canvas;
+    stroke: CanvasText;
+  }
+
+  .rk-tip-dot {
+    fill: Highlight;
+  }
+
+  .rk-tip-halo,
+  .rk-halo {
+    stroke: none;
+  }
+
+  .rk-inline-input,
+  .as-numeric-input {
+    border: 2px solid CanvasText;
+    background: Field;
+    color: FieldText;
+  }
+
+  .rotary-knob:has(.rk-sr-input:focus-visible) .rk-dial-wrap,
+  .rk-inline-input:focus-visible,
+  .spec-band-node:focus-visible,
+  .spec-band-solo-btn:focus-visible,
+  .spec-hpf-node:focus-visible,
+  .spec-solo-sweep-slider:focus-visible,
+  .spec-solo-step-btn:focus-visible,
+  .spectrum-panel .spec-hpf-chip:focus-visible,
+  .as-stack .as-tool-btn:focus-visible,
+  .as-numeric-input:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+
+  .spec-hpf-curve-stroke {
+    stroke: Highlight;
+  }
+
+  .spec-hpf-node {
+    border: 2px solid Highlight;
+    background: Canvas;
+    box-shadow: none;
+  }
+
+  .spec-hpf-node[data-enabled='false'] {
+    border: 1.5px dashed GrayText;
+  }
+
+  .spec-hpf-dot {
+    background: Highlight;
+  }
+
+  .spec-band-node,
+  .spec-band-solo-btn,
+  .spec-solo-step-btn,
+  .spec-solo-sweep-slider,
+  .spec-solo-stepper,
+  .spec-solo-tag,
+  .spectrum-panel .spec-hover-pill,
+  .spectrum-panel .spec-hpf-chip,
+  .as-stack .as-tool-btn {
+    border: 1.5px solid CanvasText;
+    background: Canvas;
+    color: CanvasText;
+    box-shadow: none;
+  }
+
+  .spec-band-node[data-active='true'],
+  .spec-band-solo-btn[aria-pressed='true'],
+  .spectrum-panel .spec-hpf-chip[aria-pressed='true'],
+  .as-audition-btn[aria-pressed='true'],
+  .as-stack .as-tool-btn[aria-expanded='true'] {
+    border: 2px solid Highlight;
+    color: Highlight;
+  }
+
+  .spec-band-dot,
+  .as-audition-dot {
+    background: CanvasText;
+  }
+
+  .spec-band-node[data-active='true'] .spec-band-dot,
+  .as-audition-btn[aria-pressed='true'] .as-audition-dot {
+    background: Highlight;
+  }
+
+  .spec-solo-band {
+    border-inline: 2px solid Highlight;
+    background: transparent;
+  }
+}

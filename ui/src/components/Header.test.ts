@@ -22,7 +22,9 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import { updateRackSettings } from '../state/actions';
 import { setLocale } from '../state/i18n';
+import { DEFAULT_STUDIO_RACK_SETTINGS } from '../state/presets';
 import { useStore, getState } from '../state/store';
 import { Header } from './Header';
 
@@ -143,5 +145,42 @@ describe('Header i18n and language toggle', () => {
       });
     });
     expect(host.querySelector<HTMLElement>('.engine .txt .in')?.textContent).toBe('ENGINE BUSY');
+  });
+
+  it('renders inline AI command pill and History Drawer button with edit count badge', async () => {
+    await render();
+
+    const cmdPill = host.querySelector<HTMLButtonElement>('button.hdr-cmd-pill');
+    expect(cmdPill).not.toBeNull();
+    expect(cmdPill?.textContent).toContain('⌘K');
+    await act(async () => {
+      cmdPill!.click();
+    });
+    expect(getState().assistantDrawerOpen).toBe(true);
+
+    const historyBtn = host.querySelector<HTMLButtonElement>('button.hdr-history-btn');
+    expect(historyBtn).not.toBeNull();
+    expect(historyBtn?.getAttribute('aria-expanded')).toBe('false');
+    expect(host.querySelector('.hdr-history-count')).toBeNull();
+
+    await act(async () => {
+      updateRackSettings({ ...DEFAULT_STUDIO_RACK_SETTINGS, hpfCutoffHz: 95 });
+    });
+    expect(host.querySelector('.hdr-history-count')?.textContent).toBe('1');
+
+    await act(async () => {
+      historyBtn!.click();
+    });
+    expect(getState().historyDrawerOpen).toBe(true);
+    expect(getState().assistantDrawerOpen).toBe(false);
+    expect(historyBtn?.getAttribute('aria-expanded')).toBe('true');
+
+    // Kurdish localization for History button aria-label and host badge
+    await act(async () => {
+      getState().setHost('electron');
+      setLocale('ckb');
+    });
+    expect(historyBtn?.getAttribute('aria-label')).toBe('مێژووی دەستکاری');
+    expect(host.querySelector('.header-mid .badge')?.textContent).toBe('دێسکتۆپ');
   });
 });

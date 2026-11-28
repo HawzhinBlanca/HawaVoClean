@@ -8,15 +8,16 @@
 
 import { useEffect, useState } from 'react';
 import { retryEngineNow } from '../state/actions';
+import { useI18n } from '../state/i18n';
 import { deriveEnginePhase } from '../state/machines';
 import { jobInFlight, useStore } from '../state/store';
 import { IconWarn } from './Icons';
 
 /** m:ss, or "a moment" for the first second of an outage. */
-function fmtSince(ms: number): string {
+function fmtSince(ms: number, momentLabel: string, secondsShort: string): string {
   const s = Math.floor(ms / 1000);
-  if (s < 1) return 'a moment';
-  if (s < 60) return `${s} s`;
+  if (s < 1) return momentLabel;
+  if (s < 60) return `${s} ${secondsShort}`;
   const m = Math.floor(s / 60);
   return `${m}:${String(s - m * 60).padStart(2, '0')}`;
 }
@@ -36,6 +37,7 @@ function useTick(active: boolean): number {
 }
 
 export function EngineBanner() {
+  const { t } = useI18n();
   const engineStatus = useStore((s) => s.engineStatus);
   const engineVersion = useStore((s) => s.engineVersion);
   const engineOfflineSince = useStore((s) => s.engineOfflineSince);
@@ -63,28 +65,17 @@ export function EngineBanner() {
   const wait = nextProbeAt === null ? 0 : Math.max(0, nextProbeAt - now);
   const nextIn = (wait / 1000).toFixed(1);
 
-  // What is being held for the user, named item by item. A promise that
-  // "your work is safe" is worth nothing; a list is worth something.
   const kept: string[] = [];
   if (source) kept.push(source.name);
-  if (report) kept.push('its report');
-  if (history.length > 0) kept.push(`${history.length} run${history.length === 1 ? '' : 's'}`);
+  if (report) kept.push(t.ebItsReport);
+  if (history.length > 0) {
+    kept.push(`${history.length} ${history.length === 1 ? t.jhRunSingular : t.jhRunPlural}`);
+  }
 
   return (
-    // D1 · this used to be `role="alert" aria-live="assertive"` on the whole
-    // section — with a retry countdown and an outage clock ticking inside it
-    // four times a second. Every tick was a fresh interruption: a screen
-    // reader user could not hear anything else while the engine was down. The
-    // section is now an ordinary named region, and the announcement is one
-    // short sentence in a live element of its own whose text does not tick.
-    // Assertive is still the right level for it: the engine going away changes
-    // what every control on the screen can do, so it earns the interruption —
-    // once.
-    <section className="panel offline-bar" aria-label="Engine status">
+    <section className="panel offline-bar" aria-label={t.ebRegionAria}>
       <p className="sr-only" role="alert">
-        {inflight
-          ? 'Engine offline. A run was in flight; its outcome is read back when the engine returns.'
-          : 'Engine offline. Nothing on screen was lost, and the app is reconnecting on its own.'}
+        {inflight ? t.ebAlertInflight : t.ebAlertIdle}
       </p>
       <span className="ob-glyph" aria-hidden="true">
         <IconWarn size={15} />
@@ -92,46 +83,37 @@ export function EngineBanner() {
 
       <div className="ob-copy">
         <h2 className="ob-title">
-          Engine offline
+          {t.ebTitle}
           {offlineSince !== null ? (
-            <span className="ob-age mono"> · {fmtSince(now - offlineSince)}</span>
+            <span className="ob-age mono">
+              {' '}· {fmtSince(now - offlineSince, t.ebMoment, t.ebSecondsShort)}
+            </span>
           ) : null}
         </h2>
-        {/* Two lengths of the same sentence. A 640 px-tall window cannot spare
-            three lines of prose for an alert — the waveform underneath would
-            be squeezed to nothing — so the short form is shown there and the
-            full one wherever there is room. Both are always in the DOM; CSS
-            picks, so neither is ever half-shown or ellipsised. */}
         <p className="ob-detail ob-long">
           {inflight
-            ? 'The engine stopped while a run was in flight. Nothing on screen was lost — when it answers again the run’s real outcome is read back from the engine itself, not guessed.'
+            ? t.ebLongInflight
             : kept.length > 0
-              ? `The engine stopped answering. Nothing on screen was lost — ${kept.join(', ')} ${kept.length === 1 ? 'is' : 'are'} still loaded, and the controls that need the engine come back the moment it does.`
-              : 'The engine stopped answering. Start it again and this screen reconnects on its own — nothing here needs reloading.'}
+              ? `${t.ebLongKeptPrefix}${kept.join(', ')}${kept.length === 1 ? t.ebLongKeptSingular : t.ebLongKeptPlural}`
+              : t.ebLongEmpty}
         </p>
         <p className="ob-detail ob-short">
-          {inflight
-            ? 'A run was in flight; its real outcome is read back when the engine returns.'
-            : 'Nothing on screen was lost. Reconnecting automatically.'}
+          {inflight ? t.ebShortInflight : t.ebShortIdle}
         </p>
       </div>
 
-      {/* The countdown redraws four times a second. With the section no longer
-          a live region that costs nothing — it is a clock, read when you look
-          at it — so it stays in the accessibility tree where a user browsing
-          the banner can find out that a retry is coming. */}
       <div className="ob-act">
         <span className={`ob-state${probing ? ' live' : ''}`}>
           {probing ? (
-            'Reconnecting…'
+            t.ebReconnecting
           ) : (
             <>
-              Retry in <span className="mono">{nextIn}</span> s
+              {t.ebRetryIn} <span className="mono">{nextIn}</span> {t.ebSecondsShort}
             </>
           )}
         </span>
         <button type="button" className="btn small ob-retry" onClick={retryEngineNow}>
-          Retry now
+          {t.ebRetryNow}
         </button>
       </div>
     </section>

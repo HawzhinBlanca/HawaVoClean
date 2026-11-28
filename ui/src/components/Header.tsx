@@ -6,10 +6,16 @@ import { useReducedMotion } from '../state/reducedMotion';
 import { jobInFlight, useStore } from '../state/store';
 import { Led, type LedState } from './Led';
 
-const HOST_LABEL: Record<string, string> = {
+const HOST_LABEL_EN: Record<string, string> = {
   resolve: 'RESOLVE',
   electron: 'DESKTOP',
   web: 'WEB',
+};
+
+const HOST_LABEL_CKB: Record<string, string> = {
+  resolve: 'ڕیزۆڵڤ',
+  electron: 'دێسکتۆپ',
+  web: 'وێب',
 };
 
 /** Length of the readout cross-fade; must match `ix-txt-*` in interaction.css. */
@@ -23,11 +29,6 @@ const SWAP_MS = 240;
 function useSwap(text: string, enabled: boolean): string | null {
   const [prev, setPrev] = useState<string | null>(null);
   const last = useRef(text);
-  // Turning the preference on *during* a cross-fade cancels the timeout that
-  // would have cleared the outgoing word, so it would overprint the incoming
-  // one permanently — worse than the 240 ms overprint being avoided. Dropping
-  // the held word whenever motion is switched off is the whole fix. (Dormant
-  // until this file's hook became live; `motion/react`'s latched at mount.)
   useEffect(() => {
     if (!enabled) setPrev(null);
   }, [enabled]);
@@ -56,14 +57,44 @@ function signed(v: number, digits = 1): string {
   return `${s}${Math.abs(v).toFixed(digits)}`;
 }
 
+function IconHistoryClock() {
+  return (
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <path d="M2.5 8a5.5 5.5 0 1 0 1.45-3.72" />
+      <path d="M2.5 3.25v2.75h2.75" />
+      <path d="M8 5.25v3l2 1.25" />
+    </svg>
+  );
+}
+
+function IconSparkle() {
+  return (
+    <svg
+      width="12"
+      height="12"
+      viewBox="0 0 16 16"
+      fill="currentColor"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <path d="M8 1.25 9.65 6.35 14.75 8 9.65 9.65 8 14.75 6.35 9.65 1.25 8 6.35 6.35 8 1.25Z" />
+    </svg>
+  );
+}
+
 /**
- * B8 · the header used to be 46 px of empty chassis between the wordmark and
- * the engine lamp — at 1920 it was a third of the window wide and said
- * nothing. It now carries the master readout: what state the whole screen is
- * in, and the two or three numbers that state is *about*. It is the only
- * place those numbers appear at a glance-across-the-room size; the footer's
- * status line is a sentence, the plate's face is per-run, and this is the
- * headline. Below 1240 there is no room for it and it is not drawn at all.
+ * B8 · master readout carried in the middle of the header chassis.
  */
 function HeaderNow() {
   const source = useStore((s) => s.source);
@@ -74,7 +105,8 @@ function HeaderNow() {
   const upload = useStore((s) => s.upload);
   const job = useStore((s) => s.job);
   const report = useStore((s) => s.report);
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const isCkb = locale === 'ckb';
 
   const phase = deriveWorkspacePhase({
     source,
@@ -95,13 +127,7 @@ function HeaderNow() {
   if (phase === 'uploading' && upload) {
     tone = 'busy';
     label = t.uploading;
-    // The name goes in the *value* slot, like every other branch here. It was
-    // in the key slot, which does not shrink, so a long filename clipped hard
-    // and pushed the percentage off the end of the header.
     facts.push({ k: t.clip, v: upload.name });
-    // "Sent", not "Done": `upload.phase` reaches 'finishing' at
-    // loaded === total while the engine is still writing the file, so 100%
-    // here does not mean the upload is over.
     facts.push({
       k: t.sent,
       v: `${Math.round((upload.total ? upload.loaded / upload.total : 0) * 100)}%`,
@@ -118,7 +144,7 @@ function HeaderNow() {
     facts.push({ k: t.done, v: `${Math.round((status?.progress ?? 0) * 100)}%` });
   } else if (state === 'failed' || state === 'interrupted') {
     tone = 'fail';
-    label = state === 'interrupted' ? 'Interrupted' : t.failed;
+    label = state === 'interrupted' ? (isCkb ? 'پچڕا' : 'Interrupted') : t.failed;
     facts.push({ k: t.reason, v: status?.error?.code ?? status?.message ?? 'unknown' });
   } else if (state === 'cancelled') {
     tone = 'idle';
@@ -191,17 +217,24 @@ export function Header() {
   const setAssistantDrawerOpen = useStore((s) => s.setAssistantDrawerOpen);
   const modelsDrawerOpen = useStore((s) => s.modelsDrawerOpen);
   const setModelsDrawerOpen = useStore((s) => s.setModelsDrawerOpen);
+  const historyDrawerOpen = useStore((s) => s.historyDrawerOpen);
+  const setHistoryDrawerOpen = useStore((s) => s.setHistoryDrawerOpen);
   const rackUndo = useStore((s) => s.rackUndo);
   const overrideUndo = useStore((s) => s.overrideUndo);
   const spectralUndo = useStore((s) => s.spectralUndo);
   const running = useStore((s) => jobInFlight(s.job));
   const reduced = useReducedMotion() === true;
   const { locale, setLocale, t } = useI18n();
+  const isCkb = locale === 'ckb';
 
   const canUndo =
     !running && (rackUndo.canUndo || overrideUndo.canUndo || spectralUndo.canUndo);
   const canRedo =
     !running && (rackUndo.canRedo || overrideUndo.canRedo || spectralUndo.canRedo);
+  const editHistoryCount =
+    Math.max(0, rackUndo.length - 1) +
+    Math.max(0, overrideUndo.length - 1) +
+    Math.max(0, spectralUndo.length - 1);
 
   const switchMode = (next: 'simple' | 'pro'): void => {
     if (next === workspaceMode) return;
@@ -246,44 +279,26 @@ export function Header() {
     text = t.engineOffline;
   }
 
-  // CONNECTING → READY → BUSY are three readings of one instrument, so they
-  // cross-fade in place rather than snapping. The slot is a fixed width
-  // (interaction.css), so the version chip beside it never moves.
   const prev = useSwap(text, !reduced);
 
   return (
     <header className="panel header">
-      {/* D1 · the page had no h1 at all. The wordmark is the document's one
-          top-level heading; nothing about how it is drawn changes. */}
-      {/* The UI's own version, injected from ui/package.json at build time
-          (vite.config.ts). It was the literal string "v3.2" from the commit
-          that created this file — one titled "v3.3.0-dev" — so the wordmark
-          named the wrong product version on every screenshot in the perfection
-          log and through three adversarial audits. The lamp's `v{engineVersion}`
-          to the right is a different fact (what the engine answering us is),
-          and the two are worth being able to see disagree. */}
       <h1 className="wordmark">
         <span className="name">HAWAVOCLEAN</span>
         <span className="ver">v{__UI_VERSION__}</span>
       </h1>
       <div className="header-mid">
         <span className={`badge${host === 'resolve' ? ' accent' : ''}`}>
-          {HOST_LABEL[host] ?? 'WEB'}
+          {(isCkb ? HOST_LABEL_CKB[host] : HOST_LABEL_EN[host]) ?? (isCkb ? 'وێب' : 'WEB')}
         </span>
         <HeaderNow />
       </div>
-      {/* D1 · not a live region, deliberately. It was one, and a measured run
-          showed the cost: an eight-second job produced four announcements, and
-          two of them were this lamp saying ENGINE BUSY and then ENGINE READY —
-          the same two events the job's own status region had already announced
-          in words that actually say what happened ("Processing started",
-          "Processing finished. 5 of 5 units enhanced."). Two regions narrating
-          one event is the spam D1 exists to prevent. The lamp stays in the
-          accessibility tree, readable whenever the user browses the header;
-          the one engine transition that is *not* covered elsewhere — the
-          engine going away — is announced assertively by the offline banner. */}
       <div className="header-right">
-        <div className="hdr-undo-group" role="group" aria-label="History">
+        <div
+          className="hdr-undo-group"
+          role="group"
+          aria-label={isCkb ? 'مێژووی دەستکاری' : 'History'}
+        >
           <button
             type="button"
             className="hdr-undo-btn"
@@ -304,8 +319,27 @@ export function Header() {
           >
             <span aria-hidden="true">↷</span>
           </button>
+          <button
+            type="button"
+            className={`hdr-undo-btn hdr-history-btn${historyDrawerOpen ? ' active' : ''}`}
+            aria-expanded={historyDrawerOpen}
+            aria-label={isCkb ? 'مێژووی دەستکاری' : 'Edit history'}
+            title={isCkb ? 'کردنەوەی مێژووی دەستکاری' : 'Open edit history timeline'}
+            onClick={() => setHistoryDrawerOpen(!historyDrawerOpen)}
+          >
+            <IconHistoryClock />
+            {editHistoryCount > 0 ? (
+              <span className="hdr-history-count mono" aria-hidden="true">
+                {editHistoryCount}
+              </span>
+            ) : null}
+          </button>
         </div>
-        <div className="hdr-mode-group" role="group" aria-label="Workspace mode">
+        <div
+          className="hdr-mode-group"
+          role="group"
+          aria-label={isCkb ? 'دۆخی کارکردن' : 'Workspace mode'}
+        >
           <button
             type="button"
             className={`hdr-mode-btn${workspaceMode === 'simple' ? ' active' : ''}`}
@@ -337,13 +371,19 @@ export function Header() {
         </button>
         <button
           type="button"
-          className="hdr-ai-btn"
+          className="hdr-ai-btn hdr-cmd-pill"
           aria-expanded={assistantDrawerOpen}
           aria-label={t.aiAssistant}
           title={t.aiAssistantTitle}
           onClick={() => setAssistantDrawerOpen(!assistantDrawerOpen)}
         >
-          <span>{t.aiAssistant}</span>
+          <span className="hdr-cmd-icon" aria-hidden="true">
+            <IconSparkle />
+          </span>
+          <span className="hdr-cmd-label">{t.aiAssistant}</span>
+          <span className="hdr-cmd-hint" aria-hidden="true">
+            {isCkb ? 'بە چات داوا بکە…' : 'Ask AI…'}
+          </span>
           <kbd className="hdr-ai-kbd" aria-hidden="true">
             ⌘K
           </kbd>
@@ -358,7 +398,7 @@ export function Header() {
         >
           {t.langToggleLabel}
         </button>
-        <div className="engine">
+        <div className="engine" title={engineVersion ? `${text} · v${engineVersion}` : text}>
           <Led state={led} />
           <span className="txt">
             {prev ? (

@@ -1,5 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { previewRegion } from '../state/actions';
+import { useI18n, type TranslationCatalog } from '../state/i18n';
 import { useStore } from '../state/store';
 import {
   AMBIENCE_FLOOR_OPTIONS,
@@ -44,27 +45,35 @@ export interface StudioRackProps {
   className?: string | undefined;
 }
 
-const DELIVERY_OPTIONS: readonly { id: DeliveryPresetId; label: string; description: string }[] = [
-  { id: 'match_input', label: 'Match Input', description: 'Preserve source loudness' },
-  { id: 'ebu_r128', label: 'EBU -23', description: 'EBU R128 broadcast (-23 LUFS)' },
-  { id: 'atsc_a85', label: 'ATSC -24', description: 'ATSC A/85 broadcast (-24 LUFS)' },
-  { id: 'podcast', label: 'Podcast -16', description: 'Podcast dialogue (-16 LUFS)' },
-  { id: 'streaming', label: 'Stream -14', description: 'Streaming delivery (-14 LUFS)' },
+const DELIVERY_OPTIONS: readonly {
+  id: DeliveryPresetId;
+  labelKey: keyof TranslationCatalog;
+  descKey: keyof TranslationCatalog;
+}[] = [
+  { id: 'match_input', labelKey: 'srDeliveryMatchLabel', descKey: 'srDeliveryMatchDesc' },
+  { id: 'ebu_r128', labelKey: 'proDeliveryEbu', descKey: 'srDeliveryEbuDesc' },
+  { id: 'atsc_a85', labelKey: 'srDeliveryAtscLabel', descKey: 'srDeliveryAtscDesc' },
+  { id: 'podcast', labelKey: 'proDeliveryPodcast', descKey: 'srDeliveryPodcastDesc' },
+  { id: 'streaming', labelKey: 'proDeliveryStream', descKey: 'srDeliveryStreamDesc' },
 ];
 
-const EXPORT_FORMAT_OPTIONS: readonly { id: ExportFormatId; label: string; videoOnly?: boolean }[] = [
-  { id: 'wav24', label: 'WAV 24-bit' },
-  { id: 'wav32f', label: 'WAV 32f' },
-  { id: 'flac', label: 'FLAC' },
-  { id: 'aac', label: 'AAC' },
-  { id: 'video_mux', label: 'Mux Video', videoOnly: true },
+const EXPORT_FORMAT_OPTIONS: readonly {
+  id: ExportFormatId;
+  labelKey: keyof TranslationCatalog;
+  videoOnly?: boolean;
+}[] = [
+  { id: 'wav24', labelKey: 'srFormatWav24' },
+  { id: 'wav32f', labelKey: 'srFormatWav32f' },
+  { id: 'flac', labelKey: 'srFormatFlac' },
+  { id: 'aac', labelKey: 'srFormatAac' },
+  { id: 'video_mux', labelKey: 'srFormatMuxVideo', videoOnly: true },
 ];
 
-const STEREO_MODE_OPTIONS: readonly { id: StereoModeId; label: string }[] = [
-  { id: 'auto', label: 'Auto' },
-  { id: 'dual_mono_same', label: 'Dual Mono' },
-  { id: 'split_speakers', label: 'Split Speakers' },
-  { id: 'true_stereo_ms', label: 'True Stereo M/S' },
+const STEREO_MODE_OPTIONS: readonly { id: StereoModeId; labelKey: keyof TranslationCatalog }[] = [
+  { id: 'auto', labelKey: 'proStereoAuto' },
+  { id: 'dual_mono_same', labelKey: 'srStereoDualMono' },
+  { id: 'split_speakers', labelKey: 'srStereoSplitSpeakers' },
+  { id: 'true_stereo_ms', labelKey: 'srStereoTrueMs' },
 ];
 
 type FinishingBooleanKey =
@@ -75,17 +84,21 @@ type FinishingBooleanKey =
   | 'tonalRestoration'
   | 'levelRider';
 
-const FINISHING_TOGGLES: readonly { key: FinishingBooleanKey; label: string; title: string }[] = [
-  { key: 'deplosive', label: 'De-Plosive', title: 'Attenuate vocal P/B wind bursts' },
-  { key: 'mouthDeclick', label: 'De-Click', title: 'Remove lip and mouth clicks' },
-  { key: 'declip', label: 'De-Clip', title: 'Reconstruct clipped peaks' },
-  { key: 'deess', label: 'De-Ess', title: 'Tame harsh sibilance' },
-  { key: 'tonalRestoration', label: 'Tonal', title: 'Restore balanced vocal presence' },
-  { key: 'levelRider', label: 'Leveler', title: 'Smooth dialogue loudness dynamics' },
+const FINISHING_TOGGLES: readonly {
+  key: FinishingBooleanKey;
+  labelKey: keyof TranslationCatalog;
+  titleKey: keyof TranslationCatalog;
+}[] = [
+  { key: 'deplosive', labelKey: 'proDePlosive', titleKey: 'srTitleDePlosive' },
+  { key: 'mouthDeclick', labelKey: 'deClick', titleKey: 'srTitleDeClick' },
+  { key: 'declip', labelKey: 'deClip', titleKey: 'srTitleDeClip' },
+  { key: 'deess', labelKey: 'proDeEss', titleKey: 'srTitleDeEss' },
+  { key: 'tonalRestoration', labelKey: 'proTonal', titleKey: 'srTitleTonal' },
+  { key: 'levelRider', labelKey: 'proLeveler', titleKey: 'srTitleLeveler' },
 ];
 
-function formatAmbienceLabel(db: number | null): string {
-  return db === null ? 'Off' : `${db} dB`;
+function formatAmbienceLabel(db: number | null, offLabel: string): string {
+  return db === null ? offLabel : `${db} dB`;
 }
 
 export function StudioRack({
@@ -108,6 +121,7 @@ export function StudioRack({
   onPreviewRegion,
   className,
 }: StudioRackProps) {
+  const { t } = useI18n();
   const uid = useId();
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -188,7 +202,7 @@ export function StudioRack({
     const found = allPresets.find((p) => p.id === id);
     if (!found) return;
     setInternalActiveId(found.id);
-    setFeedback({ kind: 'status', text: `Loaded preset "${found.name}".` });
+    setFeedback({ kind: 'status', text: `${t.srFeedbackLoadedPrefix} "${found.name}".` });
     if (onSelectPreset) {
       onSelectPreset(found);
     } else {
@@ -201,7 +215,7 @@ export function StudioRack({
     if (disabled) return;
     const trimmed = saveName.trim();
     if (!trimmed) {
-      setFeedback({ kind: 'error', text: 'Enter a preset name before saving.' });
+      setFeedback({ kind: 'error', text: t.srFeedbackEnterName });
       return;
     }
     try {
@@ -224,13 +238,13 @@ export function StudioRack({
       setFeedback({
         kind: 'status',
         text: persisted
-          ? `Saved preset "${trimmed}".`
-          : `Saved preset "${trimmed}" for this session (storage full or unavailable).`,
+          ? `${t.srFeedbackSavedPrefix} "${trimmed}".`
+          : `${t.srFeedbackSavedPrefix} "${trimmed}" ${t.srFeedbackSessionSuffix}`,
       });
     } catch (err) {
       setFeedback({
         kind: 'error',
-        text: err instanceof Error ? err.message : 'Unable to save preset.',
+        text: err instanceof Error ? err.message : t.srFeedbackSaveErr,
       });
     }
   };
@@ -250,11 +264,11 @@ export function StudioRack({
         );
         setInternalActiveId('');
       }
-      setFeedback({ kind: 'status', text: `Deleted preset "${selectedPreset.name}".` });
+      setFeedback({ kind: 'status', text: `${t.srFeedbackDeletedPrefix} "${selectedPreset.name}".` });
     } catch (err) {
       setFeedback({
         kind: 'error',
-        text: err instanceof Error ? err.message : 'Unable to delete preset.',
+        text: err instanceof Error ? err.message : t.srFeedbackDeleteErr,
       });
     }
   };
@@ -275,11 +289,11 @@ export function StudioRack({
       setExportedJson(json);
       setPanelMode('export');
       onExportPreset?.(json, snapshot);
-      setFeedback({ kind: 'status', text: `Exported "${snapshot.name}" as JSON.` });
+      setFeedback({ kind: 'status', text: `${t.srFeedbackExportedPrefix} "${snapshot.name}" ${t.srFeedbackExportedSuffix}` });
     } catch (err) {
       setFeedback({
         kind: 'error',
-        text: err instanceof Error ? err.message : 'Unable to export preset JSON.',
+        text: err instanceof Error ? err.message : t.srFeedbackExportErr,
       });
     }
   };
@@ -317,13 +331,13 @@ export function StudioRack({
       setFeedback({
         kind: 'status',
         text: persisted
-          ? `Imported preset "${res.preset.name}".`
-          : `Imported preset "${res.preset.name}" for this session (storage full or unavailable).`,
+          ? `${t.srFeedbackImportedPrefix} "${res.preset.name}".`
+          : `${t.srFeedbackImportedPrefix} "${res.preset.name}" ${t.srFeedbackSessionSuffix}`,
       });
     } catch (err) {
       setFeedback({
         kind: 'error',
-        text: err instanceof Error ? err.message : 'Unable to import preset.',
+        text: err instanceof Error ? err.message : t.srFeedbackImportErr,
       });
     }
   };
@@ -349,21 +363,21 @@ export function StudioRack({
   return (
     <section
       className={`studio-rack${className ? ` ${className}` : ''}`}
-      aria-label="Studio parameter rack"
+      aria-label={t.srAriaLabel}
       data-disabled={disabled ? 'true' : 'false'}
     >
       <div className="sr-header">
         <div className="sr-title-group">
-          <h3 className="sr-title">Studio Rack</h3>
+          <h3 className="sr-title">{t.srTitle}</h3>
           <span className="sr-subtitle">
-            {selectedPreset ? selectedPreset.name : 'Custom parameters'}
+            {selectedPreset ? selectedPreset.name : t.srCustomParams}
           </span>
         </div>
 
         <div className="sr-preset-bar">
           <div className="sr-preset-select-wrap">
             <label htmlFor={`${uid}-preset`} className="sr-only">
-              Studio preset
+              {t.srPresetLabel}
             </label>
             <select
               id={`${uid}-preset`}
@@ -372,9 +386,9 @@ export function StudioRack({
               onChange={handlePresetSelect}
               disabled={disabled}
             >
-              <option value="">Custom settings…</option>
+              <option value="">{t.srCustomSettings}</option>
               {builtinList.length > 0 ? (
-                <optgroup label="Built-in Studio Presets">
+                <optgroup label={t.srBuiltinPresets}>
                   {builtinList.map((preset) => (
                     <option key={preset.id} value={preset.id}>
                       {preset.name}
@@ -383,7 +397,7 @@ export function StudioRack({
                 </optgroup>
               ) : null}
               {userList.length > 0 ? (
-                <optgroup label="User Presets">
+                <optgroup label={t.srUserPresets}>
                   {userList.map((preset) => (
                     <option key={preset.id} value={preset.id}>
                       {preset.name}
@@ -399,15 +413,15 @@ export function StudioRack({
               type="button"
               className="sr-btn sr-btn-preview"
               disabled={disabled || !effectiveCanPreview || previewing}
-              aria-label="Preview selected region (hotkey P)"
+              aria-label={t.srPreviewAria}
               title={
                 effectiveCanPreview
-                  ? 'Instant warm region preview on Cleaned deck (P)'
-                  : 'Load a clip while the engine is ready to preview'
+                  ? t.srPreviewTitleReady
+                  : t.srPreviewTitleDisabled
               }
               onClick={handlePreviewClick}
             >
-              {previewing ? 'Previewing…' : 'Preview (P)'}
+              {previewing ? t.srPreviewing : t.srPreviewBtn}
             </button>
             <button
               type="button"
@@ -419,7 +433,7 @@ export function StudioRack({
                 setPanelMode((m) => (m === 'save' ? 'none' : 'save'));
               }}
             >
-              Save
+              {t.srSaveBtn}
             </button>
             <button
               type="button"
@@ -431,7 +445,7 @@ export function StudioRack({
                 setPanelMode((m) => (m === 'import' ? 'none' : 'import'));
               }}
             >
-              Import
+              {t.srImportBtn}
             </button>
             <button
               type="button"
@@ -440,17 +454,17 @@ export function StudioRack({
               aria-expanded={panelMode === 'export'}
               onClick={handleExportClick}
             >
-              Export
+              {t.srExportBtn}
             </button>
             {selectedPreset && !selectedPreset.builtin ? (
               <button
                 type="button"
                 className="sr-btn sr-btn-danger"
                 disabled={disabled}
-                aria-label={`Delete preset ${selectedPreset.name}`}
+                aria-label={`${t.srDeletePresetAriaPrefix} ${selectedPreset.name}`}
                 onClick={handleDeleteSelected}
               >
-                Delete
+                {t.srDeleteBtn}
               </button>
             ) : null}
           </div>
@@ -458,9 +472,9 @@ export function StudioRack({
       </div>
 
       {panelMode === 'save' ? (
-        <form className="sr-subpanel" onSubmit={handleSaveSubmit} aria-label="Save user preset">
+        <form className="sr-subpanel" onSubmit={handleSaveSubmit} aria-label={t.srSaveFormAria}>
           <label htmlFor={`${uid}-save-name`} className="sr-label">
-            Preset Name
+            {t.srPresetNameLabel}
           </label>
           <div className="sr-subpanel-row">
             <input
@@ -469,28 +483,28 @@ export function StudioRack({
               className="sr-text-input"
               value={saveName}
               onChange={(e) => setSaveName(e.target.value)}
-              placeholder="e.g. Studio Boom Interview"
+              placeholder={t.srPresetNamePlaceholder}
               maxLength={80}
               disabled={disabled}
             />
             <button type="submit" className="sr-btn sr-btn-primary" disabled={disabled}>
-              Save Preset
+              {t.srSavePresetSubmit}
             </button>
             <button
               type="button"
               className="sr-btn"
               onClick={() => setPanelMode('none')}
             >
-              Cancel
+              {t.cancelBtn}
             </button>
           </div>
         </form>
       ) : null}
 
       {panelMode === 'import' ? (
-        <form className="sr-subpanel" onSubmit={handleImportSubmit} aria-label="Import preset JSON">
+        <form className="sr-subpanel" onSubmit={handleImportSubmit} aria-label={t.srImportFormAria}>
           <label htmlFor={`${uid}-import-json`} className="sr-label">
-            Paste Preset JSON
+            {t.srPasteJsonLabel}
           </label>
           <textarea
             id={`${uid}-import-json`}
@@ -502,23 +516,23 @@ export function StudioRack({
           />
           <div className="sr-subpanel-row">
             <button type="submit" className="sr-btn sr-btn-primary" disabled={disabled}>
-              Import Preset
+              {t.srImportPresetSubmit}
             </button>
             <button
               type="button"
               className="sr-btn"
               onClick={() => setPanelMode('none')}
             >
-              Cancel
+              {t.cancelBtn}
             </button>
           </div>
         </form>
       ) : null}
 
       {panelMode === 'export' ? (
-        <div className="sr-subpanel" role="region" aria-label="Exported preset JSON">
+        <div className="sr-subpanel" role="region" aria-label={t.srExportRegionAria}>
           <label htmlFor={`${uid}-export-json`} className="sr-label">
-            Portable Preset JSON
+            {t.srPortableJsonLabel}
           </label>
           <textarea
             id={`${uid}-export-json`}
@@ -532,7 +546,7 @@ export function StudioRack({
               className="sr-btn"
               onClick={() => setPanelMode('none')}
             >
-              Close
+              {t.srCloseBtn}
             </button>
           </div>
         </div>
@@ -554,7 +568,7 @@ export function StudioRack({
       <div className="sr-section" style={{ alignItems: 'center' }}>
         <RotaryKnob
           inputId={`${uid}-strength`}
-          label="Amount / Strength"
+          label={t.srAmountStrength}
           value={strengthPct}
           min={10}
           max={100}
@@ -573,9 +587,9 @@ export function StudioRack({
       <div className="sr-section">
         <div className="sr-row-head">
           <span className="sr-label" id={`${uid}-amb-label`}>
-            Ambience Floor
+            {t.srAmbienceFloor}
           </span>
-          <span className="sr-readout">{formatAmbienceLabel(settings.ambienceFloorDb)}</span>
+          <span className="sr-readout">{formatAmbienceLabel(settings.ambienceFloorDb, t.polishOff)}</span>
         </div>
         <div
           className="sr-pill-group"
@@ -593,7 +607,7 @@ export function StudioRack({
                 disabled={disabled}
                 onClick={() => patchSettings({ ambienceFloorDb: db })}
               >
-                {formatAmbienceLabel(db)}
+                {formatAmbienceLabel(db, t.polishOff)}
               </button>
             );
           })}
@@ -604,10 +618,10 @@ export function StudioRack({
       <div className="sr-section">
         <div className="sr-row-head">
           <span className="sr-label" id={`${uid}-fin-label`}>
-            Finishing Chain
+            {t.srFinishingChain}
           </span>
           <span className="sr-readout">
-            {hpfActive ? `HPF ${settings.hpfCutoffHz} Hz` : 'HPF Bypass'}
+            {hpfActive ? `${t.proHpf} ${settings.hpfCutoffHz} Hz` : t.srHpfBypass}
           </span>
         </div>
         <div
@@ -620,11 +634,11 @@ export function StudioRack({
             className="sr-pill"
             aria-pressed={hpfActive}
             disabled={disabled}
-            title="High-pass rumble filter (20–120 Hz)"
+            title={t.srHpfTitle}
             onClick={() => patchSettings({ hpfEnabled: !hpfActive })}
           >
             <span className="sr-led" aria-hidden="true" />
-            HPF
+            {t.proHpf}
           </button>
           {FINISHING_TOGGLES.map((toggle) => {
             const active = settings[toggle.key];
@@ -635,11 +649,11 @@ export function StudioRack({
                 className="sr-pill"
                 aria-pressed={active}
                 disabled={disabled}
-                title={toggle.title}
+                title={t[toggle.titleKey]}
                 onClick={() => patchSettings({ [toggle.key]: !active })}
               >
                 <span className="sr-led" aria-hidden="true" />
-                {toggle.label}
+                {t[toggle.labelKey]}
               </button>
             );
           })}
@@ -649,7 +663,7 @@ export function StudioRack({
           <div className="sr-hpf-row" style={{ justifyContent: 'center' }}>
             <RotaryKnob
               inputId={`${uid}-hpf-hz`}
-              label="HPF Cutoff"
+              label={t.srHpfCutoff}
               value={settings.hpfCutoffHz}
               min={HPF_MIN_HZ}
               max={HPF_MAX_HZ}
@@ -672,7 +686,7 @@ export function StudioRack({
       {/* Delivery Target Pills */}
       <div className="sr-section">
         <span className="sr-label" id={`${uid}-delivery-label`}>
-          Delivery Target
+          {t.srDeliveryTarget}
         </span>
         <div
           className="sr-pill-group"
@@ -686,10 +700,10 @@ export function StudioRack({
               className="sr-pill"
               aria-pressed={settings.deliveryPreset === opt.id}
               disabled={disabled}
-              title={opt.description}
+              title={t[opt.descKey]}
               onClick={() => patchSettings({ deliveryPreset: opt.id })}
             >
-              {opt.label}
+              {t[opt.labelKey]}
             </button>
           ))}
         </div>
@@ -699,7 +713,7 @@ export function StudioRack({
       <div className="sr-grid-2">
         <div className="sr-section">
           <span className="sr-label" id={`${uid}-format-label`}>
-            Export Format
+            {t.srExportFormat}
           </span>
           <div
             className="sr-pill-group"
@@ -708,6 +722,7 @@ export function StudioRack({
           >
             {EXPORT_FORMAT_OPTIONS.map((opt) => {
               const formatDisabled = disabled || (opt.videoOnly === true && !isVideoSource);
+              const optLabel = t[opt.labelKey];
               return (
                 <button
                   key={opt.id}
@@ -717,8 +732,8 @@ export function StudioRack({
                   disabled={formatDisabled}
                   title={
                     opt.videoOnly && !isVideoSource
-                      ? 'Mux Video is available only when the source is a video file'
-                      : opt.label
+                      ? t.srFormatMuxVideoOnlyTitle
+                      : optLabel
                   }
                   onClick={() => {
                     if (!formatDisabled) {
@@ -726,7 +741,7 @@ export function StudioRack({
                     }
                   }}
                 >
-                  {opt.label}
+                  {optLabel}
                 </button>
               );
             })}
@@ -735,7 +750,7 @@ export function StudioRack({
 
         <div className="sr-section">
           <label htmlFor={`${uid}-stereo`} className="sr-label">
-            Stereo Routing
+            {t.srStereoRouting}
           </label>
           <select
             id={`${uid}-stereo`}
@@ -746,7 +761,7 @@ export function StudioRack({
           >
             {STEREO_MODE_OPTIONS.map((opt) => (
               <option key={opt.id} value={opt.id}>
-                {opt.label}
+                {t[opt.labelKey]}
               </option>
             ))}
           </select>
@@ -756,7 +771,7 @@ export function StudioRack({
       {/* Batch Output Naming Template */}
       <div className="sr-section">
         <label htmlFor={`${uid}-naming`} className="sr-label">
-          Batch Output Naming Template
+          {t.srNamingTemplate}
         </label>
         <input
           id={`${uid}-naming`}
@@ -771,7 +786,7 @@ export function StudioRack({
         />
         <div id={`${uid}-naming-preview`} className="sr-naming-preview">
           <span>
-            {namingCheck.ok ? 'Preview:' : namingCheck.error}
+            {namingCheck.ok ? t.srPreviewPrefix : namingCheck.error}
           </span>
           <code>{outputPreview}</code>
         </div>

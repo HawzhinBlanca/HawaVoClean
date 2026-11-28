@@ -387,6 +387,7 @@ export interface AppState {
   pendingChatPrompt: string | null;
   batchDrawerOpen: boolean;
   modelsDrawerOpen: boolean;
+  historyDrawerOpen: boolean;
   activeGoalId: string | null;
   stageBlend: number;
   toasts: ToastItem[];
@@ -457,6 +458,7 @@ export interface AppState {
   setPendingChatPrompt(prompt: string | null): void;
   setBatchDrawerOpen(open: boolean): void;
   setModelsDrawerOpen(open: boolean): void;
+  setHistoryDrawerOpen(open: boolean): void;
   setActiveGoalId(goalId: string | null): void;
   setStageBlend(blend: number): void;
   pushToast(text: string, kind?: ToastItem['kind'], durationMs?: number): void;
@@ -528,13 +530,16 @@ export const useStore = create<AppState>((set) => ({
   rackDirty: false,
   rackUndo: createUndoStack<StudioRackSettings>(
     { ...DEFAULT_STUDIO_RACK_SETTINGS },
-    { equals: shallowRecordEqual },
+    { equals: shallowRecordEqual, initialMeta: { label: 'Initial rack settings' } },
   ),
   takes: [],
   activeTakeId: null,
   unitOverrides: {},
-  overrideUndo: createUndoStack<UnitOverrideMap>({}, { equals: shallowRecordEqual }),
-  spectralUndo: createUndoStack<string | null>(null),
+  overrideUndo: createUndoStack<UnitOverrideMap>(
+    {},
+    { equals: shallowRecordEqual, initialMeta: { label: 'Initial unit decisions' } },
+  ),
+  spectralUndo: createUndoStack<string | null>(null, { initialMeta: { label: 'Initial audio' } }),
   lastUndoDomain: null,
   spectralSelection: null,
   videoPreviewCollapsed: false,
@@ -547,6 +552,7 @@ export const useStore = create<AppState>((set) => ({
   pendingChatPrompt: null,
   batchDrawerOpen: false,
   modelsDrawerOpen: false,
+  historyDrawerOpen: false,
   activeGoalId: null,
   stageBlend: 0,
   toasts: [],
@@ -654,6 +660,7 @@ export const useStore = create<AppState>((set) => ({
         batchDrawerOpen: next === 'batch',
         modelsDrawerOpen: next === 'models',
         shortcutsOpen: next === 'shortcuts',
+        ...(next !== 'none' ? { historyDrawerOpen: false } : {}),
       };
     }),
   setStatus: (statusLine) => set({ statusLine }),
@@ -754,6 +761,7 @@ export const useStore = create<AppState>((set) => ({
       batchDrawerOpen: next === 'batch',
       modelsDrawerOpen: next === 'models',
       shortcutsOpen: next === 'shortcuts',
+      historyDrawerOpen: false,
     }),
   setAssistantDrawerOpen: (open) =>
     set((s) => {
@@ -767,6 +775,7 @@ export const useStore = create<AppState>((set) => ({
         batchDrawerOpen: next === 'batch',
         modelsDrawerOpen: next === 'models',
         shortcutsOpen: next === 'shortcuts',
+        ...(next !== 'none' ? { historyDrawerOpen: false } : {}),
       };
     }),
   setPendingChatPrompt: (pendingChatPrompt) => set({ pendingChatPrompt }),
@@ -782,6 +791,7 @@ export const useStore = create<AppState>((set) => ({
         batchDrawerOpen: next === 'batch',
         modelsDrawerOpen: next === 'models',
         shortcutsOpen: next === 'shortcuts',
+        ...(next !== 'none' ? { historyDrawerOpen: false } : {}),
       };
     }),
   setModelsDrawerOpen: (open) =>
@@ -796,8 +806,22 @@ export const useStore = create<AppState>((set) => ({
         batchDrawerOpen: next === 'batch',
         modelsDrawerOpen: next === 'models',
         shortcutsOpen: next === 'shortcuts',
+        ...(next !== 'none' ? { historyDrawerOpen: false } : {}),
       };
     }),
+  setHistoryDrawerOpen: (open) =>
+    set(() =>
+      open
+        ? {
+            activeOverlay: 'none',
+            assistantDrawerOpen: false,
+            batchDrawerOpen: false,
+            modelsDrawerOpen: false,
+            shortcutsOpen: false,
+            historyDrawerOpen: true,
+          }
+        : { historyDrawerOpen: false },
+    ),
   setActiveGoalId: (activeGoalId) => set({ activeGoalId }),
   setStageBlend: (blend) => set({ stageBlend: Math.min(1, Math.max(0, Number.isFinite(blend) ? blend : 0)) }),
   pushToast: (text, kind = 'info', durationMs = 4200) => {
@@ -841,8 +865,11 @@ export const useStore = create<AppState>((set) => ({
       takes: [],
       activeTakeId: null,
       unitOverrides: {},
-      overrideUndo: createUndoStack<UnitOverrideMap>({}, { equals: shallowRecordEqual }),
-      spectralUndo: createUndoStack<string | null>(null),
+      overrideUndo: createUndoStack<UnitOverrideMap>(
+        {},
+        { equals: shallowRecordEqual, initialMeta: { label: 'Initial unit decisions' } },
+      ),
+      spectralUndo: createUndoStack<string | null>(null, { initialMeta: { label: 'Initial audio' } }),
       lastUndoDomain: null,
       spectralSelection: null,
       error: null,

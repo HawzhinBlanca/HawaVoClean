@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
+import { useI18n } from '../state/i18n';
 import '../styles/studio-rack.css';
 
 /** Maximum tolerated audio/video drift in seconds (40 ms). */
@@ -63,10 +64,12 @@ export function VideoPreview({
   onSeek,
   collapsed,
   onToggleCollapse,
-  title = 'Video Preview',
+  title,
   duration,
   className,
 }: VideoPreviewProps) {
+  const { t } = useI18n();
+  const effectiveTitle = title ?? t.vpDefaultTitle;
   const uid = useId();
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const lastProgrammaticTargetRef = useRef<number | null>(null);
@@ -169,11 +172,11 @@ export function VideoPreview({
         type="button"
         className={`video-preview-pill${className ? ` ${className}` : ''}`}
         aria-expanded={false}
-        aria-label={`Expand ${title}`}
+        aria-label={`${t.vpExpandPrefix} ${effectiveTitle}`}
         onClick={onToggleCollapse}
       >
         <span aria-hidden="true">▣</span>
-        <span>{title}</span>
+        <span>{effectiveTitle}</span>
         <span className="vp-time">{formatTimecode(safeTime)}</span>
       </button>
     );
@@ -182,11 +185,11 @@ export function VideoPreview({
   return (
     <aside
       className={`video-preview${className ? ` ${className}` : ''}`}
-      aria-label={title}
+      aria-label={effectiveTitle}
     >
       <div className="vp-header">
         <div className="vp-title-wrap">
-          <span className="vp-title">{title}</span>
+          <span className="vp-title">{effectiveTitle}</span>
           <span className="vp-time" data-testid="video-preview-time">
             {formatTimecode(safeTime)}
           </span>
@@ -195,8 +198,8 @@ export function VideoPreview({
           type="button"
           className="vp-collapse-btn"
           aria-expanded={true}
-          aria-label={`Collapse ${title}`}
-          title="Collapse picture-in-picture preview"
+          aria-label={`${t.vpCollapsePrefix} ${effectiveTitle}`}
+          title={t.vpCollapseTitle}
           onClick={onToggleCollapse}
         >
           <span aria-hidden="true">−</span>
@@ -206,7 +209,7 @@ export function VideoPreview({
       <div className="vp-stage">
         {hasError ? (
           <p className="vp-error" role="status">
-            Video preview unavailable for this stream — audio playback continues normally.
+            {t.vpErrorText}
           </p>
         ) : (
           <video
@@ -216,7 +219,7 @@ export function VideoPreview({
             muted
             playsInline
             preload="metadata"
-            aria-label={`${title} video frame`}
+            aria-label={`${effectiveTitle} ${t.vpVideoFrameSuffix}`}
             onLoadedMetadata={(e) => {
               const el = e.currentTarget;
               if (Number.isFinite(el.duration) && el.duration > 0) {
@@ -266,7 +269,7 @@ export function VideoPreview({
         {onSeek && effectiveDuration > 0 ? (
           <>
             <label htmlFor={`${uid}-scrub`} className="sr-only">
-              Seek video preview
+              {t.vpSeekLabel}
             </label>
             <input
               id={`${uid}-scrub`}
@@ -286,7 +289,7 @@ export function VideoPreview({
             />
           </>
         ) : null}
-        <span className="vp-sync-badge">SYNC ≤40ms</span>
+        <span className="vp-sync-badge">{t.vpSyncBadge}</span>
       </div>
     </aside>
   );

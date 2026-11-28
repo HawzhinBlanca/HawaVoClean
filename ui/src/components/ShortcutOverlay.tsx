@@ -1,8 +1,10 @@
 // The keyboard map, on screen (goal box B1). A real dialog: focus moves in on
-// open, Tab cannot leave it, Esc or a click outside closes it, and focus goes
-// back to whatever the user was on before.
+// open, Tab cannot leave it, Esc or a click outside closes it, background shell
+// becomes inert, and focus goes back to whatever the user was on before.
 
-import { useEffect, useRef } from 'react';
+import { useCallback, useRef } from 'react';
+import { useModalFocusTrap } from '../hooks/useModalFocusTrap';
+import { useI18n } from '../state/i18n';
 import { useStore } from '../state/store';
 import { IconCancel } from './Icons';
 
@@ -18,7 +20,7 @@ interface Group {
   rows: Binding[];
 }
 
-const GROUPS: Group[] = [
+const GROUPS_EN: readonly Group[] = [
   {
     title: 'Transport',
     rows: [
@@ -107,62 +109,137 @@ const GROUPS: Group[] = [
   },
 ];
 
-const FOCUSABLE = 'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])';
+const GROUPS_CKB: readonly Group[] = [
+  {
+    title: 'لێدان و گواستنەوە',
+    rows: [
+      { keys: [['Space']], what: 'لێدان / وەستان' },
+      { keys: [['A']], what: 'گوێگرتن لە کەناڵی سەرەکی' },
+      { keys: [['B']], what: 'گوێگرتن لە کەناڵی پاککراوە', when: 'دوای پاککردنەوە' },
+      { keys: [['Hold']], what: 'دوگمەی سەرەکی بگرە — بیستنی خێرای دەنگی سەرەکی', when: 'دوای پاککردنەوە' },
+      { keys: [['D']], what: 'گۆڕینی گوێگرتن لە لابراوەکان (Δ)', when: 'دوای پاککردنەوە' },
+      { keys: [['L']], what: 'گۆڕینی دووبارەلێدانی ناوچە / کلیپ' },
+      { keys: [['←'], ['→']], what: 'گەڕان ∓ ٥ چرکە' },
+      { keys: [['Shift', '←'], ['Shift', '→']], what: 'گەڕان ∓ ١ چرکە' },
+    ],
+  },
+  {
+    title: 'دەستکاری',
+    rows: [
+      { keys: [['⌘', 'Z'], ['Ctrl', 'Z']], what: 'گەڕانەوەی بڕیاری یەکە یان گۆڕانکاری ڕاک' },
+      {
+        keys: [['⌘', 'Shift', 'Z'], ['Ctrl', 'Shift', 'Z']],
+        what: 'دووبارەکردنەوەی بڕیاری یەکە یان گۆڕانکاری ڕاک',
+      },
+    ],
+  },
+  {
+    title: 'یەکەکان',
+    rows: [
+      { keys: [['['], [',']], what: 'هەڵبژاردنی یەکەی پێشوو' },
+      { keys: [[']'], ['.']], what: 'هەڵبژاردنی یەکەی داهاتوو' },
+      { keys: [['Esc']], what: 'سڕینەوەی هەڵبژاردن', when: 'کاتێک ئامادەیە' },
+    ],
+  },
+  {
+    title: 'کار',
+    rows: [
+      { keys: [['P']], what: 'پێشبینینی خێرای ناوچە (دووبارە)', when: 'کاتێک ئامادەیە' },
+      { keys: [['Shift', 'P']], what: 'پاککردنەوەی کلیپی بارکراو', when: 'کاتێک ئامادەیە' },
+      { keys: [['Esc']], what: 'هەڵوەشاندنەوەی بارکردن', when: 'لە کاتی بارکردندا' },
+      { keys: [['Esc']], what: 'هەڵوەشاندنەوەی شیکردنەوە', when: 'لە کاتی شیکردنەوەدا' },
+      { keys: [['Esc']], what: 'هەڵوەشاندنەوەی کاری بەردەوام', when: 'لە کاتی کارکردندا' },
+    ],
+  },
+  {
+    title: 'کۆنتڕۆڵەکان',
+    rows: [
+      { keys: [['Tab']], what: 'چوون بۆ کۆنتڕۆڵی دواتر' },
+      { keys: [['←'], ['→']], what: 'گۆڕینی A/B یان پڕۆفایل', when: 'کۆنتڕۆڵ فۆکس کراوە' },
+    ],
+  },
+  {
+    title: 'یارمەتی و یاریدەدەر',
+    rows: [
+      { keys: [['⌘', 'K'], ['Ctrl', 'K']], what: 'کردنەوە / داخستنی یاریدەدەری دەنگی ژیر' },
+      { keys: [['?']], what: 'کردنەوەی ئەم پەنجەرەیە' },
+      { keys: [['Esc']], what: 'داخستنی ئەم پەنجەرەیە یان دۆڵابی کراوە' },
+    ],
+  },
+  {
+    title: 'شەپۆلی دەنگ · کیبۆرد',
+    rows: [
+      { keys: [['+'], ['−']], what: 'گەورەکردن / بچووککردنەوە لە ناوەڕاستدا', when: 'شاشە فۆکس کراوە' },
+      { keys: [['0']], what: 'پیشاندانی هەموو کلیپەکە', when: 'شاشە فۆکس کراوە' },
+      { keys: [['PgUp'], ['PgDn']], what: 'جووڵان بەقەد یەک پەنجەرە', when: 'شاشە فۆکس کراوە' },
+      { keys: [['Home'], ['End']], what: 'بازدان بۆ سەرەتا / کۆتایی', when: 'شاشە فۆکس کراوە' },
+      { keys: [['←'], ['→']], what: 'خشاندنی پەنجەرەی بینین', when: 'پوختەی شەپۆل فۆکس کراوە' },
+    ],
+  },
+  {
+    title: 'شەپۆلی دەنگ · ماوس',
+    rows: [
+      { keys: [['Wheel']], what: 'گەورەکردن لەسەر نیشاندەر' },
+      { keys: [['Shift', 'Wheel']], what: 'خشاندنی پەنجەرەی بینین' },
+      { keys: [['Drag', 'ruler']], what: 'خشاندنی پەنجەرەی بینین' },
+      { keys: [['Double', 'click']], what: 'پیشاندانی هەموو کلیپەکە' },
+      { keys: [['Click', 'segment']], what: 'هەڵبژاردنی ئەو یەکەیە و چوون بۆی' },
+      { keys: [['Shift', 'Drag']], what: 'هەڵبژاردنی ماوەیەکی کاتی' },
+    ],
+  },
+  {
+    title: 'هەڵبژاردنی ناوچە',
+    rows: [
+      { keys: [['I']], what: 'دانانی خاڵی دەستپێک', when: 'شاشە فۆکس کراوە' },
+      { keys: [['O']], what: 'دانانی خاڵی کۆتایی', when: 'شاشە فۆکس کراوە' },
+      { keys: [['L']], what: 'گۆڕینی دووبارەلێدانی ناوچە / کلیپ' },
+      { keys: [['Esc']], what: 'سڕینەوەی هەڵبژاردن', when: 'شاشە فۆکس کراوە' },
+    ],
+  },
+];
 
 export function ShortcutOverlay() {
+  const { locale } = useI18n();
+  const isCkb = locale === 'ckb';
   const host = useStore((s) => s.host);
   const open = useStore((s) => s.shortcutsOpen);
   const setOpen = useStore((s) => s.setShortcutsOpen);
-  const hostModeLabel =
-    host === 'electron' ? 'desktop mode' : host === 'resolve' ? 'resolve mode' : 'web mode';
+
+  const hostModeLabel = isCkb
+    ? host === 'electron'
+      ? 'دۆخی دێسکتۆپ'
+      : host === 'resolve'
+        ? 'دۆخی ڕیزۆڵڤ'
+        : 'دۆخی وێب'
+    : host === 'electron'
+      ? 'desktop mode'
+      : host === 'resolve'
+        ? 'resolve mode'
+        : 'web mode';
+
+  const scrimRef = useRef<HTMLDivElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeRef = useRef<HTMLButtonElement | null>(null);
-  const restoreRef = useRef<HTMLElement | null>(null);
 
-  useEffect(() => {
-    if (!open) return;
-    restoreRef.current = document.activeElement as HTMLElement | null;
-    closeRef.current?.focus();
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        setOpen(false);
-        return;
-      }
-      if (e.key !== 'Tab') return;
-      const root = dialogRef.current;
-      if (!root) return;
-      const items = [...root.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
-        (el) => !el.hasAttribute('disabled'),
-      );
-      if (items.length === 0) return;
-      const first = items[0] as HTMLElement;
-      const last = items[items.length - 1] as HTMLElement;
-      const active = document.activeElement as HTMLElement | null;
-      if (e.shiftKey && (active === first || !root.contains(active))) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && (active === last || !root.contains(active))) {
-        e.preventDefault();
-        first.focus();
-      }
-    };
-    // Capture phase: the dialog owns Esc and Tab while it is up, so the global
-    // keyboard map never sees them.
-    window.addEventListener('keydown', onKey, true);
-    return () => {
-      window.removeEventListener('keydown', onKey, true);
-      const el = restoreRef.current;
-      restoreRef.current = null;
-      if (el && document.contains(el)) el.focus();
-    };
-  }, [open, setOpen]);
+  const handleClose = useCallback(() => {
+    setOpen(false);
+  }, [setOpen]);
+
+  useModalFocusTrap({
+    open,
+    containerRef: dialogRef,
+    initialFocusRef: closeRef,
+    boundaryRef: scrimRef,
+    onClose: handleClose,
+  });
 
   if (!open) return null;
 
+  const groups = isCkb ? GROUPS_CKB : GROUPS_EN;
+
   return (
     <div
+      ref={scrimRef}
       className="sc-scrim"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) setOpen(false);
@@ -174,6 +251,7 @@ export function ShortcutOverlay() {
         aria-modal="true"
         aria-labelledby="sc-title"
         ref={dialogRef}
+        tabIndex={-1}
       >
         <div className="panel-head">
           {/* D1 · the dialog's own title is the h2 between the page's h1 and
@@ -181,7 +259,7 @@ export function ShortcutOverlay() {
               (axe: heading-order). Every heading element in this sheet is
               reset to inherit its type, so nothing about the drawing moves. */}
           <h2 className="panel-title" id="sc-title">
-            <span>Keyboard shortcuts</span>
+            <span>{isCkb ? 'کورتەڕێکانی کیبۆرد' : 'Keyboard shortcuts'}</span>
             <span className="sub">· {hostModeLabel}</span>
           </h2>
           <button
@@ -189,8 +267,8 @@ export function ShortcutOverlay() {
             className="sc-close"
             onClick={() => setOpen(false)}
             ref={closeRef}
-            aria-label="Close shortcuts"
-            title="Close (Esc)"
+            aria-label={isCkb ? 'داخستنی کورتەڕێکان' : 'Close shortcuts'}
+            title={isCkb ? 'داخستن (Esc)' : 'Close (Esc)'}
           >
             <kbd>Esc</kbd>
             <IconCancel size={12} />
@@ -202,13 +280,18 @@ export function ShortcutOverlay() {
             One tab stop, named, is the whole fix: Tab now alternates between
             the close key and the list, and the list takes the arrow and page
             keys the browser gives any focused scroller. */}
-        <div className="sc-body" role="group" aria-label="Shortcut list" tabIndex={0}>
-          {GROUPS.map((g) => (
+        <div
+          className="sc-body"
+          role="group"
+          aria-label={isCkb ? 'لیستی کورتەڕێکان' : 'Shortcut list'}
+          tabIndex={0}
+        >
+          {groups.map((g) => (
             <section className="sc-group" key={g.title}>
               <h3 className="caps">{g.title}</h3>
               {g.rows.map((r, i) => (
                 <div className="sc-row" key={`${g.title}-${i}`}>
-                  <span className="sc-keys">
+                  <span className="sc-keys" dir="ltr">
                     {r.keys.map((combo, j) => (
                       <span className="sc-combo" key={j}>
                         {j > 0 ? <span className="sep">/</span> : null}
@@ -231,10 +314,16 @@ export function ShortcutOverlay() {
           ))}
         </div>
         <div className="sc-foot">
-          <span>
-            Other modifier combinations (<kbd>⌘</kbd>/<kbd>Ctrl</kbd>/<kbd>Alt</kbd>) are left to
-            the browser — nothing here hijacks them.
-          </span>
+          {isCkb ? (
+            <span>
+              کۆمبینەیشنەکانی تری (<kbd>⌘</kbd>/<kbd>Ctrl</kbd>/<kbd>Alt</kbd>) بۆ وێبگەڕەکە جێهێڵدراون — هیچ شتێک لێرەدا ڕێگرییان لێ ناکات.
+            </span>
+          ) : (
+            <span>
+              Other modifier combinations (<kbd>⌘</kbd>/<kbd>Ctrl</kbd>/<kbd>Alt</kbd>) are left to
+              the browser — nothing here hijacks them.
+            </span>
+          )}
         </div>
       </div>
     </div>
