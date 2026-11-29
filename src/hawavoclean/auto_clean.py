@@ -31,6 +31,7 @@ from hawavoclean.audio.types import AudioBuffer
 from hawavoclean.auto_strategy import (
     STRATEGY_REVISION,
     aggregate_window_evidence,
+    denoiser_showed_noise_benefit,
     plan_linked_speech_leveling,
     prefer_denoiser_comparison,
     quality_regression,
@@ -55,12 +56,13 @@ CHECK_LIMITATION = (
 )
 TREATMENT_NAMES = {
     "studio": "Speech noise reduction",
-    "studio_pro": "Speech noise reduction",
+    "studio_pro": "Deep speech noise reduction",
     "production": "Gentle noise reduction",
     "dereverb": "Room echo reduction",
     "lowband": "Low-band speech cleanup",
     "delivery": "Measured audio finishing",
     "restore_source": "Optional source reconstruction",
+    "preserve": "Original kept unchanged",
 }
 
 
@@ -710,11 +712,27 @@ def _candidate_value(evidence: dict[str, Any]) -> float | None:
     ):
         return None
     improvement = after["mos"] - before["mos"]
-    useful = max(after["noisiness"] - before["noisiness"], improvement)
-    if improvement < 0.10 or useful < 0.12:
+    noise_gain = after["noisiness"] - before["noisiness"]
+    useful = max(noise_gain, improvement)
+    window_deltas = [
+        (
+            float(item["quality"]["mos"]) - float(item["baseline_quality"]["mos"]),
+            float(item["quality"]["noisiness"]) - float(item["baseline_quality"]["noisiness"]),
+            float(item["baseline_quality"]["mos"]),
+            float(item["baseline_quality"]["noisiness"]),
+        )
+        for item in windows
+    ]
+    strong_noisy_passage = any(
+        (base_mos < 4.0 or base_noise < 3.8) and (d_mos >= 0.10 or d_noise >= 0.15)
+        for d_mos, d_noise, base_mos, base_noise in window_deltas
+    ) and all(d_mos >= -0.02 for d_mos, _, _, _ in window_deltas)
+    whole_clip_clear = improvement >= 0.07 and useful >= 0.09
+    ceiling_passage_clear = strong_noisy_passage and improvement >= 0.05 and useful >= 0.07
+    if not (whole_clip_clear or ceiling_passage_clear):
         return None
     # Multiple dimensions and hard checks precede this conservative preference.
-    return float(improvement + 0.15 * (after["noisiness"] - before["noisiness"]))
+    return float(improvement + 0.15 * noise_gain)
 
 
 def _preflight_click_repairs(channel: np.ndarray, sr: int, cutoff_hz: float) -> dict[str, Any]:
@@ -1111,11 +1129,15 @@ def run_auto_clean(
                 route == "dereverb"
                 and candidates
                 and prefer_denoiser_comparison(candidates[0].get("evidence", {}))
+                and (
+                    candidates[0].get("accepted")
+                    or denoiser_showed_noise_benefit(candidates[0].get("evidence", {}))
+                )
             ):
                 route = "studio_pro"
                 selection_reason = (
-                    "Source noise predictions justified comparing two speech denoisers; "
-                    "the low-confidence echo proxy did not exclude that comparison."
+                    "Source noise predictions and initial denoising gain justified comparing "
+                    "two speech denoisers; the low-confidence echo proxy did not exclude that comparison."
                 )
             try:
                 route_deadline = min(
@@ -1308,7 +1330,14 @@ def run_auto_clean(
             }
         ]
         if selected != "preserve"
-        else [{"kind": "preserve", "status": "applied", "reason": preserve_reason}]
+        else [
+            {
+                "kind": "preserve",
+                "name": TREATMENT_NAMES["preserve"],
+                "status": "applied",
+                "reason": preserve_reason,
+            }
+        ]
     )
     if selected != "preserve" and plan["level_rider"]:
         treatments.append(
@@ -1395,13 +1424,23 @@ def run_auto_clean(
                 ),
             }
         )
-    if "dereverb" in compared and selected != "dereverb":
+    for entry in candidates:
+        candidate = entry["candidate"]
+        if candidate == selected:
+            continue
+        if selected != "preserve" and entry["accepted"] and not entry.get("final_evidence"):
+            entry["reason"] = "Not selected because another treatment scored higher."
         treatments.append(
             {
-                "kind": "dereverb",
-                "name": "Room echo reduction",
+                "kind": candidate,
+                "name": TREATMENT_NAMES.get(candidate, candidate),
                 "status": "skipped",
-                "reason": "The separate echo treatment did not show a sufficiently clear, checked benefit.",
+                "reason": (
+                    "The separate echo treatment did not show a sufficiently clear, checked benefit."
+                    if candidate == "dereverb"
+                    and entry["reason"] == "No clear multi-axis quality improvement was measured."
+                    else entry["reason"]
+                ),
             }
         )
     summary = {
@@ -1448,7 +1487,11 @@ def run_auto_clean(
         if selected == "preserve"
         else "Compared suitable treatments and checked the final result. Listen before exporting.",
         "declinedCandidates": [
-            {"candidate": entry["candidate"], "reason": entry["reason"]}
+            {
+                "candidate": entry["candidate"],
+                "name": TREATMENT_NAMES.get(entry["candidate"], entry["candidate"]),
+                "reason": entry["reason"],
+            }
             for entry in candidates
             if entry["candidate"] != selected
         ],

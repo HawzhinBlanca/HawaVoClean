@@ -358,3 +358,120 @@ def test_stereo_riding_shares_a_curve_and_cannot_shift_channel_balance() -> None
     fallback, info = plan_linked_speech_leveling(stereo, sr, {"available": False, "channels": []})
     assert not info[0]["needed"] and np.all(fallback == 1)
     assert not auto._finishing_safe({"passed": True, "windows": []})
+
+
+def test_ceiling_passage_improvement_accepts_mixed_clean_and_noisy_without_passing_clean_control() -> (
+    None
+):
+    from hawavoclean.auto_strategy import denoiser_showed_noise_benefit
+
+    # Mixed recording (like April 1): 1 already-clean passage (4.79) + 2 degraded passages
+    # that genuinely improve with zero regression across all 3 passages (mean dMOS ~0.087).
+    mixed = [
+        {
+            "passed": True,
+            "reason": "checked",
+            "quality": {**score(3.994), "noisiness": 3.790},
+            "baseline_quality": {**score(3.854), "noisiness": 3.651},
+        },
+        {
+            "passed": True,
+            "reason": "checked",
+            "quality": {**score(4.820), "noisiness": 4.530},
+            "baseline_quality": {**score(4.795), "noisiness": 4.494},
+        },
+        {
+            "passed": True,
+            "reason": "checked",
+            "quality": {**score(2.174), "noisiness": 3.456},
+            "baseline_quality": {**score(2.077), "noisiness": 3.435},
+        },
+    ]
+    assert auto._candidate_value(aggregate_window_evidence(mixed)) is not None
+
+    # Clean control (all baseline MOS > 4.2, noisiness > 4.0, tiny +0.039 mean drift) stays rejected.
+    clean_control = [
+        {
+            "passed": True,
+            "reason": "checked",
+            "quality": {**score(4.671), "noisiness": 4.479},
+            "baseline_quality": {**score(4.654), "noisiness": 4.465},
+        },
+        {
+            "passed": True,
+            "reason": "checked",
+            "quality": {**score(4.344), "noisiness": 4.367},
+            "baseline_quality": {**score(4.289), "noisiness": 4.321},
+        },
+        {
+            "passed": True,
+            "reason": "checked",
+            "quality": {**score(4.583), "noisiness": 4.130},
+            "baseline_quality": {**score(4.539), "noisiness": 4.040},
+        },
+    ]
+    assert auto._candidate_value(aggregate_window_evidence(clean_control)) is None
+    assert not denoiser_showed_noise_benefit(aggregate_window_evidence(clean_control))
+    assert denoiser_showed_noise_benefit(
+        aggregate_window_evidence(
+            [
+                {
+                    "passed": True,
+                    "reason": "checked",
+                    "quality": {**score(3.4), "noisiness": 3.2},
+                    "baseline_quality": {**score(3.0), "noisiness": 3.0},
+                }
+            ]
+        )
+    )
+
+
+def test_dereverb_stays_eligible_when_first_denoiser_shows_no_noise_benefit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sr = 8000
+    t = np.arange(sr * 12) / sr
+    x = np.asarray(0.1 * np.sin(2 * np.pi * 180 * t), np.float32)
+    source = tmp_path / "echo.wav"
+    sf.write(source, x, sr, subtype="FLOAT")
+    monkeypatch.setattr(auto, "_eligible", lambda *_: (True, ""))
+    monkeypatch.setattr(auto, "_shortlist", lambda *_: ["studio", "dereverb"])
+    tried_routes: list[str] = []
+
+    def render(
+        src: Path,
+        output: Path,
+        _plan_path: Path,
+        route: str,
+        _gains: Path,
+        *,
+        preview: bool,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        if preview and (not tried_routes or tried_routes[-1] != route):
+            tried_routes.append(route)
+        data, rate = auto._read(src)
+        sf.write(output, data.T * 0.9, rate, subtype="PCM_24")
+        # Baseline noisiness < 3.8 (so prefer_denoiser_comparison is True),
+        # but studio fails to improve noisiness -> dereverb must still be tried.
+        return {
+            "passed": True,
+            "reason": "checked",
+            "quality": {**score(3.02), "noisiness": 3.02},
+            "baseline_quality": {**score(3.0), "noisiness": 3.0},
+            "output_sha256": hash_file(output),
+            "provenance": {},
+        }
+
+    monkeypatch.setattr(auto, "_run_candidate", render)
+    manifest = auto.run_auto_clean(source, tmp_path / "out")
+    summary = json.loads((tmp_path / "out" / "summary.json").read_text())
+    assert manifest["outcome"] == "preserved_original"
+    assert tried_routes == ["studio", "dereverb"]
+    assert summary["treatments"][0]["name"] == "Original kept unchanged"
+    skipped_kinds = {t["kind"] for t in summary["treatments"] if t["status"] == "skipped"}
+    assert {"studio", "dereverb"}.issubset(skipped_kinds)
+    assert [d["name"] for d in summary["declinedCandidates"]] == [
+        "Speech noise reduction",
+        "Room echo reduction",
+    ]

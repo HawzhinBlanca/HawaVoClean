@@ -10,7 +10,7 @@ from typing import Any
 
 import numpy as np
 
-STRATEGY_REVISION = "speech-evidence-finishing-2026-11-25"
+STRATEGY_REVISION = "speech-evidence-finishing-2026-11-29"
 
 
 def verification_windows(length: int, sr: int) -> list[tuple[int, int]]:
@@ -90,6 +90,27 @@ def prefer_denoiser_comparison(evidence: dict[str, Any]) -> bool:
         for item in evidence.get("windows", [])
         if isinstance(item.get("baseline_quality"), dict)
     )
+
+
+def denoiser_showed_noise_benefit(evidence: dict[str, Any]) -> bool:
+    """Return True when the first denoiser trial actually improved speech noisiness.
+
+    Used to keep room-echo reduction (`dereverb`) eligible as the second trial
+    when a reverberant recording did not respond to speech denoising.
+    """
+    windows = evidence.get("windows", [evidence])
+    for item in windows:
+        after = item.get("quality")
+        before = item.get("baseline_quality")
+        if (
+            isinstance(after, dict)
+            and isinstance(before, dict)
+            and after.get("backend") in ("nisqa_v2", "dnsmos")
+            and before.get("backend") == after["backend"]
+            and float(after["noisiness"]) - float(before["noisiness"]) >= 0.15
+        ):
+            return True
+    return False
 
 
 def aggregate_window_evidence(windows: list[dict[str, Any]]) -> dict[str, Any]:
