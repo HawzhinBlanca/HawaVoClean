@@ -1358,6 +1358,26 @@ def test_enhancement_hf_artifact_helper_and_device_instantiation() -> None:
         _enhancement_hf_artifact_ok(clean, noisy_hf, sr, 8000.0, fail_burst, ref_s, cand_good)
         is False
     )
+    # 4b. Benign click removal with tiny NISQA discontinuity jitter (-0.004) passes,
+    # while a genuinely introduced click (+0.20) fails closed even if calibrated NISQA passes.
+    with_ref_click = clean.copy()
+    with_ref_click[len(clean) // 2] += 0.20
+    with_cand_click = clean.copy()
+    with_cand_click[len(clean) // 2] += 0.20
+    ref_hi = PerceptualQualityScore(4.30, 4.01, 4.515, 4.10, 4.10, 0.90, "nisqa_v2", True)
+    cand_tiny_jitter = PerceptualQualityScore(4.35, 4.08, 4.511, 4.15, 4.12, 0.90, "nisqa_v2", True)
+    assert (
+        _enhancement_hf_artifact_ok(
+            with_ref_click, clean, sr, 24000.0, fail_imp_only, ref_hi, cand_tiny_jitter
+        )
+        is True
+    )
+    assert (
+        _enhancement_hf_artifact_ok(
+            clean, with_cand_click, sr, 24000.0, fail_imp_only, ref_hi, cand_tiny_jitter
+        )
+        is False
+    )
     # Short clips (< 32 samples) skip HF RMS shortcut and fail closed without calibrated pass
     tiny = np.zeros(16, dtype=np.float32)
     assert _enhancement_hf_artifact_ok(tiny, tiny, sr, 8000.0, fail_burst) is False

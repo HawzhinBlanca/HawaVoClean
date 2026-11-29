@@ -312,7 +312,7 @@ def _enhancement_hf_artifact_ok(
         )
         if ref_hf_rms > 1e-4 and cand_hf_rms <= ref_hf_rms * 0.85:
             return True
-    return bool(
+    if not (
         ref_score is not None
         and cand_score is not None
         and ref_score.calibrated
@@ -320,8 +320,31 @@ def _enhancement_hf_artifact_ok(
         and hf_res.speech_window_leakage <= 0.25
         and hf_res.spurious_burst_count == 0
         and hf_res.hf_envelope_divergence <= 0.35
-        and cand_score.discontinuity >= ref_score.discontinuity
-    )
+        and cand_score.discontinuity >= ref_score.discontinuity - 0.05
+    ):
+        return False
+    # Guard against genuinely introduced clicks/step glitches that global NISQA
+    # discontinuity might dilute on long recordings, while allowing benign
+    # click removal or dereverb transient smoothing where `diff(cand - ref)`
+    # spikes only because `median(|diff(ref)|)` collapses during speech pauses.
+    if min_len >= 32:
+        ref_slice = np.asarray(ref_1d[:min_len], dtype=np.float64)
+        cand_slice = np.asarray(cand_1d[:min_len], dtype=np.float64)
+        ref_rms = float(np.sqrt(np.mean(ref_slice**2)))
+        cand_rms = float(np.sqrt(np.mean(cand_slice**2)))
+        if cand_rms > ref_rms > 1e-8:
+            cand_slice = cand_slice * max(0.25, ref_rms / cand_rms)
+        n_steps = np.abs(np.diff(ref_slice))
+        c_steps = np.abs(np.diff(cand_slice))
+        excess = np.maximum(0.0, c_steps - n_steps)
+        edge = max(64, int(sample_rate * 0.02))
+        if excess.size > 2 * edge:
+            excess = excess[edge:-edge]
+        max_excess = float(np.max(excess)) if excess.size > 0 else 0.0
+        active_scale = max(float(np.percentile(n_steps, 95)), 1e-4)
+        if max_excess > 0.08 or (max_excess / active_scale) > 8.0:
+            return False
+    return True
 
 
 _ROUTE_ENHANCER_CACHE_LOCK = threading.Lock()

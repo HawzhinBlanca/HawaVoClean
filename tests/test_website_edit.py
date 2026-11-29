@@ -327,8 +327,10 @@ def test_unsupported_raw_scope_clarifies_before_model_or_audio(
         {"strength": 0.5},
         {"time_range": {"start_s": 0, "end_s": 1}},
         {"operation": "restore", "target": None},
-        {"operation": "clean", "target": None, "cleanup_profile": "studio_pro"},
+        {"operation": "clean", "target": None, "cleanup_profile": "lowband"},
         {"operation": "clean", "target": None, "cleanup_profile": "studio", "strength": 0.5},
+        {"operation": "clean", "target": None, "cleanup_profile": "dereverb", "strength": 0.5},
+        {"operation": "clean", "target": None, "cleanup_profile": "studio_pro", "strength": 0.5},
     ],
 )
 def test_plan_whitelist_never_silently_drops_options(
@@ -692,8 +694,11 @@ def test_clear_sound_selection_cannot_silently_turn_into_cleanup(
 @pytest.mark.parametrize(
     "value",
     [
-        {"profile": "studio_pro", "strength": 1.0},
+        {"profile": "lowband", "strength": 1.0},
+        {"profile": "restore_source", "strength": 1.0},
         {"profile": "studio", "strength": 0.4},
+        {"profile": "studio_pro", "strength": 0.5},
+        {"profile": "dereverb", "strength": 0.5},
         {"profile": "production", "strength": True},
         {"profile": "production", "strength": float("nan")},
         {"profile": "production", "strength": float("inf")},
@@ -707,6 +712,19 @@ def test_typed_clean_contract_is_closed(value: dict[str, Any]) -> None:
 
     with pytest.raises(ValueError, match="resolved manual cleanup"):
         _validated_manual_plan(value)
+
+
+def test_typed_clean_accepts_guarded_dereverb_and_studio_pro() -> None:
+    from hawavoclean.auto_clean import _validated_manual_plan
+
+    assert _validated_manual_plan({"profile": "dereverb", "strength": 1.0}) == {
+        "profile": "dereverb",
+        "strength": 1.0,
+    }
+    assert _validated_manual_plan({"profile": "studio_pro", "strength": 1.0}) == {
+        "profile": "studio_pro",
+        "strength": 1.0,
+    }
 
 
 def test_typed_clean_preserves_unrounded_strength_and_rejects_dual_authority(
@@ -1391,6 +1409,19 @@ def test_explain_queries_clarify_safely_when_no_evidence_available(
         ),
         ("Try stronger cleanup", {"profile": "production", "strength": 0.4}, "production", 0.6),
         ("Make it stronger", {"profile": "production", "strength": 0.9}, "studio", 1.0),
+        ("Try stronger cleanup", {"profile": "studio", "strength": 1.0}, "studio_pro", 1.0),
+        (
+            "Remove more reverb and make clear",
+            {"profile": "studio", "strength": 1.0},
+            "dereverb",
+            1.0,
+        ),
+        (
+            "Remove more reverb",
+            {"outcome": "preserved_original", "selectedCandidate": "preserve"},
+            "dereverb",
+            1.0,
+        ),
         (
             "Try stronger cleanup",
             {"outcome": "preserved_original", "selectedCandidate": "preserve"},
@@ -1430,7 +1461,12 @@ def test_stateful_followup_revisions_resolve_to_bounded_canonical_rerender(
             {"outcome": "preserved_original", "selectedCandidate": "preserve"},
             "preserved",
         ),
-        ("Try stronger cleanup", {"profile": "studio", "strength": 1.0}, "full guarded neural"),
+        ("Try stronger cleanup", {"profile": "studio_pro", "strength": 1.0}, "full guarded neural"),
+        (
+            "Remove more reverb and make clear",
+            {"profile": "dereverb", "strength": 1.0},
+            "full guarded neural room-echo removal",
+        ),
         ("Make it gentler", {"operation": "extract", "target": "flute"}, "separation"),
         ("Make it gentler", {"profile": "studio", "expired": True}, "expired"),
         ("Make it gentler", {"profile": "studio", "source_changed": True}, "changed"),
@@ -1520,6 +1556,46 @@ def test_compound_cleanup_resolves_to_guarded_auto_clean_online_and_offline(
     offline_plan = edit.resolve_plan(instruction)
     assert offline_plan.operation == "clean" and offline_plan.cleanup_profile == "auto"
     assert offline_plan.provider == "rules" and offline_plan.fallback_reason
+
+
+@pytest.mark.parametrize(
+    "instruction,profile",
+    [
+        ("remove more reverb and make clear", "dereverb"),
+        ("remove reverb and make it clear", "dereverb"),
+        ("remove reverb", "dereverb"),
+        ("remove echo", "dereverb"),
+        ("make it cleaner and remove echo", "dereverb"),
+        ("clean speech stronger and remove reverb", "dereverb"),
+        ("make voice clearer", "studio_pro"),
+        ("reduce reverb and boost clarity", "dereverb"),
+        ("remove more echo and background noise", "dereverb"),
+    ],
+)
+def test_reverb_and_clarity_cleanup_phrases_resolve_without_separation_confusion(
+    monkeypatch: pytest.MonkeyPatch, instruction: str, profile: str
+) -> None:
+    monkeypatch.setattr(
+        edit,
+        "_plan",
+        lambda _req: planned(operation="clean", target=None, cleanup_profile=profile, strength=1.0),
+    )
+    plan = edit.resolve_plan(instruction)
+    assert plan.operation == "clean"
+    assert plan.cleanup_profile == profile
+    assert plan.strength == 1.0
+
+
+def test_offline_reverb_removal_falls_back_to_dereverb(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unavailable() -> Any:
+        raise AssistantUnavailableError("Offline")
+
+    monkeypatch.setattr(edit, "_chat_runtime_config", unavailable)
+    plan = edit.resolve_plan("remove more reverb")
+    assert plan.operation == "clean"
+    assert plan.cleanup_profile == "dereverb"
+    assert plan.strength == 1.0
+    assert plan.provider == "rules" and plan.fallback_reason
 
 
 @pytest.mark.parametrize(

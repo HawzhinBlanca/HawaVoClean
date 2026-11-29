@@ -1658,20 +1658,24 @@ def runtime_capabilities() -> dict[str, Any]:
     }
 
 
+_MANUAL_CLEANUP_PROFILES = ("production", "studio", "studio_pro", "dereverb")
+
+
 def _validated_manual_plan(value: dict[str, Any]) -> dict[str, Any]:
     """Accept only the already-resolved website cleanup contract, without reparsing text."""
+    profile = value.get("profile") if isinstance(value, dict) else None
     if (
         not isinstance(value, dict)
         or set(value) != {"profile", "strength"}
-        or value.get("profile") not in ("production", "studio")
+        or profile not in _MANUAL_CLEANUP_PROFILES
         or isinstance(value.get("strength"), bool)
         or not isinstance(value.get("strength"), (int, float))
         or not math.isfinite(value["strength"])
         or not 0.1 <= value["strength"] <= 1.0
-        or (value["profile"] == "studio" and value["strength"] != 1)
+        or (profile != "production" and value["strength"] != 1)
     ):
         raise ValueError("Invalid resolved manual cleanup plan.")
-    return {"profile": value["profile"], "strength": float(value["strength"])}
+    return {"profile": profile, "strength": float(value["strength"])}
 
 
 def _manual_plan(instruction: str) -> dict[str, Any]:
@@ -1698,9 +1702,9 @@ def _manual_plan(instruction: str) -> dict[str, Any]:
     if (
         plan.operation != "clean"
         or plan.needs_clarification
-        or plan.cleanup_profile not in ("production", "studio")
+        or plan.cleanup_profile not in _MANUAL_CLEANUP_PROFILES
     ):
-        raise ValueError("Manual mode supports basic noise cleanup and strength only.")
+        raise ValueError("Manual mode supports guarded speech cleanup profiles and strength only.")
     if any(
         getattr(plan, key) is not None
         for key in (
