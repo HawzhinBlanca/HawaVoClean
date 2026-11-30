@@ -458,7 +458,7 @@ def test_edit_request_accepts_parent_job_id_and_region_and_stays_backward_compat
         {"region": {"start_s": 10, "end_s": 10}},
         {"region": {"start_s": 12, "end_s": 10}},
         {"region": {"start_s": 1.0, "end_s": 1.049}},
-        {"region": {"start_s": 0, "end_s": 120.01}},
+        {"region": {"start_s": 0, "end_s": 7200.01}},
         {"region": {"start_s": True, "end_s": 10}},
         {"region": {"start_s": "0", "end_s": 10}},
         {"region": {"start_s": float("nan"), "end_s": 10}},
@@ -671,7 +671,7 @@ def test_sanitize_summary_audio_aware_fields_bounds_redaction_and_non_finite() -
         {"kind": "nan_conf", "start_s": 1.0, "end_s": 2.0, "confidence": float("nan")},
         {"kind": "reversed", "start_s": 5.0, "end_s": 4.0, "confidence": 0.8},
         {"kind": "negative", "start_s": -0.1, "end_s": 1.0, "confidence": 0.8},
-        {"kind": "too_long", "start_s": 1.0, "end_s": 121.0, "confidence": 0.8},
+        {"kind": "too_long", "start_s": 1.0, "end_s": 7201.0, "confidence": 0.8},
         {"kind": "bool_time", "start_s": True, "end_s": 2.0, "confidence": 0.8},
         "not-a-dict",
     ]
@@ -719,7 +719,7 @@ def test_sanitize_summary_audio_aware_fields_bounds_redaction_and_non_finite() -
         ["+", float("nan"), 2.0],
         ["+", 0.0, float("inf")],
         ["+", True, 2.0],
-        ["+", 1.0, 121.0],
+        ["+", 1.0, 7201.0],
         ["+", 1.0],
         *[["+", float(i), float(i) + 0.5] for i in range(1, 15)],
     ]
@@ -788,7 +788,7 @@ def test_sanitize_summary_audio_aware_fields_bounds_redaction_and_non_finite() -
     assert len(anchors) == 8
     assert anchors[0] == ["+", 0.5, 2.0]
     assert anchors[1] == ["-", 3.0, 4.5]
-    assert all(a[0] in ("+", "-") and 0.0 <= a[1] < a[2] <= 120.0 for a in anchors)
+    assert all(a[0] in ("+", "-") and 0.0 <= a[1] < a[2] <= 7200.0 for a in anchors)
 
 
 def test_sanitize_text_redacts_extended_secrets_and_paths_without_harming_audio_notes() -> None:

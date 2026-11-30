@@ -121,7 +121,7 @@ def test_generated_file_limits_are_independent_of_report(tmp_path: Path) -> None
         verify_generated_audio(output)
     output.unlink()
     with output.open("wb") as file:
-        file.truncate(64 * 1024 * 1024 + 1)
+        file.truncate(2_000_000_000 + 1)
     with pytest.raises(ValueError, match="allowed size"):
         verify_generated_audio(output)
 

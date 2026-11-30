@@ -173,7 +173,7 @@ def test_receipt_missing_changed_or_unsafe_fails_closed(
         if changed == "extra":
             receipt["quality_certified"] = True
         if changed == "timeline":
-            receipt["frames"] = 8000 * 121
+            receipt["frames"] = 8000 * (website_worker.MAX_SECONDS + 1)
         path.write_text(json.dumps(receipt))
     with pytest.raises(ValueError):
         read_validation_receipt(PROFILE)

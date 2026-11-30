@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import importlib
 import json
@@ -19,6 +20,7 @@ from collections.abc import Callable
 from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import urlsplit
 from uuid import UUID
 
 import httpx
@@ -32,9 +34,37 @@ _UUID_RE = re.compile(
     re.IGNORECASE,
 )
 
-MAX_BYTES = 20 * 1024 * 1024
-MAX_SECONDS = 120
+MAX_BYTES = 2_000_000_000
+MAX_SECONDS = 7200
+MAX_SEPARATION_SECONDS = 180
 MIN_REGION_SECONDS = 0.05
+TUS_THRESHOLD_BYTES = 6 * 1024 * 1024
+TUS_CHUNK_BYTES = 6 * 1024 * 1024
+ALLOWED_CONTENT_TYPES = frozenset(
+    {
+        "audio/wav",
+        "audio/x-wav",
+        "audio/wave",
+        "audio/mp4",
+        "audio/x-m4a",
+        "video/mp4",
+        "audio/mpeg",
+        "audio/mp3",
+        "audio/flac",
+        "audio/x-flac",
+        "audio/ogg",
+        "audio/opus",
+        "audio/aac",
+        "audio/x-aac",
+        "audio/aiff",
+        "audio/x-aiff",
+        "audio/webm",
+        "video/webm",
+        "video/quicktime",
+        "video/x-matroska",
+        "application/octet-stream",
+    }
+)
 MAX_REQUEST_BYTES = 65536
 MAX_PREVIOUS_RESULT_BYTES = 32768
 MAX_AUDIO_EVIDENCE_BYTES = 16384
@@ -75,10 +105,11 @@ _SENSITIVE_TEXT_RE = re.compile(
     r"|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
     r")"
 )
-MAX_GENERATED_BYTES = 64 * 1024 * 1024
-MAX_JOB_BYTES = 160 * 1024 * 1024
-MAX_SCRATCH_BYTES = 512 * 1024 * 1024
+MAX_GENERATED_BYTES = 2_000_000_000
+MAX_JOB_BYTES = 5_000_000_000
+MAX_SCRATCH_BYTES = 8 * 1024 * 1024 * 1024
 MAX_WORKER_RSS_KIB = 8 * 1024 * 1024
+MAX_AUTO_SECONDS = 3600
 MAX_EDIT_SECONDS = 3600
 MAX_EDIT_RSS_KIB = 30 * 1024 * 1024
 EDIT_POLICY = "local-audio-edit-v1"
@@ -164,12 +195,12 @@ def command(source: Path, output: Path, instruction: str) -> tuple[list[str], st
 
 def validate_source(path: Path) -> None:
     if path.stat().st_size > MAX_BYTES:
-        raise ValueError("Recording exceeds the 20 MiB prototype limit.")
+        raise ValueError("Recording exceeds the 2 GB upload limit.")
     info = sf.info(path)
     if info.format != "WAV" or info.channels not in (1, 2) or not 8000 <= info.samplerate <= 48000:
         raise ValueError("Use a mono or stereo WAV recording at 8–48 kHz.")
     if not 0 < info.frames / info.samplerate <= MAX_SECONDS:
-        raise ValueError("Use a recording up to two minutes long.")
+        raise ValueError("Use a recording up to two hours long.")
 
 
 def _is_finite_number(value: object) -> bool:
@@ -690,16 +721,7 @@ def edit_request(options: object) -> dict[str, Any]:
         or "/" in original
         or "\\" in original
         or any(ord(char) < 32 or ord(char) == 127 for char in original)
-        or content_type
-        not in (
-            "audio/wav",
-            "audio/x-wav",
-            "audio/wave",
-            "audio/mp4",
-            "audio/x-m4a",
-            "video/mp4",
-            "application/octet-stream",
-        )
+        or content_type not in ALLOWED_CONTENT_TYPES
     ):
         raise ValueError("The original recording metadata is invalid.")
     request: dict[str, Any] = {"instruction": instruction.strip()}
@@ -736,7 +758,7 @@ def edit_request(options: object) -> dict[str, Any]:
             or round(float(end_s) - float(start_s), 9) < MIN_REGION_SECONDS
         ):
             raise ValueError(
-                "Edit region must satisfy 0 <= start_s < end_s <= 120 with at least 0.05s duration."
+                f"Edit region must satisfy 0 <= start_s < end_s <= {MAX_SECONDS} with at least 0.05s duration."
             )
         request["region"] = {"start_s": float(start_s), "end_s": float(end_s)}
     return request
@@ -816,29 +838,35 @@ def verify_edit_reference(source: Path, reference: Path, check: Callable[[], Non
 
     probe = probe_audio(
         source,
-        max_sample_rate=48000,
-        supported_sample_rates=[8000, 48000],
+        max_sample_rate=384_000,
+        supported_sample_rates=[8000, 384_000],
         max_file_size_bytes=MAX_BYTES,
         max_channels=2,
     )
-    if probe.has_video or (
-        probe.codec_name not in {"aac", "alac"} and not probe.codec_name.startswith("pcm_")
-    ):
-        raise ValueError("Choose WAV or an AAC/ALAC audio recording.")
+    canonical_sr = 48000 if probe.sample_rate > 48000 else probe.sample_rate
+    decode_kwargs: dict[str, Any] = {
+        "timeout_s": 600,
+        "no_progress_timeout_s": 30,
+        "max_decoded_samples": canonical_sr * MAX_SECONDS,
+    }
+    if canonical_sr != probe.sample_rate:
+        decode_kwargs["target_sample_rate"] = canonical_sr
     with sf.SoundFile(reference) as canonical:
-        if (canonical.samplerate, canonical.channels) != (probe.sample_rate, probe.channels):
+        if (canonical.samplerate, canonical.channels) != (canonical_sr, probe.channels):
             raise ValueError("The canonical reference changed the source format.")
+        subtype = canonical.subtype
         count = 0
-        for chunk in iter_decode_audio(
-            probe,
-            timeout_s=30,
-            no_progress_timeout_s=10,
-            max_decoded_samples=probe.sample_rate * MAX_SECONDS,
-        ):
+        for chunk in iter_decode_audio(probe, **decode_kwargs):
             check()
             actual = canonical.read(chunk.samples, dtype="float32", always_2d=True).T
-            if not np.array_equal(actual, chunk.data):
-                raise ValueError("The canonical reference changed the source audio.")
+            if subtype == "FLOAT":
+                if not np.array_equal(actual, chunk.data):
+                    raise ValueError("The canonical reference changed the source audio.")
+            else:
+                atol = 1e-4 if subtype == "PCM_24" else 3e-4
+                expected = np.clip(chunk.data, -1.0, 1.0)
+                if actual.shape != expected.shape or not np.allclose(actual, expected, atol=atol):
+                    raise ValueError("The canonical reference changed the source audio.")
             count += chunk.samples
         if count == 0 or canonical.tell() != canonical.frames:
             raise ValueError("The canonical reference changed the source timeline.")
@@ -1038,13 +1066,12 @@ def collect_edit_artifacts(
             "sha256": file_digest(path),
         }
         if outcome == "processed" and name != "reference.wav":
-            from hawavoclean.finishing.loudness import measure_loudness_and_peaks
+            from hawavoclean.auto_clean import _measure_file_streaming
 
-            delivered, rate = sf.read(path, dtype="float32", always_2d=True)
-            measured = measure_loudness_and_peaks(delivered.T, rate)
-            if measured.true_peak_dbtp > -1.0 + 0.000001:
+            measured = _measure_file_streaming(path, check=check)
+            peak = measured["true_peak_dbtp"]
+            if peak is None or peak > -1.0 + 0.000001:
                 raise ValueError("A sound stem exceeds its verified peak bound.")
-            del delivered
     if (
         total > MAX_JOB_BYTES
         or any(type(child.get(key)) is not int for key in ("sample_rate", "frames", "channels"))
@@ -1377,6 +1404,151 @@ class Worker:
             str(max(1, int(remaining))),
         ]
 
+    def _download_storage_object(
+        self,
+        url_path: str,
+        destination: Path,
+        deadline: float,
+        heartbeat: Callable[[], None],
+    ) -> int:
+        stream_timeout = httpx.Timeout(connect=15.0, read=60.0, write=60.0, pool=15.0)
+        last_beat = time.monotonic()
+        with self.client.stream("GET", url_path, timeout=stream_timeout) as response:
+            response.raise_for_status()
+            size = 0
+            with destination.open("xb") as original:
+                for block in response.iter_bytes(65536):
+                    size += len(block)
+                    if size > MAX_BYTES or time.monotonic() >= deadline:
+                        raise ValueError("Recording exceeds the upload or processing limit.")
+                    original.write(block)
+                    now = time.monotonic()
+                    if now - last_beat >= 5.0:
+                        heartbeat()
+                        last_beat = now
+        return size
+
+    def _upload_storage_object(
+        self,
+        bucket: str,
+        object_path: str,
+        file_path: Path,
+        deadline: float,
+        heartbeat: Callable[[], None],
+        *,
+        content_type: str = "audio/wav",
+    ) -> None:
+        total_size = file_path.stat().st_size
+        if total_size <= TUS_THRESHOLD_BYTES:
+            heartbeat()
+            with file_path.open("rb") as data:
+                response = self.client.post(
+                    f"/storage/v1/object/{bucket}/{object_path}",
+                    content=data,
+                    headers={"Content-Type": content_type},
+                    timeout=min(30, max(1, deadline - time.monotonic())),
+                )
+                response.raise_for_status()
+            return
+
+        def _b64(val: str) -> str:
+            return base64.b64encode(val.encode("utf-8")).decode("ascii")
+
+        metadata = ",".join(
+            [
+                f"bucketName {_b64(bucket)}",
+                f"objectName {_b64(object_path)}",
+                f"contentType {_b64(content_type)}",
+                f"cacheControl {_b64('3600')}",
+            ]
+        )
+        heartbeat()
+        create_timeout = httpx.Timeout(connect=15.0, read=60.0, write=60.0, pool=15.0)
+        create_resp = self.client.post(
+            "/storage/v1/upload/resumable",
+            headers={
+                "Tus-Resumable": "1.0.0",
+                "Upload-Length": str(total_size),
+                "Upload-Metadata": metadata,
+                "x-upsert": "false",
+            },
+            timeout=create_timeout,
+        )
+        create_resp.raise_for_status()
+        location = create_resp.headers.get("Location") or create_resp.headers.get("location")
+        if not location:
+            raise RuntimeError("Resumable upload did not return a Location header.")
+        parsed = urlsplit(location)
+        if parsed.scheme or parsed.netloc:
+            if parsed.scheme != "https" or parsed.netloc != self.client.base_url.host:
+                raise ValueError("Resumable upload returned an untrusted origin.")
+            tus_target = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+        else:
+            tus_target = location if location.startswith("/") else "/" + location
+
+        offset = 0
+        with file_path.open("rb") as stream:
+            while offset < total_size:
+                if time.monotonic() >= deadline:
+                    raise ValueError("Processing time limit reached. Your original is preserved.")
+                heartbeat()
+                stream.seek(offset)
+                chunk = stream.read(TUS_CHUNK_BYTES)
+                if not chunk:
+                    break
+                uploaded_chunk = False
+                for attempt_idx in range(4):
+                    try:
+                        patch_resp = self.client.patch(
+                            tus_target,
+                            content=chunk,
+                            headers={
+                                "Tus-Resumable": "1.0.0",
+                                "Upload-Offset": str(offset),
+                                "Content-Type": "application/offset+octet-stream",
+                            },
+                            timeout=httpx.Timeout(
+                                connect=15.0,
+                                read=120.0,
+                                write=120.0,
+                                pool=15.0,
+                            ),
+                        )
+                        patch_resp.raise_for_status()
+                        next_offset_hdr = patch_resp.headers.get(
+                            "Upload-Offset"
+                        ) or patch_resp.headers.get("upload-offset")
+                        offset = (
+                            int(next_offset_hdr)
+                            if next_offset_hdr is not None
+                            else offset + len(chunk)
+                        )
+                        uploaded_chunk = True
+                        break
+                    except (httpx.HTTPError, ValueError):
+                        if attempt_idx == 3 or time.monotonic() >= deadline:
+                            raise
+                        time.sleep(min(8.0, float(1 << attempt_idx)))
+                        heartbeat()
+                        head_resp = self.client.head(
+                            tus_target,
+                            headers={"Tus-Resumable": "1.0.0"},
+                            timeout=create_timeout,
+                        )
+                        if head_resp.is_success:
+                            srv_off = head_resp.headers.get(
+                                "Upload-Offset"
+                            ) or head_resp.headers.get("upload-offset")
+                            if srv_off is not None:
+                                offset = int(srv_off)
+                                stream.seek(offset)
+                                chunk = stream.read(TUS_CHUNK_BYTES)
+                                if not chunk:
+                                    uploaded_chunk = True
+                                    break
+                if not uploaded_chunk:
+                    raise RuntimeError("Resumable upload chunk failed.")
+
     def run_edit_job(self, job: dict[str, Any]) -> bool:
         owner, job_id, attempt = (str(UUID(job[key])) for key in ("owner_id", "id", "attempt"))
         prefix = f"{owner}/{job_id}"
@@ -1424,21 +1596,12 @@ class Worker:
                         request["audio_evidence"] = audio_evidence
                     if len(json.dumps(request, allow_nan=False).encode()) > MAX_REQUEST_BYTES:
                         raise ValueError("The local audio request exceeds its context limit.")
-                with self.client.stream(
-                    "GET",
+                size = self._download_storage_object(
                     "/storage/v1/object/authenticated/audio-prototype/" + prefix + "/input.wav",
-                    timeout=15,
-                ) as response:
-                    response.raise_for_status()
-                    size = 0
-                    with source.open("xb") as original:
-                        for block in response.iter_bytes(65536):
-                            size += len(block)
-                            if size > MAX_BYTES or time.monotonic() >= deadline:
-                                raise ValueError(
-                                    "Recording exceeds the upload or processing limit."
-                                )
-                            original.write(block)
+                    source,
+                    deadline,
+                    lambda: check("understanding"),
+                )
                 if size == 0:
                     raise ValueError("Choose a non-empty recording.")
                 digest = file_digest(source)
@@ -1515,15 +1678,13 @@ class Worker:
                     if summary.get("parent_job_id") != request.get("parent_job_id"):
                         raise ValueError("Parent job reference does not match this request.")
                     for name, artifact in artifacts.items():
-                        check("publishing")
-                        with (output / name).open("rb") as data:
-                            response = self.client.post(
-                                "/storage/v1/object/audio-generated/" + artifact["path"],
-                                content=data,
-                                headers={"Content-Type": "audio/wav"},
-                                timeout=min(15, max(1, deadline - time.monotonic())),
-                            )
-                            response.raise_for_status()
+                        self._upload_storage_object(
+                            "audio-generated",
+                            artifact["path"],
+                            output / name,
+                            deadline,
+                            lambda: check("publishing"),
+                        )
                     check("publishing")
                     succeeded = True
                     message = (
@@ -1579,7 +1740,7 @@ class Worker:
             {},
         )
         process: subprocess.Popen[bytes] | None = None
-        deadline = time.monotonic() + 300
+        deadline = time.monotonic() + MAX_AUTO_SECONDS
         try:
             options = job.get("options")
             if not isinstance(options, dict) or options.get("version") != 1:
@@ -1597,21 +1758,17 @@ class Worker:
                 source = directory / "input.wav"
                 if not self.active(job):
                     raise ValueError("Cancelled or access revoked.")
-                with self.client.stream(
-                    "GET",
+
+                def _auto_check(phase_name: str = "analyzing") -> None:
+                    if time.monotonic() >= deadline or not self.active(job, phase_name):
+                        raise ValueError("Cancelled, expired, or processing time limit reached.")
+
+                size = self._download_storage_object(
                     "/storage/v1/object/authenticated/audio-prototype/" + prefix + "/input.wav",
-                    timeout=15,
-                ) as response:
-                    response.raise_for_status()
-                    size = 0
-                    with source.open("xb") as output:
-                        for block in response.iter_bytes(65536):
-                            size += len(block)
-                            if size > MAX_BYTES or time.monotonic() >= deadline:
-                                raise ValueError(
-                                    "Recording exceeds the upload or processing limit."
-                                )
-                            output.write(block)
+                    source,
+                    deadline,
+                    lambda: _auto_check("analyzing"),
+                )
                 if not size:
                     raise ValueError("Choose a non-empty recording.")
                 output_directory = directory / "result"
@@ -1731,15 +1888,14 @@ class Worker:
                 }:
                     raise ValueError("Output manifest mismatch.")
                 if outcome == "processed":
-                    from hawavoclean.finishing.loudness import measure_loudness_and_peaks
+                    from hawavoclean.auto_clean import _measure_file_streaming
 
-                    delivered, rate = sf.read(
-                        output_directory / result_name, dtype="float32", always_2d=True
+                    measured = _measure_file_streaming(
+                        output_directory / result_name, check=lambda: _auto_check("checking")
                     )
-                    measured = measure_loudness_and_peaks(delivered.T, rate)
-                    if measured.true_peak_dbtp > -1.0 + 0.000001:
+                    peak = measured["true_peak_dbtp"]
+                    if peak is None or peak > -1.0 + 0.000001:
                         raise ValueError("The final result exceeds its peak limit.")
-                    del delivered
                 summary = sanitize_summary(summary)
                 summary.update(version=1, outcome=outcome, reconstruction_applied=applied)
                 if len(json.dumps(summary).encode()) > 65536:
@@ -1754,16 +1910,13 @@ class Worker:
                     "source_sha256": file_digest(source),
                 }
                 for name, artifact in artifacts.items():
-                    if time.monotonic() >= deadline or not self.active(job, "publishing"):
-                        raise ValueError("Cancelled, expired, or processing time limit reached.")
-                    with (output_directory / name).open("rb") as data:
-                        response = self.client.post(
-                            "/storage/v1/object/audio-generated/" + artifact["path"],
-                            content=data,
-                            headers={"Content-Type": "audio/wav"},
-                            timeout=min(15, max(1, deadline - time.monotonic())),
-                        )
-                        response.raise_for_status()
+                    self._upload_storage_object(
+                        "audio-generated",
+                        artifact["path"],
+                        output_directory / name,
+                        deadline,
+                        lambda: _auto_check("publishing"),
+                    )
                 if not self.active(job, "publishing"):
                     raise ValueError("Cancelled or access revoked.")
                 succeeded = True
@@ -1820,7 +1973,7 @@ class Worker:
                         for block in response.iter_bytes(65536):
                             size += len(block)
                             if size > MAX_BYTES:
-                                raise ValueError("Recording exceeds the 20 MiB prototype limit.")
+                                raise ValueError("Recording exceeds the 2 GB upload limit.")
                             f.write(block)
                 validate_source(source)
                 args, explanation = command(source, output, job["instruction"])

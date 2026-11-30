@@ -44,10 +44,13 @@ from hawavoclean.hashing import hash_bytes, hash_file, hash_json_canonical
 from hawavoclean.smart_safe.analyzer import StreamingAcousticReport, analyze_audio_stream
 from hawavoclean.smart_safe.decision import Route
 
-MAX_INPUT_BYTES = 20 * 1024 * 1024
-MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
-MAX_SCRATCH_BYTES = 512 * 1024 * 1024
-MAX_SECONDS = 120
+MAX_INPUT_BYTES = 2_000_000_000
+MAX_ARTIFACT_BYTES = 2_000_000_000
+MAX_SCRATCH_BYTES = 8 * 1024 * 1024 * 1024
+MAX_SECONDS = 7200
+SHORT_FORM_MAX_SECONDS = 120
+MAX_TIMEOUT_SECONDS = 3600
+MAX_INGEST_SAMPLE_RATE = 384_000
 POLICY = "speech-preserve-v1"
 ROUTES = ("production", "studio", "studio_pro", "dereverb", "lowband")
 CHECK_LIMITATION = (
@@ -124,6 +127,242 @@ def _measure(audio: np.ndarray, sr: int) -> dict[str, float | None]:
         "lufs": lufs if math.isfinite(lufs) else None,
         "true_peak_dbtp": peak if math.isfinite(peak) else None,
     }
+
+
+def _choose_long_form_wav_subtype(frames: int, channels: int) -> str:
+    """Select PCM_24 when it fits cleanly inside MAX_ARTIFACT_BYTES, else PCM_16."""
+    pcm24_bytes = frames * max(1, channels) * 3 + 4096
+    return "PCM_24" if pcm24_bytes <= MAX_ARTIFACT_BYTES - 50_000_000 else "PCM_16"
+
+
+def _measure_file_streaming(
+    path: Path,
+    *,
+    check: Callable[[], None] | None = None,
+    chunk_frames: int = 262_144,
+) -> dict[str, float | None]:
+    """Measure integrated LUFS and 4x oversampled true peak of a WAV file in O(1) RAM."""
+    from hawavoclean.finishing.loudness import StreamingLoudnessMeter
+    from hawavoclean.finishing.truepeak import EDGE as TP_EDGE
+    from hawavoclean.finishing.truepeak import oversampled_peak_envelope_window
+
+    with sf.SoundFile(path) as stream:
+        sr = int(stream.samplerate)
+        channels = int(stream.channels)
+        total = int(stream.frames)
+        if total <= 0 or channels <= 0 or sr <= 0:
+            return {"lufs": None, "true_peak_dbtp": None}
+        meter = StreamingLoudnessMeter(sr, channels)
+        max_tp = 0.0
+        tail = np.empty((channels, 0), dtype=np.float32)
+        pos = 0
+        while pos < total:
+            if check is not None:
+                check()
+            take = min(chunk_frames, total - pos)
+            raw = stream.read(take, dtype="float32", always_2d=True).T
+            if raw.shape[1] == 0:
+                break
+            meter.push(raw)
+            buf = np.concatenate((tail, raw), axis=1) if tail.shape[1] else raw
+            core_start = tail.shape[1]
+            core_end = buf.shape[1]
+            # Evaluate true peak on the newly arrived region with prior tail context.
+            if pos + raw.shape[1] < total:
+                # Hold back TP_EDGE samples so the next chunk supplies right-side context.
+                eval_end = max(core_start, core_end - TP_EDGE)
+            else:
+                eval_end = core_end
+            if eval_end > core_start:
+                env = oversampled_peak_envelope_window(buf, 4, core_start, eval_end)
+                if env.size:
+                    blk_tp = float(np.max(env))
+                    if blk_tp > max_tp:
+                        max_tp = blk_tp
+            keep = min(buf.shape[1], 2 * TP_EDGE)
+            tail = np.ascontiguousarray(buf[:, buf.shape[1] - keep :], dtype=np.float32)
+            pos += raw.shape[1]
+        # Finalize any held-back right-edge samples at EOF.
+        if tail.shape[1] > 0:
+            env = oversampled_peak_envelope_window(tail, 4, 0, tail.shape[1])
+            if env.size:
+                blk_tp = float(np.max(env))
+                if blk_tp > max_tp:
+                    max_tp = blk_tp
+        measured = meter.finish(max_tp)
+        lufs = float(measured.integrated_lufs)
+        peak = float(measured.true_peak_dbtp)
+        return {
+            "lufs": lufs if math.isfinite(lufs) else None,
+            "true_peak_dbtp": peak if math.isfinite(peak) else None,
+        }
+
+
+def _stream_copy_or_resample_wav(
+    src_path: Path,
+    dst_path: Path,
+    *,
+    target_sr: int,
+    target_frames: int,
+    channels: int,
+    subtype: str,
+    gain_linear: float = 1.0,
+    check: Callable[[], None] | None = None,
+) -> None:
+    """Copy or resample a WAV to exact (target_sr, target_frames, channels) in O(1) RAM."""
+    if dst_path.exists() or dst_path.is_symlink():
+        raise ValueError("Automatic artifacts are immutable.")
+    src_info = sf.info(src_path)
+    if src_info.channels != channels:
+        raise ValueError("Long-form candidate changed channel layout.")
+    if src_info.samplerate == target_sr and src_info.frames == target_frames:
+        with (
+            sf.SoundFile(src_path) as reader,
+            sf.SoundFile(
+                dst_path,
+                mode="w",
+                samplerate=target_sr,
+                channels=channels,
+                format="WAV",
+                subtype=subtype,
+            ) as writer,
+        ):
+            for block in reader.blocks(blocksize=131_072, dtype="float32", always_2d=True):
+                if check is not None:
+                    check()
+                if not np.isfinite(block).all():
+                    raise ValueError("Long-form output contains invalid samples.")
+                if gain_linear != 1.0:
+                    block = np.asarray(block * np.float32(gain_linear), dtype=np.float32)
+                writer.write(block)
+    else:
+        # Streaming overlapped polyphase resample to match reference timeline exactly.
+        ratio = src_info.samplerate / float(target_sr)
+        chunk_out = 262_144
+        pad_src = max(64, int(round(0.05 * src_info.samplerate)))
+        written = 0
+        with (
+            sf.SoundFile(src_path) as reader,
+            sf.SoundFile(
+                dst_path,
+                mode="w",
+                samplerate=target_sr,
+                channels=channels,
+                format="WAV",
+                subtype=subtype,
+            ) as writer,
+        ):
+            while written < target_frames:
+                if check is not None:
+                    check()
+                want = min(chunk_out, target_frames - written)
+                src_start = int(math.floor(written * ratio))
+                src_end = int(math.ceil((written + want) * ratio))
+                lo = max(0, src_start - pad_src)
+                hi = min(src_info.frames, src_end + pad_src)
+                reader.seek(lo)
+                raw = reader.read(max(1, hi - lo), dtype="float32", always_2d=True).T
+                expected_out = max(
+                    1, int(round((hi - lo) * target_sr / float(src_info.samplerate)))
+                )
+                res = resample_audio(raw, src_info.samplerate, target_sr, expected_out)
+                lead = int(round((src_start - lo) * target_sr / float(src_info.samplerate)))
+                piece = res[:, lead : lead + want]
+                if piece.shape[1] < want:
+                    piece = np.pad(piece, ((0, 0), (0, want - piece.shape[1])), mode="edge")
+                if not np.isfinite(piece).all():
+                    raise ValueError("Resampled long-form output contains invalid samples.")
+                if gain_linear != 1.0:
+                    piece = np.asarray(piece * np.float32(gain_linear), dtype=np.float32)
+                writer.write(piece.T)
+                written += want
+    if dst_path.stat().st_size > MAX_ARTIFACT_BYTES:
+        raise ValueError("Automatic artifact exceeds the delivery limit.")
+
+
+def _stream_splice_region_wav(
+    reference_path: Path,
+    region_processed_path: Path,
+    dst_path: Path,
+    *,
+    start_sample: int,
+    end_sample: int,
+    pad_left: int,
+    sr: int,
+    channels: int,
+    subtype: str,
+    fade_ms: float = 20.0,
+    check: Callable[[], None] | None = None,
+) -> None:
+    """Splice a cleaned regional WAV back into a long reference WAV in O(1) RAM."""
+    if dst_path.exists() or dst_path.is_symlink():
+        raise ValueError("Automatic artifacts are immutable.")
+    ref_info = sf.info(reference_path)
+    total = int(ref_info.frames)
+    region_len = end_sample - start_sample
+    fade_samples = min(round(sr * fade_ms / 1000.0), region_len // 4) if fade_ms > 0 else 0
+    block_size = 131_072
+    with (
+        sf.SoundFile(reference_path) as ref_f,
+        sf.SoundFile(region_processed_path) as reg_f,
+        sf.SoundFile(
+            dst_path,
+            mode="w",
+            samplerate=sr,
+            channels=channels,
+            format="WAV",
+            subtype=subtype,
+        ) as out_f,
+    ):
+        # 1. Copy untouched prefix [0, start_sample)
+        rem = start_sample
+        while rem > 0:
+            if check is not None:
+                check()
+            blk = ref_f.read(min(block_size, rem), dtype="float32", always_2d=True)
+            out_f.write(blk)
+            rem -= len(blk)
+        # 2. Blend region [start_sample, end_sample) with cosine crossfades at boundaries
+        reg_f.seek(pad_left)
+        pos = 0
+        while pos < region_len:
+            if check is not None:
+                check()
+            take = min(block_size, region_len - pos)
+            orig_blk = ref_f.read(take, dtype="float32", always_2d=True).astype(np.float64)
+            proc_blk = reg_f.read(take, dtype="float32", always_2d=True).astype(np.float64)
+            if proc_blk.shape != orig_blk.shape or not np.isfinite(proc_blk).all():
+                raise ValueError("Regional output timeline mismatch.")
+            idx = np.arange(pos, pos + take, dtype=np.float64)
+            alpha = np.ones(take, dtype=np.float64)
+            if fade_samples > 0 and start_sample > 0:
+                mask_in = idx < fade_samples
+                if np.any(mask_in):
+                    t_in = (idx[mask_in] + 1.0) / (fade_samples + 1.0)
+                    alpha[mask_in] = 0.5 * (1.0 - np.cos(np.pi * t_in))
+            if fade_samples > 0 and end_sample < total:
+                dist_end = region_len - 1.0 - idx
+                mask_out = dist_end < fade_samples
+                if np.any(mask_out):
+                    t_out = (fade_samples - dist_end[mask_out]) / (fade_samples + 1.0)
+                    alpha[mask_out] = np.minimum(
+                        alpha[mask_out], 0.5 * (1.0 + np.cos(np.pi * t_out))
+                    )
+            blended = (1.0 - alpha[:, np.newaxis]) * orig_blk + alpha[:, np.newaxis] * proc_blk
+            out_f.write(blended.astype(np.float32))
+            pos += take
+        # 3. Copy untouched suffix [end_sample, total)
+        rem = total - end_sample
+        while rem > 0:
+            if check is not None:
+                check()
+            blk = ref_f.read(min(block_size, rem), dtype="float32", always_2d=True)
+            if len(blk) == 0:
+                break
+            out_f.write(blk)
+            rem -= len(blk)
+    if dst_path.stat().st_size > MAX_ARTIFACT_BYTES:
+        raise ValueError("Automatic artifact exceeds the delivery limit.")
 
 
 def _listening_match(
@@ -849,6 +1088,479 @@ def _splice_region(
     return np.ascontiguousarray(result, dtype=np.float32)
 
 
+def _run_long_form_auto_clean(
+    *,
+    source: Path,
+    probe: Any,
+    output_directory: Path,
+    delivery: str,
+    allow_reconstruction: bool,
+    manual: dict[str, Any] | None,
+    region: dict[str, float] | None,
+    deadline: float,
+    check: Callable[[], None],
+    phase: Callable[[str], None],
+) -> dict[str, Any]:
+    """O(1)-RAM streaming cleanup path for recordings > 120s (up to 2 hours) or > 48 kHz."""
+    import shutil
+    import tempfile
+
+    from hawavoclean.audio.delivery import DeliveryPreset
+    from hawavoclean.config import load_config
+    from hawavoclean.errors import AmbiguousStereoError
+    from hawavoclean.paths import profile_config_path
+    from hawavoclean.pipeline import run_pipeline
+
+    out_sr = 48000 if probe.sample_rate > 48000 else int(probe.sample_rate)
+    channels = int(probe.channels)
+    source_digest = str(probe.sha256)
+    estimated_frames = max(1, int(math.ceil(max(0.0, float(probe.duration_s)) * out_sr)))
+    wav_subtype = _choose_long_form_wav_subtype(estimated_frames, channels)
+
+    reference_path = output_directory / "reference.wav"
+    total_frames = 0
+    decode_timeout = min(600.0, max(30.0, deadline - time.monotonic()))
+    decode_kwargs: dict[str, Any] = {
+        "timeout_s": decode_timeout,
+        "no_progress_timeout_s": 30.0,
+        "max_decoded_samples": out_sr * MAX_SECONDS,
+    }
+    if out_sr != probe.sample_rate:
+        decode_kwargs["target_sample_rate"] = out_sr
+
+    with sf.SoundFile(
+        reference_path,
+        mode="w",
+        samplerate=out_sr,
+        channels=channels,
+        format="WAV",
+        subtype=wav_subtype,
+    ) as writer:
+        for chunk in iter_decode_audio(probe, **decode_kwargs):
+            check()
+            data = chunk.data
+            if (
+                data.ndim != 2
+                or data.shape[0] != channels
+                or not np.isfinite(data).all()
+                or (data.size and float(np.max(np.abs(data))) > 10.0)
+            ):
+                raise ValueError("Recording contains invalid decoded audio samples.")
+            total_frames += int(data.shape[1])
+            if total_frames > out_sr * MAX_SECONDS:
+                raise ValueError("Choose valid mono/stereo audio up to two hours.")
+            writer.write(data.T)
+
+    if total_frames <= 0:
+        raise ValueError("Recording contains no decoded audio.")
+    if reference_path.stat().st_size > MAX_ARTIFACT_BYTES:
+        # Fallback to PCM_16 if container duration lied and PCM_24 exceeded MAX_ARTIFACT_BYTES.
+        if wav_subtype != "PCM_16":
+            wav_subtype = "PCM_16"
+            compact_ref = output_directory / "reference-compact.wav"
+            _stream_copy_or_resample_wav(
+                reference_path,
+                compact_ref,
+                target_sr=out_sr,
+                target_frames=total_frames,
+                channels=channels,
+                subtype="PCM_16",
+                check=check,
+            )
+            os.replace(compact_ref, reference_path)
+        else:
+            raise ValueError("Automatic artifact exceeds the delivery limit.")
+
+    region_samples: tuple[int, int] | None = None
+    if region is not None:
+        duration_s = total_frames / float(out_sr)
+        if region["start_s"] >= duration_s or region["end_s"] > duration_s + 0.05:
+            raise ValueError("Requested cleanup time range exceeds recording duration.")
+        r_start = max(0, min(total_frames, round(region["start_s"] * out_sr)))
+        r_end = max(0, min(total_frames, round(region["end_s"] * out_sr)))
+        if r_end - r_start < max(1, round(out_sr * 0.05)):
+            raise ValueError("Requested cleanup time range is too short for this recording.")
+        region_samples = (r_start, r_end)
+
+    source_measure = _measure_file_streaming(reference_path, check=check)
+    check()
+
+    delivery_preset: DeliveryPreset | None = "podcast" if delivery == "podcast" else None
+    selected = "preserve"
+    preserve_reason = ""
+    provenance: dict[str, Any] = {
+        "core_id": None,
+        "provider": "none",
+        "algorithm": "unchanged_source",
+    }
+    finishing: dict[str, Any] = {}
+    final_measure = source_measure
+    result_path = reference_path
+    declined: list[dict[str, Any]] = []
+    decision_sha = hash_file(reference_path)
+
+    def _on_progress(event: Any) -> None:
+        check()
+        stage = str(getattr(event, "stage", "")).lower()
+        if stage in ("probe", "decode", "analyze", "smart_safe"):
+            phase("analyzing")
+        elif stage in ("enhance", "render", "process"):
+            phase("processing")
+        elif stage in ("finish", "master", "loudness"):
+            phase("balancing")
+        elif stage in ("guard", "verify", "publish"):
+            phase("checking")
+
+    phase("processing")
+    with tempfile.TemporaryDirectory(prefix=".longform-", dir=output_directory) as work_tmp:
+        work_dir = Path(work_tmp)
+        pipeline_input = reference_path
+        pad_left = 0
+        if region_samples is not None:
+            r_start, r_end = region_samples
+            pad = min(out_sr, max(1024, out_sr // 2))
+            slice_lo = max(0, r_start - pad)
+            slice_hi = min(total_frames, r_end + pad)
+            pad_left = r_start - slice_lo
+            slice_path = work_dir / "region-in.wav"
+            with (
+                sf.SoundFile(reference_path) as ref_f,
+                sf.SoundFile(
+                    slice_path,
+                    mode="w",
+                    samplerate=out_sr,
+                    channels=channels,
+                    format="WAV",
+                    subtype="FLOAT",
+                ) as slice_f,
+            ):
+                ref_f.seek(slice_lo)
+                rem = slice_hi - slice_lo
+                while rem > 0:
+                    check()
+                    blk = ref_f.read(min(65536, rem), dtype="float32", always_2d=True)
+                    if len(blk) == 0:
+                        break
+                    slice_f.write(blk)
+                    rem -= len(blk)
+            pipeline_input = slice_path
+
+        candidate_out = work_dir / "candidate.wav"
+        pipeline_mode = "natural" if manual is not None else "smart_safe"
+        profile_name = str(manual["profile"]) if manual is not None else "production"
+        cfg = None
+        if manual is not None:
+            cfg = load_config(
+                profile_config_path(profile_name), is_production=False, activate=False
+            )
+            if profile_name == "production":
+                cfg = cfg.model_copy(
+                    update={
+                        "enhancement": cfg.enhancement.model_copy(
+                            update={"strength": float(manual["strength"])}
+                        )
+                    }
+                )
+
+        report = None
+        try:
+            report = run_pipeline(
+                pipeline_input,
+                candidate_out,
+                config=cfg,
+                profile=profile_name,
+                overwrite=True,
+                on_progress=_on_progress,
+                mode=pipeline_mode,
+                clean_only=True,
+                allow_research_restore=False,
+                delivery_preset=delivery_preset,
+                stereo_mode="auto",
+            )
+        except AmbiguousStereoError:
+            if manual is None:
+                preserve_reason = "Separate or uncertain stereo channels were preserved."
+            else:
+                report = run_pipeline(
+                    pipeline_input,
+                    candidate_out,
+                    config=cfg,
+                    profile=profile_name,
+                    overwrite=True,
+                    on_progress=_on_progress,
+                    mode=pipeline_mode,
+                    clean_only=True,
+                    allow_research_restore=False,
+                    delivery_preset=delivery_preset,
+                    stereo_mode="split_speakers",
+                )
+
+        if report is not None and candidate_out.is_file():
+            restoration = report.restoration if isinstance(report.restoration, dict) else {}
+            if manual is None:
+                chosen_route = str(restoration.get("selected_route", "preserve"))
+                abstained = bool(restoration.get("abstained", chosen_route == "preserve"))
+                if isinstance(restoration.get("decision_sha256"), str):
+                    decision_sha = str(restoration["decision_sha256"])
+                raw_cands = restoration.get("candidates", [])
+                if isinstance(raw_cands, list):
+                    for item in raw_cands[:6]:
+                        if isinstance(item, dict) and item.get("route") != chosen_route:
+                            reasons = item.get("reasons") or []
+                            declined.append(
+                                {
+                                    "candidate": str(item.get("route", "")),
+                                    "name": TREATMENT_NAMES.get(
+                                        str(item.get("route", "")), str(item.get("route", ""))
+                                    ),
+                                    "reason": "; ".join(str(r) for r in reasons[:2])
+                                    or "Not selected by streaming long-form safety checks.",
+                                }
+                            )
+                if abstained or chosen_route == "preserve":
+                    preserve_reason = str(
+                        restoration.get("post_master_failure_reason")
+                        or "No sufficiently clear, guarded automatic improvement was established; original preserved."
+                    )
+                    selected = "preserve"
+                else:
+                    selected = chosen_route if chosen_route in TREATMENT_NAMES else "studio"
+            else:
+                selected = profile_name
+
+            if selected != "preserve":
+                phase("checking")
+                cand_measure = _measure_file_streaming(candidate_out, check=check)
+                cand_peak = cand_measure["true_peak_dbtp"]
+                gain_linear = 1.0
+                if cand_peak is not None and cand_peak > -1.05:
+                    gain_linear = float(10.0 ** ((-1.10 - cand_peak) / 20.0))
+                target_out = output_directory / "result.wav"
+                if region_samples is not None:
+                    r_start, r_end = region_samples
+                    expected_slice_frames = int(sf.info(pipeline_input).frames)
+                    aligned_slice = work_dir / "region-aligned.wav"
+                    _stream_copy_or_resample_wav(
+                        candidate_out,
+                        aligned_slice,
+                        target_sr=out_sr,
+                        target_frames=expected_slice_frames,
+                        channels=channels,
+                        subtype="FLOAT",
+                        gain_linear=gain_linear,
+                        check=check,
+                    )
+                    _stream_splice_region_wav(
+                        reference_path,
+                        aligned_slice,
+                        target_out,
+                        start_sample=r_start,
+                        end_sample=r_end,
+                        pad_left=pad_left,
+                        sr=out_sr,
+                        channels=channels,
+                        subtype=wav_subtype,
+                        check=check,
+                    )
+                else:
+                    _stream_copy_or_resample_wav(
+                        candidate_out,
+                        target_out,
+                        target_sr=out_sr,
+                        target_frames=total_frames,
+                        channels=channels,
+                        subtype=wav_subtype,
+                        gain_linear=gain_linear,
+                        check=check,
+                    )
+                final_measure = _measure_file_streaming(target_out, check=check)
+                final_peak = final_measure["true_peak_dbtp"]
+                if final_peak is not None and final_peak > -1.0 + 1e-6:
+                    # One conservative attenuation pass if quantization/resampling nudged peak.
+                    attenuated = output_directory / "result-safe.wav"
+                    extra_gain = float(10.0 ** ((-1.15 - final_peak) / 20.0))
+                    _stream_copy_or_resample_wav(
+                        target_out,
+                        attenuated,
+                        target_sr=out_sr,
+                        target_frames=total_frames,
+                        channels=channels,
+                        subtype=wav_subtype,
+                        gain_linear=extra_gain,
+                        check=check,
+                    )
+                    os.replace(attenuated, target_out)
+                    final_measure = _measure_file_streaming(target_out, check=check)
+                    final_peak = final_measure["true_peak_dbtp"]
+                if final_peak is None or final_peak > -1.0 + 1e-6:
+                    target_out.unlink(missing_ok=True)
+                    selected = "preserve"
+                    final_measure = source_measure
+                    preserve_reason = (
+                        "Final long-form output exceeded peak bounds; original preserved."
+                    )
+                else:
+                    result_path = target_out
+                    provenance = {
+                        "core_id": report.core.id,
+                        "provider": "cpu",
+                        "algorithm": report.core.algorithm,
+                        "lock_sha256": report.core.lock_sha256,
+                        "rendering": {"method": "streaming_long_form"},
+                    }
+                    finishing = {
+                        "changed": True,
+                        "delivery_preset": delivery_preset or "match_input",
+                        "streaming_long_form": True,
+                    }
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+    phase("checking")
+    outcome = "preserved_original" if selected == "preserve" else "processed"
+    if selected == "preserve" and not preserve_reason:
+        preserve_reason = (
+            "The requested cleanup or delivery did not pass final checks; original preserved."
+            if manual
+            else "No sufficiently clear, guarded automatic improvement was established; original preserved."
+        )
+    treatments: list[dict[str, Any]] = (
+        [
+            {
+                "kind": selected,
+                "name": TREATMENT_NAMES.get(selected, selected),
+                "status": "applied",
+                "reason": (
+                    "Applied across the full recording using streaming long-form processing."
+                    if manual
+                    else "Chosen from measured acoustic evidence and verified across the full recording."
+                ),
+            }
+        ]
+        if selected != "preserve"
+        else [
+            {
+                "kind": "preserve",
+                "name": TREATMENT_NAMES["preserve"],
+                "status": "applied",
+                "reason": preserve_reason,
+            }
+        ]
+    )
+    for item in declined:
+        treatments.append(
+            {
+                "kind": item["candidate"],
+                "name": item["name"],
+                "status": "skipped",
+                "reason": item["reason"],
+            }
+        )
+    limitations = [
+        CHECK_LIMITATION,
+        "Long recordings use O(1)-memory streaming verification across the full timeline.",
+    ]
+    reconstruction_reason = (
+        "Optional source reconstruction is unavailable for long-form streaming recordings."
+        if allow_reconstruction
+        else "Reconstruction is off."
+    )
+    summary: dict[str, Any] = {
+        "version": 1,
+        "policyRevision": "manual-clean-v1" if manual else POLICY,
+        "policy_revision": "manual-clean-v1" if manual else POLICY,
+        "qualification": "experimental",
+        "sourceDigest": source_digest,
+        "selector_maturity": "experimental",
+        "analysis": {
+            "strategy_revision": STRATEGY_REVISION,
+            "streaming_long_form": True,
+            "full_recording_checked": selected != "preserve",
+            "selection_basis": "O(1)-memory streaming acoustic analysis and safety checks.",
+        },
+        "canonicalDigest": hash_file(reference_path),
+        "mode": "manual" if manual else "auto",
+        "outcome": outcome,
+        "selectedOutcome": outcome,
+        "selectedCandidate": selected,
+        "message": (
+            preserve_reason
+            if selected == "preserve"
+            else "Cleaned and checked your recording with streaming long-form processing. Listen before exporting."
+        ),
+        "declinedCandidates": declined,
+        "findings": [
+            {
+                "kind": "streaming",
+                "evidence": "measured",
+                "summary": f"Processed {round(total_frames / float(out_sr), 1)}s recording at {out_sr} Hz using streaming O(1)-memory mode.",
+            }
+        ],
+        "treatments": treatments,
+        "provenance": provenance,
+        "finishing": finishing,
+        "reconstruction": {
+            "allowed": allow_reconstruction,
+            "applied": False,
+            "reason": reconstruction_reason,
+        },
+        "checks": {
+            "validAudio": True,
+            "timelineMatch": True,
+            "withinOutputBounds": True,
+            "finalEncodedOutputVerified": True,
+            "originalIdentityVerified": selected == "preserve",
+        },
+        "measurements": {"original": source_measure, "result": final_measure},
+        "listen_match": _listening_match(source_measure, final_measure),
+        "limitations": limitations,
+        "planDigest": decision_sha,
+    }
+    summary["metrics"] = summary["measurements"]
+    if region_samples is not None:
+        r_start, r_end = region_samples
+        region_meta = {
+            "start_s": round(r_start / out_sr, 4),
+            "end_s": round(r_end / out_sr, 4),
+        }
+        summary["time_range"] = region_meta
+        summary["analysis"]["edit_region"] = {
+            **region_meta,
+            "start_sample": r_start,
+            "end_sample": r_end,
+            "crossfade_ms": 20.0,
+        }
+    if hash_file(source) != source_digest:
+        raise ValueError("The original recording changed during processing.")
+    _json(output_directory / "summary.json", summary)
+    manifest = {
+        "version": 1,
+        "outcome": outcome,
+        "reference": "reference.wav",
+        "result": result_path.name,
+        "summary": "summary.json",
+        "sample_rate": out_sr,
+        "frames": total_frames,
+        "channels": channels,
+        "reconstruction_applied": False,
+    }
+    _json(output_directory / "manifest.json", manifest)
+    for path in output_directory.iterdir():
+        if (
+            path.name
+            not in {
+                "reference.wav",
+                result_path.name,
+                "summary.json",
+                "manifest.json",
+                "phase.json",
+            }
+            and path.is_file()
+        ):
+            path.unlink()
+    check()
+    return manifest
+
+
 def run_auto_clean(
     source: Path,
     output_directory: Path,
@@ -864,7 +1576,7 @@ def run_auto_clean(
     if (
         delivery not in ("natural", "podcast")
         or type(allow_reconstruction) is not bool
-        or not 0 < timeout_s <= 300
+        or not 0 < timeout_s <= MAX_TIMEOUT_SECONDS
     ):
         raise ValueError("Invalid automatic cleanup options.")
     if manual_instruction is not None and manual_plan is not None:
@@ -882,7 +1594,7 @@ def run_auto_clean(
     if source.is_symlink() or not source.is_file():
         raise ValueError("Recording must be a regular owned file.")
     if source.stat().st_size > MAX_INPUT_BYTES:
-        raise ValueError("Choose a recording up to 20 MiB.")
+        raise ValueError("Choose a recording up to 2 GB.")
     if output_directory.is_symlink():
         raise ValueError("Output directory must not be a link.")
     output_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -908,33 +1620,67 @@ def run_auto_clean(
     phase("analyzing")
     probe = probe_audio(
         source,
-        max_sample_rate=48000,
-        supported_sample_rates=[8000, 48000],
+        max_sample_rate=MAX_INGEST_SAMPLE_RATE,
+        supported_sample_rates=[8000, MAX_INGEST_SAMPLE_RATE],
         max_file_size_bytes=MAX_INPUT_BYTES,
         max_channels=2,
     )
-    if probe.has_video:
-        raise ValueError("Choose an audio recording; video import is not available yet.")
     _single_audio_stream(source)
     source_digest = probe.sha256
-    if probe.codec_name not in ("aac", "alac") and not probe.codec_name.startswith("pcm_"):
-        raise ValueError("Use WAV or an AAC/ALAC M4A/audio-in-MP4 recording.")
+    use_long_form = (
+        probe.duration_s > SHORT_FORM_MAX_SECONDS
+        or probe.sample_rate > 48000
+        or source.stat().st_size > 48 * 1024 * 1024
+    )
+    if use_long_form:
+        return _run_long_form_auto_clean(
+            source=source,
+            probe=probe,
+            output_directory=output_directory,
+            delivery=delivery,
+            allow_reconstruction=allow_reconstruction,
+            manual=manual,
+            region=region,
+            deadline=deadline,
+            check=check,
+            phase=phase,
+        )
     chunks = []
+    decoded_frames = 0
+    overflowed_short = False
     for chunk in iter_decode_audio(
         probe,
-        timeout_s=min(30, timeout_s),
-        no_progress_timeout_s=10,
+        timeout_s=min(60, timeout_s),
+        no_progress_timeout_s=15,
         max_decoded_samples=probe.sample_rate * MAX_SECONDS,
     ):
         check()
+        decoded_frames += int(chunk.data.shape[-1])
+        if decoded_frames > probe.sample_rate * SHORT_FORM_MAX_SECONDS:
+            overflowed_short = True
+            break
         chunks.append(chunk.data)
+    if overflowed_short:
+        del chunks
+        return _run_long_form_auto_clean(
+            source=source,
+            probe=probe,
+            output_directory=output_directory,
+            delivery=delivery,
+            allow_reconstruction=allow_reconstruction,
+            manual=manual,
+            region=region,
+            deadline=deadline,
+            check=check,
+            phase=phase,
+        )
     if not chunks:
         raise ValueError("Recording contains no decoded audio.")
     audio = np.ascontiguousarray(np.concatenate(chunks, axis=-1), dtype=np.float32)
     del chunks
     sr = probe.sample_rate
     if not _valid(audio, audio.shape) or not 0 < audio.shape[-1] <= sr * MAX_SECONDS:
-        raise ValueError("Choose valid mono/stereo audio up to two minutes.")
+        raise ValueError("Choose valid mono/stereo audio up to two hours.")
     region_samples: tuple[int, int] | None = None
     if region is not None:
         duration_s = audio.shape[-1] / sr

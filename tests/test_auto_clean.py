@@ -176,7 +176,11 @@ def test_broker_rejects_passed_flag_with_mutated_timeline(
 
 
 def test_input_duration_and_existing_artifacts_are_rejected(tmp_path: Path) -> None:
-    source, _ = source_wav(tmp_path, sr=8000, seconds=121)
+    source = tmp_path / "over_2h.wav"
+    chunk = np.zeros(8000, dtype=np.float32)
+    with sf.SoundFile(source, mode="w", samplerate=8000, channels=1, subtype="PCM_U8") as handle:
+        for _ in range(auto.MAX_SECONDS + 1):
+            handle.write(chunk)
     from hawavoclean.errors import InvalidUserInputError
 
     with pytest.raises((InvalidUserInputError, ValueError)):
@@ -459,7 +463,7 @@ def test_real_production_core_final_encoded_checks(tmp_path: Path) -> None:
         {"start_s": -0.1, "end_s": 1.0},
         {"start_s": 1.0, "end_s": 1.0},
         {"start_s": 2.0, "end_s": 1.0},
-        {"start_s": 0.0, "end_s": 120.1},
+        {"start_s": 0.0, "end_s": 7200.1},
         {"start_s": 1.0, "end_s": 1.02},
         {"start_s": True, "end_s": 1.0},
         {"start_s": 0.0, "end_s": float("nan")},

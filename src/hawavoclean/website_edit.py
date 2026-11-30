@@ -45,9 +45,10 @@ from hawavoclean.audio.decode import iter_decode_audio
 from hawavoclean.audio.probe import probe_audio
 from hawavoclean.auto_clean import (
     MAX_ARTIFACT_BYTES,
+    MAX_INGEST_SAMPLE_RATE,
     MAX_INPUT_BYTES,
     MAX_SCRATCH_BYTES,
-    MAX_SECONDS,
+    MAX_TIMEOUT_SECONDS,
     _json,
     _listening_match,
     _measure,
@@ -61,6 +62,7 @@ from hawavoclean.hashing import hash_file
 from hawavoclean.separation.runtime import separate_audio
 
 POLICY = "local-audio-edit-v1"
+MAX_SEPARATION_SECONDS = 180
 FloatAudio = NDArray[np.float32]
 _PROFILE_PATH = Path(__file__).resolve().parents[2] / ".local-ai/website-edit-profile.json"
 _WEB_CLEANUP_PROFILES = ("production", "studio", "studio_pro", "dereverb")
@@ -2336,7 +2338,7 @@ def run_website_edit(
         or not source.is_file()
         or not 0 < source.stat().st_size <= MAX_INPUT_BYTES
     ):
-        raise ValueError("Choose a regular recording up to 20 MiB.")
+        raise ValueError("Choose a regular recording up to 2 GB.")
     if output_directory.is_symlink():
         raise ValueError("Result directory cannot be a link.")
     output_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -2645,7 +2647,7 @@ def _clean(
                 if plan.cleanup_profile == "auto"
                 else {"profile": plan.cleanup_profile, "strength": plan.strength}
             ),
-            "timeout_s": min(300, deadline - time.monotonic()),
+            "timeout_s": min(MAX_TIMEOUT_SECONDS, deadline - time.monotonic()),
             "check_cancel": cancel_and_phase,
         }
         if plan.time_range is not None:
@@ -2684,23 +2686,28 @@ def _decode(
 ) -> tuple[FloatAudio, int]:
     probe = probe_audio(
         source,
-        max_sample_rate=48000,
-        supported_sample_rates=[8000, 48000],
+        max_sample_rate=MAX_INGEST_SAMPLE_RATE,
+        supported_sample_rates=[8000, MAX_INGEST_SAMPLE_RATE],
         max_file_size_bytes=MAX_INPUT_BYTES,
         max_channels=2,
     )
-    if probe.has_video:
-        raise ValueError("Choose an audio recording; video import is unavailable.")
     _single_audio_stream(source)
-    if probe.codec_name not in {"aac", "alac"} and not probe.codec_name.startswith("pcm_"):
-        raise ValueError("Use WAV or an AAC/ALAC M4A recording.")
+    out_sr = 48000 if probe.sample_rate > 48000 else int(probe.sample_rate)
+    if probe.duration_s > MAX_SEPARATION_SECONDS:
+        raise NeedsClarification(
+            "Sound separation is limited to recordings up to 3 minutes long so the local processor stays within memory. "
+            "Speech cleanup works on recordings up to 2 hours — try asking to clean noise or reverb instead, "
+            "or trim a clip under 3 minutes for sound separation."
+        )
+    decode_kwargs: dict[str, Any] = {
+        "timeout_s": min(60, remaining),
+        "no_progress_timeout_s": 15,
+        "max_decoded_samples": out_sr * MAX_SEPARATION_SECONDS,
+    }
+    if out_sr != probe.sample_rate:
+        decode_kwargs["target_sample_rate"] = out_sr
     chunks = []
-    for block in iter_decode_audio(
-        probe,
-        timeout_s=min(30, remaining),
-        no_progress_timeout_s=10,
-        max_decoded_samples=probe.sample_rate * MAX_SECONDS,
-    ):
+    for block in iter_decode_audio(probe, **decode_kwargs):
         check()
         chunks.append(block.data)
     if not chunks:
@@ -2709,14 +2716,14 @@ def _decode(
     if (
         not _valid(audio, audio.shape)
         or not 1 <= audio.shape[0] <= 2
-        or not 0 < audio.shape[-1] <= probe.sample_rate * MAX_SECONDS
+        or not 0 < audio.shape[-1] <= out_sr * MAX_SEPARATION_SECONDS
     ):
-        raise ValueError("Use valid mono/stereo audio up to two minutes.")
-    _artifact(out / "reference.wav", audio, probe.sample_rate)
+        raise ValueError("Use valid mono/stereo audio up to three minutes for sound separation.")
+    _artifact(out / "reference.wav", audio, out_sr)
     reference, rate = _read(out / "reference.wav")
-    if rate != probe.sample_rate or not np.array_equal(reference, audio):
+    if rate != out_sr or not np.array_equal(reference, audio):
         raise ValueError("Canonical reference does not match the recording.")
-    return audio, int(probe.sample_rate)
+    return audio, int(out_sr)
 
 
 def _separate(
@@ -2730,6 +2737,36 @@ def _separate(
     parent_job_id: str | None = None,
     listener_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
+    # Enforce the 3-minute SAM-Audio memory guard before running listener or loading models.
+    try:
+        early_probe = probe_audio(
+            source,
+            max_sample_rate=MAX_INGEST_SAMPLE_RATE,
+            supported_sample_rates=[8000, MAX_INGEST_SAMPLE_RATE],
+            max_file_size_bytes=MAX_INPUT_BYTES,
+            max_channels=2,
+        )
+        if early_probe.duration_s > MAX_SEPARATION_SECONDS:
+            question = (
+                "Sound separation is limited to recordings up to 3 minutes long so the local processor stays within memory. "
+                "Speech cleanup works on recordings up to 2 hours — try asking to clean noise or reverb instead, "
+                "or trim a clip under 3 minutes for sound separation."
+            )[:700]
+            duration_clarify_summary: dict[str, Any] = {
+                "version": 1,
+                "policy_revision": POLICY,
+                "outcome": "needs_clarification",
+                "needs_clarification": True,
+                "question": question,
+                "cloud_ai": False,
+                "reconstruction_applied": False,
+            }
+            _json(out / "summary.json", duration_clarify_summary)
+            return duration_clarify_summary
+    except Exception:
+        # Let _decode surface standard validation errors on invalid files.
+        pass
+
     anchors: list[Anchor] = list(plan.anchors)
     if not anchors and plan.time_range is not None:
         anchors = [("+", plan.time_range["start_s"], plan.time_range["end_s"])]
@@ -2788,7 +2825,21 @@ def _separate(
 
     profile = _profile()
     phase("loading")
-    reference, rate = _decode(source, out, check, deadline - time.monotonic())
+    try:
+        reference, rate = _decode(source, out, check, deadline - time.monotonic())
+    except NeedsClarification as exc:
+        question = str(exc).strip()[:700]
+        clarify_summary = {
+            "version": 1,
+            "policy_revision": POLICY,
+            "outcome": "needs_clarification",
+            "needs_clarification": True,
+            "question": question,
+            "cloud_ai": False,
+            "reconstruction_applied": False,
+        }
+        _json(out / "summary.json", clarify_summary)
+        return clarify_summary
     reference_digest = hash_file(out / "reference.wav")
 
     def progress(fraction: float, message: str) -> None:

@@ -59,8 +59,10 @@ def test_media_limits(tmp_path: Path) -> None:
     sf.write(source, np.zeros((8000, 3)), 8000)
     with pytest.raises(ValueError, match="mono or stereo"):
         validate_source(source)
-    sf.write(source, np.zeros(8000 * 121), 8000)
-    with pytest.raises(ValueError, match="two minutes"):
+    _write_streaming_stereo_wav(
+        source, sample_rate=8000, total_frames=8000 * (MAX_SECONDS + 1), subtype="PCM_U8"
+    )
+    with pytest.raises(ValueError, match="two hours"):
         validate_source(source)
 
 
@@ -86,40 +88,39 @@ def _write_streaming_stereo_wav(
             remaining -= take
 
 
-def test_two_minute_stereo_48khz_capacity_and_boundaries(tmp_path: Path) -> None:
-    """Deterministic capacity proof for 120s stereo 48 kHz WAVs and fail-closed bounds."""
-    sample_rate = 48_000
-    max_frames = MAX_SECONDS * sample_rate  # 5,760,000 stereo frames
+def test_two_hour_capacity_and_boundaries(tmp_path: Path) -> None:
+    """Deterministic capacity proof for 2-hour / 2 GB WAVs and fail-closed bounds."""
+    sample_rate = 8_000
+    max_frames = MAX_SECONDS * sample_rate  # 57,600,000 stereo frames (2 hours)
 
-    # 1. Source boundary: 120s stereo 48 kHz PCM_U8 (11.52 MB <= MAX_BYTES) passes validate_source.
-    src_within = tmp_path / "source_120s_stereo_u8.wav"
+    # 1. Source boundary: 7200s stereo 8 kHz PCM_U8 (~115 MB <= 2 GB MAX_BYTES) passes validate_source.
+    src_within = tmp_path / "source_7200s_stereo_u8.wav"
     _write_streaming_stereo_wav(
         src_within, sample_rate=sample_rate, total_frames=max_frames, subtype="PCM_U8"
     )
     assert src_within.stat().st_size <= MAX_BYTES
     validate_source(src_within)
+    src_within.unlink()
 
-    # 120s + 1 frame stereo 48 kHz fails closed in validate_source even when byte-size fits.
-    src_over_duration = tmp_path / "source_120s_plus_1f_u8.wav"
+    # 7200s + 1 frame stereo fails closed in validate_source even when byte-size fits.
+    src_over_duration = tmp_path / "source_7200s_plus_1f_u8.wav"
     _write_streaming_stereo_wav(
         src_over_duration, sample_rate=sample_rate, total_frames=max_frames + 1, subtype="PCM_U8"
     )
     assert src_over_duration.stat().st_size <= MAX_BYTES
-    with pytest.raises(ValueError, match="two minutes"):
+    with pytest.raises(ValueError, match="two hours"):
         validate_source(src_over_duration)
     src_over_duration.unlink()
 
-    # Source > MAX_BYTES (20 MiB + 1 byte) fails closed in validate_source.
-    src_over_bytes = tmp_path / "source_over_20mib.wav"
+    # Source > MAX_BYTES (2 GB + 1 byte) fails closed in validate_source.
+    src_over_bytes = tmp_path / "source_over_2gb.wav"
     with src_over_bytes.open("wb") as handle:
         handle.truncate(MAX_BYTES + 1)
-    with pytest.raises(ValueError, match="20 MiB"):
+    with pytest.raises(ValueError, match="2 GB"):
         validate_source(src_over_bytes)
     src_over_bytes.unlink()
 
-    # 2. Generated stereo 120s 48 kHz stems:
-    #    - reference.wav (FLOAT, ~46.08 MB <= 64 MiB MAX_GENERATED_BYTES)
-    #    - result.wav / complement.wav (PCM_24, ~34.56 MB each <= 64 MiB MAX_GENERATED_BYTES)
+    # 2. Generated stereo 48 kHz 120s stems + 2h 8 kHz stem verify cleanly within budgets:
     job_dir = tmp_path / "stereo_job"
     job_dir.mkdir()
     reference_wav = job_dir / "reference.wav"
@@ -127,20 +128,20 @@ def test_two_minute_stereo_48khz_capacity_and_boundaries(tmp_path: Path) -> None
     complement_wav = job_dir / "complement.wav"
 
     _write_streaming_stereo_wav(
-        reference_wav, sample_rate=sample_rate, total_frames=max_frames, subtype="FLOAT"
+        reference_wav, sample_rate=48_000, total_frames=120 * 48_000, subtype="FLOAT"
     )
     _write_streaming_stereo_wav(
-        result_wav, sample_rate=sample_rate, total_frames=max_frames, subtype="PCM_24"
+        result_wav, sample_rate=48_000, total_frames=120 * 48_000, subtype="PCM_24"
     )
     _write_streaming_stereo_wav(
-        complement_wav, sample_rate=sample_rate, total_frames=max_frames, subtype="PCM_24"
+        complement_wav, sample_rate=48_000, total_frames=120 * 48_000, subtype="PCM_24"
     )
 
     for stem in (reference_wav, result_wav, complement_wav):
         assert stem.stat().st_size <= MAX_GENERATED_BYTES
         assert verify_generated_audio(stem) == {
-            "sample_rate": sample_rate,
-            "frames": max_frames,
+            "sample_rate": 48_000,
+            "frames": 120 * 48_000,
             "channels": 2,
         }
 
@@ -151,18 +152,18 @@ def test_two_minute_stereo_48khz_capacity_and_boundaries(tmp_path: Path) -> None
     assert MAX_BYTES + generated_total <= MAX_JOB_BYTES
 
     # 3. Fail-closed generated boundaries:
-    #    a) 120s + 1 frame stereo 48 kHz fails verify_generated_audio.
-    gen_over_duration = tmp_path / "gen_120s_plus_1f.wav"
+    #    a) 7200s + 1 frame fails verify_generated_audio.
+    gen_over_duration = tmp_path / "gen_7200s_plus_1f.wav"
     _write_streaming_stereo_wav(
-        gen_over_duration, sample_rate=sample_rate, total_frames=max_frames + 1, subtype="PCM_24"
+        gen_over_duration, sample_rate=sample_rate, total_frames=max_frames + 1, subtype="PCM_U8"
     )
     assert gen_over_duration.stat().st_size <= MAX_GENERATED_BYTES
     with pytest.raises(ValueError, match="Invalid generated audio format"):
         verify_generated_audio(gen_over_duration)
     gen_over_duration.unlink()
 
-    #    b) Generated file > MAX_GENERATED_BYTES (64 MiB + 1 byte) fails closed.
-    gen_over_bytes = tmp_path / "gen_over_64mib.wav"
+    #    b) Generated file > MAX_GENERATED_BYTES (2 GB + 1 byte) fails closed.
+    gen_over_bytes = tmp_path / "gen_over_2gb.wav"
     with gen_over_bytes.open("wb") as handle:
         handle.truncate(MAX_GENERATED_BYTES + 1)
     with pytest.raises(ValueError, match="allowed size"):
@@ -170,7 +171,7 @@ def test_two_minute_stereo_48khz_capacity_and_boundaries(tmp_path: Path) -> None
     gen_over_bytes.unlink()
 
     #    c) Aggregate job storage exceeding MAX_JOB_BYTES is detected cleanly by scratch/size accounting.
-    #       Three 64 MiB stems (192 MiB) exceed MAX_JOB_BYTES (160 MiB) even though each fits 64 MiB.
+    #       Three 2 GB stems (6 GB) exceed MAX_JOB_BYTES (5 GB) even though each fits 2 GB.
     assert 3 * MAX_GENERATED_BYTES > MAX_JOB_BYTES
 
 
