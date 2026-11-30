@@ -489,7 +489,7 @@ def default_command(record: JobRecord) -> list[str]:
             cmd += ["--ambience-floor-db", str(record.ambience_floor_db)]
         if record.delivery_preset is not None:
             cmd += ["--delivery-preset", str(record.delivery_preset)]
-        if record.stereo_mode is not None and record.stereo_mode != "auto":
+        if record.stereo_mode is not None:
             cmd += ["--stereo-mode", str(record.stereo_mode)]
         if record.hpf_enabled is False:
             cmd += ["--no-hpf"]

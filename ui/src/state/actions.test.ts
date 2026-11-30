@@ -970,11 +970,14 @@ describe('report access and helpers (B7)', () => {
 
   it('rateWarning flags only the rates the pipeline will refuse', async () => {
     const { actions } = await boot();
+    expect(actions.rateWarning(384000)).toBeNull();
+    expect(actions.rateWarning(192000)).toBeNull();
+    expect(actions.rateWarning(96000)).toBeNull();
     expect(actions.rateWarning(48000)).toBeNull();
     expect(actions.rateWarning(44100)).toBeNull();
     expect(actions.rateWarning(8000)).toBeNull();
-    expect(actions.rateWarning(192000)).toContain('192 kHz');
-    expect(actions.rateWarning(192000)).toContain('48 kHz');
+    expect(actions.rateWarning(768000)).toContain('768 kHz');
+    expect(actions.rateWarning(768000)).toContain('384 kHz');
     expect(actions.rateWarning(4000)).toContain('4 kHz');
     expect(actions.rateWarning(0)).toBeNull();
     expect(actions.rateWarning(Number.NaN)).toBeNull();
@@ -990,12 +993,38 @@ describe('report access and helpers (B7)', () => {
   it('accepts exactly the production media extension contract', async () => {
     const { actions } = await boot();
     const f = (name: string, type = ''): File => new File(['x'], name, { type });
-    const allowed = ['wav', 'wave', 'aif', 'aiff', 'aifc', 'flac', 'mp3', 'm4a', 'mp4'];
+    const allowed = [
+      'wav',
+      'wave',
+      'aif',
+      'aiff',
+      'aifc',
+      'flac',
+      'mp3',
+      'm4a',
+      'mp4',
+      'mov',
+      'mkv',
+      'mka',
+      'aac',
+      'ogg',
+      'oga',
+      'opus',
+      'webm',
+      'mxf',
+      'wma',
+      'caf',
+      'ac3',
+      'm4b',
+      'm4v',
+      '3gp',
+      'ts',
+    ];
     expect([...actions.ACCEPTED_EXTENSIONS]).toEqual(allowed);
     for (const extension of allowed) {
       expect(actions.isAcceptedFile(f(`take.${extension}`))).toBe(true);
     }
-    for (const extension of ['mov', 'aac', 'ogg', 'oga', 'opus', 'caf', 'w64', 'mkv', 'webm']) {
+    for (const extension of ['w64', 'avi', 'exe', 'pdf', 'txt', 'html']) {
       expect(actions.isAcceptedFile(f(`take.${extension}`, 'audio/mpeg'))).toBe(false);
     }
     expect(actions.isAcceptedFile(f('take', 'audio/wav'))).toBe(false);

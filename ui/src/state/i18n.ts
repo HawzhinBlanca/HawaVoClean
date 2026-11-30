@@ -86,8 +86,12 @@ export interface TranslationCatalog {
   saveCleanedVideo: string;
   saving: string;
   formatWav: string;
+  formatAiff: string;
+  formatMp3: string;
   formatAac: string;
   formatFlac: string;
+  formatOgg: string;
+  formatOpus: string;
   formatVideoMux: string;
   trustPrefix: string;
   trustLevelMatchOn: string;
@@ -444,8 +448,12 @@ export interface TranslationCatalog {
   srExportFormat: string;
   srFormatWav24: string;
   srFormatWav32f: string;
+  srFormatAiff: string;
   srFormatFlac: string;
+  srFormatMp3: string;
   srFormatAac: string;
+  srFormatOgg: string;
+  srFormatOpus: string;
   srFormatMuxVideo: string;
   srFormatMuxVideoOnlyTitle: string;
   srStereoRouting: string;
@@ -849,7 +857,8 @@ export const CATALOGS: Record<Locale, TranslationCatalog> = {
     welcomeSub:
       'Drop a phone voice memo, podcast, interview, or video here. HawaVoClean removes noise and room echo offline while protecting your natural voice.',
     chooseFileBtn: 'Choose Audio or Video',
-    welcomeFormats: 'Supports WAV, M4A, MP3, FLAC, MP4, MOV · 100% private & offline',
+    welcomeFormats:
+      'Supports WAV, AIFF, FLAC, MP3, M4A, AAC, OGG, Opus, WMA, MP4, MOV, MKV, WebM, MXF · 100% private & offline',
     micTestBtn: 'Test with Mic (5s)',
     micRecordingPrefix: 'Recording…',
     micStopEarly: 'Click to stop early',
@@ -870,8 +879,12 @@ export const CATALOGS: Record<Locale, TranslationCatalog> = {
     saveCleanedVideo: 'Save Cleaned Video',
     saving: 'Saving…',
     formatWav: 'Best Quality (WAV)',
+    formatAiff: 'Broadcast Lossless (AIFF)',
+    formatMp3: 'Universal Audio (MP3)',
     formatAac: 'Small File (AAC / M4A)',
     formatFlac: 'Lossless (FLAC)',
+    formatOgg: 'Web Audio (OGG Vorbis)',
+    formatOpus: 'Compact Speech (Opus)',
     formatVideoMux: 'Cleaned Video (MP4)',
     trustPrefix: '100% Private & Offline · Your original file is never modified',
     trustLevelMatchOn: 'Level-matched comparison active',
@@ -1233,8 +1246,12 @@ export const CATALOGS: Record<Locale, TranslationCatalog> = {
     srExportFormat: 'Export Format',
     srFormatWav24: 'WAV 24-bit',
     srFormatWav32f: 'WAV 32f',
+    srFormatAiff: 'AIFF',
     srFormatFlac: 'FLAC',
+    srFormatMp3: 'MP3',
     srFormatAac: 'AAC',
+    srFormatOgg: 'OGG',
+    srFormatOpus: 'Opus',
     srFormatMuxVideo: 'Mux Video',
     srFormatMuxVideoOnlyTitle: 'Mux Video is available only when the source is a video file',
     srStereoRouting: 'Stereo Routing',
@@ -1664,7 +1681,8 @@ export const CATALOGS: Record<Locale, TranslationCatalog> = {
     welcomeSub:
       'تۆمارێکی مۆبایل، پۆدکاست، چاوپێکەوتن، یان ڤیدیۆیەک بخەرە ئێرە. هاواڤۆکلین ژاوەژاو و دەنگدانەوەی ژوور بەبێ ئینتەرنێت لادەبات و سروشتیبوونی دەنگت دەپارێزێت.',
     chooseFileBtn: 'دەنگ یان ڤیدیۆ هەڵبژێرە',
-    welcomeFormats: 'پشتگیری WAV، M4A، MP3، FLAC، MP4، MOV · ١٠٠٪ تایبەت و بێ ئینتەرنێت',
+    welcomeFormats:
+      'پشتگیری WAV، AIFF، FLAC، MP3، M4A، AAC، OGG، Opus، WMA، MP4، MOV، MKV، WebM، MXF · ١٠٠٪ تایبەت و بێ ئینتەرنێت',
     micTestBtn: 'تاقیکردنەوە بە مایک (٥ چرکە)',
     micRecordingPrefix: 'تۆمارکردن…',
     micStopEarly: 'کرتە بکە بۆ وەستاندنی زوو',
@@ -1685,8 +1703,12 @@ export const CATALOGS: Record<Locale, TranslationCatalog> = {
     saveCleanedVideo: 'پاشەکەوتکردنی ڤیدیۆی پاککراوە',
     saving: 'پاشەکەوتکردن…',
     formatWav: 'باشترین کوالێتی (WAV)',
+    formatAiff: 'بێ کەمبوونەوەی پەخش (AIFF)',
+    formatMp3: 'دەنگی گشتی (MP3)',
     formatAac: 'فایلی بچووک (AAC / M4A)',
     formatFlac: 'بێ کەمبوونەوە (FLAC)',
+    formatOgg: 'دەنگی وێب (OGG)',
+    formatOpus: 'دەنگی پەستێنراو (Opus)',
     formatVideoMux: 'ڤیدیۆی پاککراوە (MP4)',
     trustPrefix: '١٠٠٪ تایبەت و بێ ئینتەرنێت · فایلە سەرەکییەکەت هەرگیز ناگۆڕدرێت',
     trustLevelMatchOn: 'هاوسەنگکردنی بەرزی دەنگ چالاکە',
@@ -2051,8 +2073,12 @@ export const CATALOGS: Record<Locale, TranslationCatalog> = {
     srExportFormat: 'شێوازی هەناردەکردن',
     srFormatWav24: 'WAV ٢٤-بت',
     srFormatWav32f: 'WAV 32f',
+    srFormatAiff: 'AIFF',
     srFormatFlac: 'FLAC',
+    srFormatMp3: 'MP3',
     srFormatAac: 'AAC',
+    srFormatOgg: 'OGG',
+    srFormatOpus: 'Opus',
     srFormatMuxVideo: 'لکاندنەوەی ڤیدیۆ',
     srFormatMuxVideoOnlyTitle:
       'لکاندنەوەی ڤیدیۆ تەنها کاتێک بەردەستە کە سەرچاوەکە فایلی ڤیدیۆ بێت',

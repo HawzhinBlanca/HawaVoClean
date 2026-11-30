@@ -10,7 +10,16 @@ export type DeliveryPresetId =
   | 'podcast'
   | 'streaming';
 
-export type ExportFormatId = 'wav24' | 'wav32f' | 'flac' | 'aac' | 'video_mux';
+export type ExportFormatId =
+  | 'wav24'
+  | 'wav32f'
+  | 'aiff'
+  | 'flac'
+  | 'mp3'
+  | 'aac'
+  | 'ogg'
+  | 'opus'
+  | 'video_mux';
 
 export interface HealthResponse {
   ok: boolean;

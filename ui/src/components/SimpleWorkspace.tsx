@@ -373,8 +373,12 @@ export function SimpleWorkspace() {
               onChange={handleFormatChange}
             >
               <option value="wav24">{t.formatWav}</option>
-              <option value="aac">{t.formatAac}</option>
+              <option value="aiff">{t.formatAiff}</option>
               <option value="flac">{t.formatFlac}</option>
+              <option value="mp3">{t.formatMp3}</option>
+              <option value="aac">{t.formatAac}</option>
+              <option value="ogg">{t.formatOgg}</option>
+              <option value="opus">{t.formatOpus}</option>
               {hasVideo ? <option value="video_mux">{t.formatVideoMux}</option> : null}
             </select>
             <button

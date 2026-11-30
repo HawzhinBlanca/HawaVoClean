@@ -52,6 +52,7 @@ from hawavoclean.enhancement.worker import (
     release_pool,
 )
 from hawavoclean.errors import (
+    AmbiguousStereoError,
     HawaVoCleanError,
     InvalidUserInputError,
     MediaPreflightError,
@@ -143,6 +144,7 @@ logger = get_logger("pipeline")
 MAX_INPUT_FILE_BYTES = 8 * 1024**3
 MAX_INPUT_DURATION_S = 6 * 60 * 60.0
 MAX_INPUT_CHANNELS = 2
+MAX_INGEST_SAMPLE_RATE = 384_000
 UNIT_SLICE_DIR_ENV = "HAWAVOCLEAN_UNIT_SLICE_DIR"
 
 # Every Natural job decodes through the independently bounded, disk-backed
@@ -387,12 +389,308 @@ def _stream_wav_into_memmap(
     dst.flush()
 
 
+def _apply_tonal_restoration_streaming(
+    src: np.ndarray[Any, np.dtype[np.float32]],
+    sample_rate: int,
+    max_tonal_gain_db: float,
+    dst: np.memmap[Any, np.dtype[np.float32]],
+    *,
+    chunk_samples: int = _STREAM_STAGE_CHUNK_SAMPLES,
+) -> bool:
+    """Measure tilt on bounded sampled windows and apply chunked tonal restoration."""
+    from hawavoclean.finishing.detect import (
+        TILT_MAX_BRILLIANCE_LIFT_DB,
+        TILT_MAX_LOW_CUT_DB,
+        TILT_MAX_LOW_LIFT_DB,
+        TILT_MAX_PRESENCE_LIFT_DB,
+        aggregate_speech_tilt,
+        measure_speech_tilt,
+    )
+    from hawavoclean.finishing.eq import apply_tonal_restoration, solve_tonal_gains
+    from hawavoclean.runtime import evict_memmap_pages
+
+    channels, total = int(src.shape[0]), int(src.shape[1])
+    sample_win = min(total, max(1024, sample_rate * 10))
+    anchors = (
+        [0]
+        if total <= sample_win
+        else sorted({0, max(0, (total - sample_win) // 2), max(0, total - sample_win)})
+    )
+    tilts = [
+        measure_speech_tilt(
+            np.concatenate(
+                [
+                    np.ascontiguousarray(src[ch, a : min(total, a + sample_win)], dtype=np.float32)
+                    for a in anchors
+                ]
+            ),
+            sample_rate,
+        )
+        for ch in range(channels)
+    ]
+    agg_tilt = aggregate_speech_tilt(tilts)
+    if not (agg_tilt.measured and agg_tilt.is_correction):
+        return False
+
+    cap = float(max_tonal_gain_db)
+    low_g, pres_g, bril_g = solve_tonal_gains(
+        sample_rate,
+        agg_tilt.low_shelf_db,
+        agg_tilt.presence_db,
+        agg_tilt.brilliance_db,
+        max_low_cut_db=min(TILT_MAX_LOW_CUT_DB, cap),
+        max_low_lift_db=min(TILT_MAX_LOW_LIFT_DB, cap),
+        max_presence_db=min(TILT_MAX_PRESENCE_LIFT_DB, cap),
+        max_brilliance_db=min(TILT_MAX_BRILLIANCE_LIFT_DB, cap),
+    )
+    overlap = min(8192, max(512, int(round(sample_rate * 0.15))))
+    for start in range(0, total, chunk_samples):
+        end = min(total, start + chunk_samples)
+        lo = max(0, start - overlap)
+        hi = min(total, end + overlap)
+        for ch in range(channels):
+            chunk = np.ascontiguousarray(src[ch, lo:hi], dtype=np.float32)
+            filtered = apply_tonal_restoration(
+                chunk, sample_rate, low_g, pres_g, bril_g, max_abs_gain_db=cap
+            )
+            dst[ch, start:end] = filtered[start - lo : end - lo]
+        evict_memmap_pages(src, start, end)
+        evict_memmap_pages(dst, start, end)
+    dst.flush()
+    return True
+
+
+def _apply_deess_streaming(
+    src: np.ndarray[Any, np.dtype[np.float32]],
+    sample_rate: int,
+    max_reduction_db: float,
+    dst: np.memmap[Any, np.dtype[np.float32]],
+    *,
+    chunk_samples: int = _STREAM_STAGE_CHUNK_SAMPLES,
+) -> None:
+    """Chunk-streamed split-band de-esser with overlap-discard."""
+    from hawavoclean.finishing.deess import apply_split_band_deesser
+    from hawavoclean.runtime import evict_memmap_pages
+
+    channels, total = int(src.shape[0]), int(src.shape[1])
+    overlap = min(8192, max(512, int(round(sample_rate * 0.10))))
+    for start in range(0, total, chunk_samples):
+        end = min(total, start + chunk_samples)
+        lo = max(0, start - overlap)
+        hi = min(total, end + overlap)
+        for ch in range(channels):
+            chunk = np.ascontiguousarray(src[ch, lo:hi], dtype=np.float32)
+            deessed, _ = apply_split_band_deesser(
+                chunk, sample_rate, max_reduction_db=max_reduction_db
+            )
+            dst[ch, start:end] = deessed[start - lo : end - lo]
+        evict_memmap_pages(src, start, end)
+        evict_memmap_pages(dst, start, end)
+    dst.flush()
+
+
+def _apply_level_rider_streaming(
+    src: np.ndarray[Any, np.dtype[np.float32]],
+    sample_rate: int,
+    max_gain_reduction_db: float,
+    dst: np.memmap[Any, np.dtype[np.float32]],
+    *,
+    chunk_samples: int = _STREAM_STAGE_CHUNK_SAMPLES,
+) -> None:
+    """Chunk-streamed dialogue leveler with overlap-discard."""
+    from hawavoclean.finishing.dynamics import apply_dialogue_leveler
+    from hawavoclean.runtime import evict_memmap_pages
+
+    channels, total = int(src.shape[0]), int(src.shape[1])
+    overlap = min(24000, max(1024, int(round(sample_rate * 0.50))))
+    for start in range(0, total, chunk_samples):
+        end = min(total, start + chunk_samples)
+        lo = max(0, start - overlap)
+        hi = min(total, end + overlap)
+        for ch in range(channels):
+            chunk = np.ascontiguousarray(src[ch, lo:hi], dtype=np.float32)
+            leveled, _ = apply_dialogue_leveler(
+                chunk, sample_rate, max_gain_reduction_db=max_gain_reduction_db
+            )
+            dst[ch, start:end] = leveled[start - lo : end - lo]
+        evict_memmap_pages(src, start, end)
+        evict_memmap_pages(dst, start, end)
+    dst.flush()
+
+
+def _scan_audio_safety_streaming(
+    data: np.ndarray[Any, np.dtype[np.float32]],
+    *,
+    max_peak: float = 1.05,
+    chunk_samples: int = _STREAM_STAGE_CHUNK_SAMPLES,
+) -> tuple[bool, str]:
+    """Verify non-emptiness, finiteness, and peak ceiling over a full memmap in O(1) RAM."""
+    from hawavoclean.runtime import evict_memmap_pages
+
+    total = int(data.shape[-1])
+    if data.size == 0 or total == 0:
+        return False, "master audio is empty"
+    peak = 0.0
+    for start in range(0, total, chunk_samples):
+        end = min(total, start + chunk_samples)
+        blk = data[:, start:end] if data.ndim == 2 else data[start:end]
+        if not np.all(np.isfinite(blk)):
+            return False, "NaN or Inf detected in master audio"
+        blk_peak = float(np.max(np.abs(blk)))
+        if blk_peak > peak:
+            peak = blk_peak
+        evict_memmap_pages(data, start, end)
+    if peak > max_peak:
+        return False, f"clipping detected: peak {peak:.3f} > {max_peak}"
+    return True, "full-file safety scan passed"
+
+
+_SMART_SAFE_STREAM_CHUNK_S = 20.0
+_SMART_SAFE_STREAM_OVERLAP_S = 1.0
+
+
+def _render_smart_safe_streaming(
+    *,
+    engine: Any,
+    route_name: Any,
+    source_2d: np.ndarray[Any, np.dtype[np.float32]],
+    source_sr: int,
+    target_sr: int,
+    dst: np.memmap[Any, np.dtype[np.float32]],
+    stereo_mode: str | None,
+    speaker_id: str | None,
+    allow_research_restore: bool,
+    on_progress: ProgressCallback | None = None,
+) -> str | None:
+    """Stream-render a Smart Safe route into a planar target_sr memmap with overlap-add."""
+    from hawavoclean.audio.multitrack import decode_mid_side, denoise_side_channel, encode_mid_side
+    from hawavoclean.audio.resample import resample_audio
+    from hawavoclean.runtime import evict_memmap_pages
+
+    channels, src_total = int(source_2d.shape[0]), int(source_2d.shape[1])
+    dst_total = int(dst.shape[1])
+    chunk_len = max(int(round(_SMART_SAFE_STREAM_CHUNK_S * target_sr)), 1)
+    overlap = min(int(round(_SMART_SAFE_STREAM_OVERLAP_S * target_sr)), chunk_len // 4)
+    hop = max(chunk_len - overlap, 1)
+    src_pad = max(64, int(round(0.05 * source_sr))) if source_sr != target_sr else 0
+
+    def _slice_at_target_sr(dst_start: int, dst_end: int) -> np.ndarray[Any, np.dtype[np.float32]]:
+        want = dst_end - dst_start
+        if source_sr == target_sr:
+            return np.ascontiguousarray(source_2d[:, dst_start:dst_end], dtype=np.float32)
+        ratio = source_sr / float(target_sr)
+        src_start = int(math.floor(dst_start * ratio))
+        src_end = int(math.ceil(dst_end * ratio))
+        lo = max(0, src_start - src_pad)
+        hi = min(src_total, src_end + src_pad)
+        raw_blk = np.ascontiguousarray(source_2d[:, lo:hi], dtype=np.float32)
+        expected_total_out = max(1, int(round((hi - lo) * target_sr / float(source_sr))))
+        res = resample_audio(raw_blk, source_sr, target_sr, target_samples=expected_total_out)
+        trim_lo = int(round((src_start - lo) * target_sr / float(source_sr)))
+        sliced = res[:, trim_lo : trim_lo + want]
+        if sliced.shape[1] < want:
+            padded = np.zeros((channels, want), dtype=np.float32)
+            padded[:, : sliced.shape[1]] = sliced
+            return padded
+        return np.ascontiguousarray(sliced[:, :want], dtype=np.float32)
+
+    def _render_block(
+        blk_2d: np.ndarray[Any, np.dtype[np.float32]],
+    ) -> tuple[np.ndarray[Any, np.dtype[np.float32]], str | None]:
+        want = int(blk_2d.shape[1])
+        if stereo_mode == "true_stereo_ms" and blk_2d.shape[0] == 2:
+            mid_in, side_in = encode_mid_side(blk_2d[0], blk_2d[1])
+            mid_out, err = engine.render_route_audio(
+                route_name,
+                mid_in,
+                target_sr,
+                speaker_profile_id=speaker_id,
+                allow_research_restore=allow_research_restore,
+            )
+            side_out = denoise_side_channel(side_in, target_sr)
+            n_target = min(len(mid_out), len(side_out))
+            l_out, r_out = decode_mid_side(mid_out[:n_target], side_out[:n_target])
+            out_2d = np.ascontiguousarray(np.vstack((l_out, r_out)), dtype=np.float32)
+        elif stereo_mode == "dual_mono_same" and blk_2d.shape[0] == 2:
+            mono_in = np.ascontiguousarray(0.5 * (blk_2d[0] + blk_2d[1]), dtype=np.float32)
+            mono_out, err = engine.render_route_audio(
+                route_name,
+                mono_in,
+                target_sr,
+                speaker_profile_id=speaker_id,
+                allow_research_restore=allow_research_restore,
+            )
+            out_2d = np.ascontiguousarray(np.vstack((mono_out, mono_out)), dtype=np.float32)
+        else:
+            rendered, err = engine.render_route_audio(
+                route_name,
+                blk_2d,
+                target_sr,
+                speaker_profile_id=speaker_id,
+                allow_research_restore=allow_research_restore,
+            )
+            out_2d = rendered if rendered.ndim == 2 else rendered.reshape(1, -1)
+            out_2d = np.ascontiguousarray(out_2d, dtype=np.float32)
+
+        if out_2d.shape[1] != want:
+            fitted = np.zeros((channels, want), dtype=np.float32)
+            n_copy = min(want, int(out_2d.shape[1]))
+            fitted[:, :n_copy] = out_2d[:, :n_copy]
+            out_2d = fitted
+        return out_2d, err
+
+    covered = 0
+    pos = 0
+    chunk_idx = 0
+    while pos < dst_total:
+        stop = min(pos + chunk_len, dst_total)
+        blk_in = _slice_at_target_sr(pos, stop)
+        blk_out, err = _render_block(blk_in)
+        if err is not None:
+            return err
+
+        fade = max(0, min(covered - pos, stop - pos)) if chunk_idx > 0 else 0
+        if fade > 0:
+            t = np.linspace(0.0, np.pi, fade, endpoint=True, dtype=np.float32)
+            fade_in = (0.5 * (1.0 - np.cos(t))).astype(np.float32)
+            fade_out = (1.0 - fade_in).astype(np.float32)
+            existing = np.asarray(dst[:, pos : pos + fade], dtype=np.float32)
+            dst[:, pos : pos + fade] = existing * fade_out + blk_out[:, :fade] * fade_in
+            if stop - pos > fade:
+                dst[:, pos + fade : stop] = blk_out[:, fade:]
+        else:
+            dst[:, pos:stop] = blk_out
+
+        evict_memmap_pages(dst, pos, stop)
+        if source_sr == target_sr:
+            evict_memmap_pages(source_2d, pos, stop)
+        covered = stop
+        chunk_idx += 1
+        if on_progress is not None:
+            frac = min(1.0, covered / float(max(dst_total, 1)))
+            emit_progress(
+                on_progress,
+                ProgressEvent(
+                    "enhance",
+                    round(0.70 + 0.14 * frac, 3),
+                    f"Rendering full master ({route_name}, {int(frac * 100)}%)",
+                ),
+            )
+        if stop >= dst_total:
+            break
+        pos += hop
+
+    dst.flush()
+    return None
+
+
 # Validate both the user-facing extension and the probed container. This
 # refuses renamed or polyglot media instead of passing an ambiguous source to
 # a decoder chosen by suffix. MP4 intentionally allows a video stream: only
 # the selected audio stream is decoded later.
 SUPPORTED_INPUT_CONTAINERS: dict[str, frozenset[str]] = {
     ".wav": frozenset({"wav", "wavex"}),
+    ".wave": frozenset({"wav", "wavex"}),
     ".aif": frozenset({"aiff"}),
     ".aiff": frozenset({"aiff"}),
     ".aifc": frozenset({"aiff"}),
@@ -400,6 +698,22 @@ SUPPORTED_INPUT_CONTAINERS: dict[str, frozenset[str]] = {
     ".mp3": frozenset({"mp3", "mpeg"}),
     ".m4a": frozenset({"mov", "mp4", "m4a", "3gp", "3g2", "mj2"}),
     ".mp4": frozenset({"mov", "mp4", "m4a", "3gp", "3g2", "mj2"}),
+    ".mov": frozenset({"mov", "mp4", "m4a", "3gp", "3g2", "mj2"}),
+    ".m4b": frozenset({"mov", "mp4", "m4a", "3gp", "3g2", "mj2"}),
+    ".m4v": frozenset({"mov", "mp4", "m4a", "3gp", "3g2", "mj2"}),
+    ".3gp": frozenset({"mov", "mp4", "m4a", "3gp", "3g2", "mj2"}),
+    ".aac": frozenset({"aac"}),
+    ".ogg": frozenset({"ogg"}),
+    ".oga": frozenset({"ogg"}),
+    ".opus": frozenset({"ogg"}),
+    ".webm": frozenset({"matroska", "webm"}),
+    ".mkv": frozenset({"matroska", "webm"}),
+    ".mka": frozenset({"matroska", "webm"}),
+    ".mxf": frozenset({"mxf"}),
+    ".wma": frozenset({"asf"}),
+    ".caf": frozenset({"caf"}),
+    ".ac3": frozenset({"ac3"}),
+    ".ts": frozenset({"mpegts"}),
 }
 
 FINAL_DECISION_BY_VERDICT: dict[GuardVerdict, str] = {
@@ -669,9 +983,14 @@ def run_pipeline(
     )
     workspace: JobWorkspace | None = None
     try:
+        ingest_max_sample_rate = (
+            max(config.input.max_sample_rate, MAX_INGEST_SAMPLE_RATE)
+            if config.input.max_sample_rate >= 48_000
+            else config.input.max_sample_rate
+        )
         media = probe_audio(
             pinned.path,
-            max_sample_rate=config.input.max_sample_rate,
+            max_sample_rate=ingest_max_sample_rate,
             max_file_size_bytes=MAX_INPUT_FILE_BYTES,
             max_duration_s=MAX_INPUT_DURATION_S,
             max_channels=MAX_INPUT_CHANNELS,
@@ -709,7 +1028,14 @@ def run_pipeline(
         workspace.journal.append(
             JournalEvent.JOB_STARTED, {"input": str(in_path), "job_id": workspace.job_id}
         )
-        workspace.check_disk_space(media.samples * media.channels * 12, destination=out_path.parent)
+        effective_working_samples = (
+            int(math.ceil(media.duration_s * config.input.max_sample_rate))
+            if media.sample_rate > config.input.max_sample_rate
+            else media.samples
+        )
+        workspace.check_disk_space(
+            effective_working_samples * media.channels * 12, destination=out_path.parent
+        )
         workspace.journal.append(JournalEvent.PREFLIGHT_PASSED)
         emit_progress(
             on_progress,
@@ -883,25 +1209,39 @@ def _run_after_preflight(
     # therefore uses the streamed decoder's independent sample ceiling. The
     # exact decoded length below chooses whether the remaining stages also
     # need their disk-backed implementations.
-    disk_backed_decode = mode == "natural"
+    disk_backed_decode = mode in ("natural", "smart_safe")
     streaming_natural = False
     disk_mappings: list[np.ndarray[Any, np.dtype[np.float32]]] = []
     workspace.pipeline_disk_mappings = disk_mappings
+    decode_target_sr: int | None = (
+        config.input.max_sample_rate if media.sample_rate > config.input.max_sample_rate else None
+    )
+    if decode_target_sr is not None:
+        logger.info(
+            f"Downsampling hi-res input {media.sample_rate} Hz -> {decode_target_sr} Hz during decode"
+        )
 
     # 4. Decode and classify channels
+    decode_kwargs: dict[str, Any] = {"timeout_s": config.runtime.worker_timeout_s}
+    if decode_target_sr is not None:
+        decode_kwargs["target_sample_rate"] = decode_target_sr
     if disk_backed_decode:
         audio_buf = decode_audio_to_memmap(
             media,
             workspace.root / "decoded-planar.f32",
-            timeout_s=config.runtime.worker_timeout_s,
+            **decode_kwargs,
         )
         disk_mappings.append(audio_buf.data)
     else:
-        audio_buf = decode_audio(media, timeout_s=config.runtime.worker_timeout_s)
-    if media.samples != audio_buf.samples:
+        audio_buf = decode_audio(media, **decode_kwargs)
+    if decode_target_sr is None and media.samples != audio_buf.samples:
         # Sync with the exact decoded stream length if the container estimate differed
         media = replace(media, duration_s=audio_buf.duration_s, samples=audio_buf.samples)
+    decoded_bytes = audio_buf.samples * audio_buf.channels * np.dtype(np.float32).itemsize
     if mode == "smart_safe":
+        streaming_smart_safe = (
+            disk_backed_decode and decoded_bytes >= NATURAL_STREAMING_THRESHOLD_BYTES
+        )
         return _run_smart_safe(
             audio_buf=audio_buf,
             workspace=workspace,
@@ -926,9 +1266,10 @@ def _run_after_preflight(
             stereo_mode=stereo_mode,
             hpf_enabled=hpf_enabled,
             hpf_cutoff_hz=hpf_cutoff_hz,
+            streaming=streaming_smart_safe,
+            disk_mappings=disk_mappings,
         )
 
-    decoded_bytes = audio_buf.samples * audio_buf.channels * np.dtype(np.float32).itemsize
     streaming_natural = disk_backed_decode and decoded_bytes >= NATURAL_STREAMING_THRESHOLD_BYTES
     if streaming_natural:
         # Decoded PCM already occupies one file-length stage. One additional
@@ -1010,7 +1351,23 @@ def _run_after_preflight(
     ms_side_channel: np.ndarray[Any, np.dtype[np.float32]] | None = None
     ms_mid_stage: np.memmap[Any, np.dtype[np.float32]] | None = None
     ms_side_stage: np.memmap[Any, np.dtype[np.float32]] | None = None
-    if stereo_mode == "true_stereo_ms" and working_buf.channels == 2:
+    use_true_stereo_ms = stereo_mode == "true_stereo_ms" and working_buf.channels == 2
+    classified_channel_mode: ChannelMode | None = None
+    if not use_true_stereo_ms and stereo_mode == "auto" and working_buf.channels == 2:
+        try:
+            classified_channel_mode = (
+                classify_channels_bounded(working_buf, declared_mode="auto")
+                if streaming_natural
+                else classify_channels(working_buf, declared_mode="auto")
+            )
+        except AmbiguousStereoError:
+            use_true_stereo_ms = True
+            logger.info(
+                "Auto stereo mode detected correlated stereo; switching to phase-coherent "
+                "true_stereo_ms Mid/Side processing"
+            )
+
+    if use_true_stereo_ms:
         from hawavoclean.audio.multitrack import encode_mid_side
 
         if streaming_natural:
@@ -1058,9 +1415,13 @@ def _run_after_preflight(
             else config.input.channel_mode
         )
         channel_mode = (
-            classify_channels_bounded(working_buf, declared_mode=effective_channel_mode)
-            if streaming_natural
-            else classify_channels(working_buf, declared_mode=effective_channel_mode)
+            classified_channel_mode
+            if classified_channel_mode is not None
+            else (
+                classify_channels_bounded(working_buf, declared_mode=effective_channel_mode)
+                if streaming_natural
+                else classify_channels(working_buf, declared_mode=effective_channel_mode)
+            )
         )
         working_buf.channel_mode = channel_mode
         audio_buf.channel_mode = channel_mode
@@ -1643,7 +2004,7 @@ def _run_after_preflight(
     assembled_data: np.ndarray[Any, np.dtype[np.float32]]
     if streaming_natural:
         assembled_data = _create_audio_memmap(
-            workspace.root / "assembled-natural.f32", media.channels, media.samples
+            workspace.root / "assembled-natural.f32", audio_buf.channels, audio_buf.samples
         )
         disk_mappings.append(assembled_data)
         for ch_idx in range(processing_channel_count):
@@ -1654,14 +2015,14 @@ def _run_after_preflight(
                 assembled_data[ch_idx],
                 units=[pair[0] for pair in ch_pairs],
                 unit_waveforms=[pair[1] for pair in ch_pairs],
-                total_samples=media.samples,
+                total_samples=audio_buf.samples,
                 sample_rate=audio_buf.sample_rate,
             )
         if ms_side_channel is not None:
             from hawavoclean.audio.multitrack import decode_mid_side, denoise_side_channel
 
             side_out_stage = _create_audio_memmap(
-                workspace.root / "ms-side-out.f32", 1, media.samples
+                workspace.root / "ms-side-out.f32", 1, audio_buf.samples
             )
             disk_mappings.append(side_out_stage)
             side_unit_waves: list[np.ndarray[Any, np.dtype[np.float32]]] = []
@@ -1685,12 +2046,12 @@ def _run_after_preflight(
                 side_out_stage[0],
                 units=ch0_units,
                 unit_waveforms=side_unit_waves,
-                total_samples=media.samples,
+                total_samples=audio_buf.samples,
                 sample_rate=audio_buf.sample_rate,
             )
             side_unit_waves.clear()
-            for start in range(0, media.samples, _STREAM_STAGE_CHUNK_SAMPLES):
-                end = min(media.samples, start + _STREAM_STAGE_CHUNK_SAMPLES)
+            for start in range(0, audio_buf.samples, _STREAM_STAGE_CHUNK_SAMPLES):
+                end = min(audio_buf.samples, start + _STREAM_STAGE_CHUNK_SAMPLES)
                 left_blk, right_blk = decode_mid_side(
                     assembled_data[0, start:end], side_out_stage[0, start:end]
                 )
@@ -1701,8 +2062,8 @@ def _run_after_preflight(
                 _release_audio_memmap(ms_side_stage, disk_mappings)
                 ms_side_stage = None
         elif duplicate_to_stereo:
-            for start in range(0, media.samples, _STREAM_STAGE_CHUNK_SAMPLES):
-                end = min(media.samples, start + _STREAM_STAGE_CHUNK_SAMPLES)
+            for start in range(0, audio_buf.samples, _STREAM_STAGE_CHUNK_SAMPLES):
+                end = min(audio_buf.samples, start + _STREAM_STAGE_CHUNK_SAMPLES)
                 assembled_data[1, start:end] = assembled_data[0, start:end]
         assembled_data.flush()
     else:
@@ -1714,7 +2075,7 @@ def _run_after_preflight(
             ch_timeline = assemble_channel_timeline(
                 units=[p[0] for p in ch_pairs],
                 unit_waveforms=[p[1] for p in ch_pairs],
-                total_samples=media.samples,
+                total_samples=audio_buf.samples,
                 sample_rate=audio_buf.sample_rate,
             )
             assembled_channels.append(ch_timeline)
@@ -1742,7 +2103,7 @@ def _run_after_preflight(
             side_timeline = assemble_channel_timeline(
                 units=ch0_units,
                 unit_waveforms=side_unit_waves,
-                total_samples=media.samples,
+                total_samples=audio_buf.samples,
                 sample_rate=audio_buf.sample_rate,
             )
             left_out, right_out = decode_mid_side(assembled_channels[0], side_timeline)
@@ -1758,9 +2119,9 @@ def _run_after_preflight(
 
     validate_assembled_timeline(
         assembled_buffer=assembled_buffer,
-        expected_channels=media.channels,
-        expected_samples=media.samples,
-        expected_sample_rate=media.sample_rate,
+        expected_channels=audio_buf.channels,
+        expected_samples=audio_buf.samples,
+        expected_sample_rate=audio_buf.sample_rate,
         units=all_units,
     )
     workspace.journal.append(JournalEvent.ASSEMBLY_COMPLETE)
@@ -2355,9 +2716,15 @@ def _run_smart_safe(
     stereo_mode: str | None = None,
     hpf_enabled: bool | None = None,
     hpf_cutoff_hz: float | None = None,
+    *,
+    streaming: bool = False,
+    disk_mappings: list[np.ndarray[Any, np.dtype[np.float32]]] | None = None,
 ) -> HawaVoCleanReport:
+    from dataclasses import asdict
+
     from hawavoclean.audio.encode import encode_audio
     from hawavoclean.audio.multitrack import decode_mid_side, denoise_side_channel, encode_mid_side
+    from hawavoclean.audio.resample import resample_audio
     from hawavoclean.audio.types import AudioBuffer, ChannelMode
     from hawavoclean.finishing.deess import apply_split_band_deesser
     from hawavoclean.finishing.detect import (
@@ -2381,25 +2748,560 @@ def _run_smart_safe(
     from hawavoclean.hashing import hash_file
     from hawavoclean.report.summary import generate_human_summary
     from hawavoclean.report.writer import serialize_json_report
+    from hawavoclean.runtime import evict_memmap_pages
     from hawavoclean.smart_safe.analyzer import analyze_audio_stream
     from hawavoclean.smart_safe.preview import (
         SmartSafePreviewEngine,
         abstain_to_least_intervention,
+        extract_preview_slice_streaming,
+        select_representative_window_bounds_streaming,
         verify_post_master_invariants,
     )
 
+    mappings: list[np.ndarray[Any, np.dtype[np.float32]]] = (
+        disk_mappings if disk_mappings is not None else []
+    )
+    orig_sr = int(audio_buf.sample_rate)
+    repair_flags = pro_repair or {}
+    want_pre_declip = bool(repair_flags.get("declip"))
+    want_pre_hpf = hpf_enabled is not False and (hpf_cutoff_hz is not None or hpf_enabled is True)
+
+    # Resolve effective stereo mode on 2-channel recordings (auto switches correlated stereo to M/S).
+    effective_stereo_mode = stereo_mode
+    if stereo_mode == "auto" and audio_buf.channels == 2:
+        try:
+            cls_mode = (
+                classify_channels_bounded(audio_buf, declared_mode="auto")
+                if streaming
+                else classify_channels(audio_buf, declared_mode="auto")
+            )
+            if cls_mode == ChannelMode.DUAL_MONO_SAME:
+                effective_stereo_mode = "dual_mono_same"
+            elif cls_mode == ChannelMode.SPLIT_SPEAKERS:
+                effective_stereo_mode = "split_speakers"
+        except AmbiguousStereoError:
+            effective_stereo_mode = "true_stereo_ms"
+            logger.info(
+                "Smart Safe auto stereo detected correlated stereo; using phase-coherent "
+                "true_stereo_ms Mid/Side processing"
+            )
+
+    if streaming:
+        emit_progress(
+            on_progress, ProgressEvent("decode", 0.15, "Analyzing acoustic environment (streaming)")
+        )
+        decoded_bytes = audio_buf.samples * audio_buf.channels * np.dtype(np.float32).itemsize
+        workspace.check_disk_space(decoded_bytes * 2)
+        workspace.check_disk_space(decoded_bytes, destination=out_path.parent)
+
+        orig_2d: np.ndarray[Any, np.dtype[np.float32]] = (
+            audio_buf.data if audio_buf.data.ndim == 2 else audio_buf.data.reshape(1, -1)
+        )
+        source_loudness = measure_loudness_and_peaks_streaming(orig_2d, orig_sr)
+
+        work_native: np.ndarray[Any, np.dtype[np.float32]] = orig_2d
+        if want_pre_declip:
+            declip_stage = _create_audio_memmap(
+                workspace.root / "smart-pre-declip.f32",
+                int(work_native.shape[0]),
+                int(work_native.shape[1]),
+            )
+            mappings.append(declip_stage)
+            _apply_declip_streaming(work_native, orig_sr, declip_stage)
+            work_native = declip_stage
+
+        if want_pre_hpf:
+            eff_hpf_hz = float(hpf_cutoff_hz) if hpf_cutoff_hz is not None else 80.0
+            hpf_stage = _create_audio_memmap(
+                workspace.root / "smart-pre-hpf.f32",
+                int(work_native.shape[0]),
+                int(work_native.shape[1]),
+            )
+            mappings.append(hpf_stage)
+            _apply_hpf_streaming(work_native, orig_sr, eff_hpf_hz, hpf_stage)
+            if work_native is not orig_2d and isinstance(work_native, np.memmap):
+                _release_audio_memmap(work_native, mappings)
+            work_native = hpf_stage
+
+        sr = 48000
+        analysis_mode = audio_buf.channel_mode if work_native.shape[0] == 2 else ChannelMode.MONO
+
+        def _iter_analysis_chunks_48k() -> Any:
+            total_native = int(work_native.shape[1])
+            for start in range(0, total_native, _STREAM_STAGE_CHUNK_SAMPLES):
+                end = min(total_native, start + _STREAM_STAGE_CHUNK_SAMPLES)
+                blk = np.ascontiguousarray(work_native[:, start:end], dtype=np.float32)
+                if orig_sr != sr:
+                    blk = resample_audio(blk, orig_sr, sr)
+                evict_memmap_pages(work_native, start, end)
+                yield AudioBuffer(data=blk, sample_rate=sr, channel_mode=analysis_mode)
+
+        acoustic_rep = analyze_audio_stream(_iter_analysis_chunks_48k())
+        evidence = acoustic_rep.decision_evidence(reconstruction_consent=allow_research_restore)
+
+        emit_progress(
+            on_progress,
+            ProgressEvent("segment", 0.30, "Generating candidate previews inside engine"),
+        )
+        engine = SmartSafePreviewEngine(
+            sample_rate=sr,
+            allow_research_restore=allow_research_restore,
+            include_studio_pro=True,
+        )
+        speaker_profile = None
+        if speaker_id is not None:
+            try:
+                speaker_profile = load_speaker_profile(speaker_id, profiles_root=profiles_dir)
+            except Exception:
+                speaker_profile = None
+
+        ref_preview = extract_preview_slice_streaming(
+            work_native,
+            orig_sr,
+            max_duration_s=engine.max_preview_seconds,
+            target_sample_rate=sr,
+        )
+        emit_progress(
+            on_progress,
+            ProgressEvent("guard", 0.50, "Evaluating hard guards and selecting route"),
+        )
+        decision, previews = engine.decide(
+            ref_preview,
+            sr,
+            acoustic_evidence=evidence,
+            restore_policy="auto" if allow_research_restore else "disabled",
+            speaker_profile=speaker_profile,
+            speaker_profile_id=speaker_id,
+            ranker=None,
+            require_qualified_ranker=False,
+        )
+        selected_route = decision.selected_route
+
+        def _render_streaming_route(
+            route_name: Any, stage_filename: str
+        ) -> tuple[np.ndarray[Any, np.dtype[np.float32]], int, str | None]:
+            if route_name == "preserve":
+                return work_native, orig_sr, None
+            dst_samples = (
+                int(work_native.shape[1])
+                if orig_sr == sr
+                else max(1, int(round(int(work_native.shape[1]) * sr / float(orig_sr))))
+            )
+            stage = _create_audio_memmap(
+                workspace.root / stage_filename,
+                int(work_native.shape[0]),
+                dst_samples,
+            )
+            mappings.append(stage)
+            err = _render_smart_safe_streaming(
+                engine=engine,
+                route_name=route_name,
+                source_2d=work_native,
+                source_sr=orig_sr,
+                target_sr=sr,
+                dst=stage,
+                stereo_mode=effective_stereo_mode,
+                speaker_id=speaker_id,
+                allow_research_restore=allow_research_restore,
+                on_progress=on_progress,
+            )
+            return stage, sr, err
+
+        emit_progress(
+            on_progress,
+            ProgressEvent("enhance", 0.70, f"Rendering full master ({selected_route})"),
+        )
+        master_audio, out_sr, stream_render_err = _render_streaming_route(
+            selected_route, "smart-master.f32"
+        )
+
+        # 5. Streaming Post-Master Invariant Verification (full-file safety scan + matched windows)
+        emit_progress(on_progress, ProgressEvent("guard", 0.85, "Verifying post-master invariants"))
+        scan_ok, scan_reason = _scan_audio_safety_streaming(master_audio)
+        if not scan_ok:
+            passed, post_master_reason = False, scan_reason
+        elif selected_route == "preserve":
+            passed, post_master_reason = True, "all post-master invariants verified"
+        else:
+            win_bounds, _ = select_representative_window_bounds_streaming(
+                work_native, orig_sr, max_duration_s=12.0
+            )
+            ref_segs: list[np.ndarray[Any, np.dtype[np.float32]]] = []
+            cand_segs: list[np.ndarray[Any, np.dtype[np.float32]]] = []
+            cand_total = int(master_audio.shape[1])
+            for w_start, w_end in win_bounds:
+                r_raw = np.mean(work_native[:, w_start:w_end], axis=0).astype(np.float32)
+                if orig_sr != out_sr and r_raw.size > 0:
+                    r_seg = resample_audio(r_raw, orig_sr, out_sr)
+                else:
+                    r_seg = np.ascontiguousarray(r_raw, dtype=np.float32)
+                c_start = int(round(w_start * out_sr / float(orig_sr)))
+                c_end = min(cand_total, c_start + len(r_seg))
+                c_seg = np.mean(master_audio[:, c_start:c_end], axis=0).astype(np.float32)
+                n_pair = min(len(r_seg), len(c_seg))
+                if n_pair > 0:
+                    ref_segs.append(r_seg[:n_pair])
+                    cand_segs.append(c_seg[:n_pair])
+            ref_for_verify = (
+                np.concatenate(ref_segs).astype(np.float32, copy=False)
+                if ref_segs
+                else np.zeros(0, dtype=np.float32)
+            )
+            check_mono = (
+                np.concatenate(cand_segs).astype(np.float32, copy=False)
+                if cand_segs
+                else np.zeros(0, dtype=np.float32)
+            )
+            stream_verify_kwargs: dict[str, Any] = {}
+            if speaker_profile is not None:
+                stream_verify_kwargs["speaker_profile"] = speaker_profile
+            passed, post_master_reason = verify_post_master_invariants(
+                check_mono,
+                ref_for_verify,
+                selected_route,
+                out_sr,
+                **stream_verify_kwargs,
+            )
+        post_master_abstained = (not passed) or (stream_render_err is not None)
+
+        if post_master_abstained:
+            if master_audio is not work_native and isinstance(master_audio, np.memmap):
+                _release_audio_memmap(master_audio, mappings)
+            selected_route = abstain_to_least_intervention(previews, failed_route=selected_route)
+            master_audio, out_sr, _ = _render_streaming_route(
+                selected_route, "smart-master-fallback.f32"
+            )
+
+        def _swap_streaming_stage(
+            current: np.ndarray[Any, np.dtype[np.float32]],
+            replacement: np.memmap[Any, np.dtype[np.float32]],
+        ) -> np.ndarray[Any, np.dtype[np.float32]]:
+            if (
+                current is not orig_2d
+                and current is not work_native
+                and isinstance(current, np.memmap)
+            ):
+                _release_audio_memmap(current, mappings)
+            return replacement
+
+        # 5.5 Opt-in post-enhancement streaming pro_repair & finishing
+        want_post_surgical = bool(
+            repair_flags.get("deplosive")
+            or repair_flags.get("declick")
+            or repair_flags.get("mouthDeclick")
+            or repair_flags.get("mouth_declick")
+        )
+        if want_post_surgical:
+            repaired_stage = _create_audio_memmap(
+                workspace.root / "smart-repaired.f32",
+                int(master_audio.shape[0]),
+                int(master_audio.shape[1]),
+            )
+            mappings.append(repaired_stage)
+            _apply_pro_repair_streaming(
+                master_audio,
+                out_sr,
+                ProRepairOptions(
+                    declip=False,
+                    deplosive=bool(repair_flags.get("deplosive", False)),
+                    declick=bool(
+                        repair_flags.get(
+                            "declick",
+                            repair_flags.get(
+                                "mouthDeclick", repair_flags.get("mouth_declick", False)
+                            ),
+                        )
+                    ),
+                    room_tone_floor=False,
+                ),
+                repaired_stage,
+            )
+            master_audio = _swap_streaming_stage(master_audio, repaired_stage)
+
+        if repair_flags.get("tonal_restoration") or repair_flags.get("tonalRestoration"):
+            tonal_stage = _create_audio_memmap(
+                workspace.root / "smart-tonal.f32",
+                int(master_audio.shape[0]),
+                int(master_audio.shape[1]),
+            )
+            mappings.append(tonal_stage)
+            applied_tonal = _apply_tonal_restoration_streaming(
+                master_audio,
+                out_sr,
+                float(config.finishing.max_tonal_gain_db),
+                tonal_stage,
+            )
+            if applied_tonal:
+                master_audio = _swap_streaming_stage(master_audio, tonal_stage)
+            else:
+                _release_audio_memmap(tonal_stage, mappings)
+
+        if repair_flags.get("deess"):
+            deess_stage = _create_audio_memmap(
+                workspace.root / "smart-deess.f32",
+                int(master_audio.shape[0]),
+                int(master_audio.shape[1]),
+            )
+            mappings.append(deess_stage)
+            _apply_deess_streaming(
+                master_audio,
+                out_sr,
+                float(config.finishing.max_deess_gr_db),
+                deess_stage,
+            )
+            master_audio = _swap_streaming_stage(master_audio, deess_stage)
+
+        if repair_flags.get("level_rider") or repair_flags.get("levelRider"):
+            level_stage = _create_audio_memmap(
+                workspace.root / "smart-level.f32",
+                int(master_audio.shape[0]),
+                int(master_audio.shape[1]),
+            )
+            mappings.append(level_stage)
+            _apply_level_rider_streaming(
+                master_audio,
+                out_sr,
+                float(config.finishing.max_compression_gr_db),
+                level_stage,
+            )
+            master_audio = _swap_streaming_stage(master_audio, level_stage)
+
+        if ambience_floor_db is not None:
+            orig_for_floor: np.ndarray[Any, np.dtype[np.float32]] = orig_2d
+            orig_floor_temp: np.memmap[Any, np.dtype[np.float32]] | None = None
+            if orig_sr != out_sr:
+                orig_floor_temp = _create_audio_memmap(
+                    workspace.root / "smart-orig-floor.f32",
+                    int(master_audio.shape[0]),
+                    int(master_audio.shape[1]),
+                )
+                mappings.append(orig_floor_temp)
+                ratio = orig_sr / float(out_sr)
+                dst_len = int(master_audio.shape[1])
+                src_len = int(orig_2d.shape[1])
+                for start in range(0, dst_len, _STREAM_STAGE_CHUNK_SAMPLES):
+                    end = min(dst_len, start + _STREAM_STAGE_CHUNK_SAMPLES)
+                    s_lo = max(0, int(math.floor(start * ratio)))
+                    s_hi = min(src_len, max(s_lo + 1, int(math.ceil(end * ratio))))
+                    blk = resample_audio(
+                        np.ascontiguousarray(orig_2d[:, s_lo:s_hi], dtype=np.float32),
+                        orig_sr,
+                        out_sr,
+                        target_samples=end - start,
+                    )
+                    orig_floor_temp[:, start:end] = blk[:, : end - start]
+                orig_floor_temp.flush()
+                orig_for_floor = orig_floor_temp
+            if orig_for_floor.shape == master_audio.shape:
+                floored_stage = _create_audio_memmap(
+                    workspace.root / "smart-floored.f32",
+                    int(master_audio.shape[0]),
+                    int(master_audio.shape[1]),
+                )
+                mappings.append(floored_stage)
+                _apply_room_tone_floor_streaming(
+                    orig_for_floor,
+                    master_audio,
+                    out_sr,
+                    float(ambience_floor_db),
+                    floored_stage,
+                )
+                master_audio = _swap_streaming_stage(master_audio, floored_stage)
+            if orig_floor_temp is not None:
+                _release_audio_memmap(orig_floor_temp, mappings)
+
+        # 6. Streaming Delivery Preset or Lookahead Limiter
+        has_explicit_dsp = bool(
+            any(repair_flags.values())
+            or ambience_floor_db is not None
+            or (hpf_enabled is not False and (hpf_cutoff_hz is not None or hpf_enabled is True))
+        )
+        channel_mode = audio_buf.channel_mode if master_audio.shape[0] == 2 else ChannelMode.MONO
+        if delivery_preset is not None:
+            pre_delivery_wav = workspace.root / "smart-pre-delivery.wav"
+            delivered_wav = workspace.root / "smart-delivered.wav"
+            encode_audio_streaming(
+                buffer=AudioBuffer(
+                    data=master_audio, sample_rate=out_sr, channel_mode=channel_mode
+                ),
+                output_path=pre_delivery_wav,
+                output_bit_depth="float32",
+                dither=False,
+                seed_context=workspace.job_id,
+            )
+            apply_delivery_loudness_streaming(
+                pre_delivery_wav,
+                delivered_wav,
+                delivery_preset,
+                input_lufs=source_loudness.integrated_lufs,
+            )
+            pre_delivery_wav.unlink(missing_ok=True)
+            delivered_stage = _create_audio_memmap(
+                workspace.root / "smart-delivered.f32",
+                int(master_audio.shape[0]),
+                int(master_audio.shape[1]),
+            )
+            mappings.append(delivered_stage)
+            _stream_wav_into_memmap(delivered_wav, delivered_stage)
+            delivered_wav.unlink(missing_ok=True)
+            master_final: np.ndarray[Any, np.dtype[np.float32]] = delivered_stage
+        elif selected_route == "preserve" and not has_explicit_dsp:
+            master_final = master_audio
+        else:
+            limited_res = apply_lookahead_limiter_to_memmap(
+                waveform=master_audio,
+                sample_rate=out_sr,
+                output_path=workspace.root / "smart-limited.f32",
+                ceiling_dbtp=config.loudness.true_peak_ceiling_dbtp,
+            )
+            mappings.append(limited_res.limited_waveform)
+            master_final = limited_res.limited_waveform
+
+        # 7. Streaming Loudness & Encode (RF64-capable for >4 GiB outputs)
+        tmp_out = workspace.root / "master.wav"
+        out_buf_data = master_final if master_final.ndim == 2 else master_final.reshape(1, -1)
+        out_buffer = AudioBuffer(data=out_buf_data, sample_rate=out_sr, channel_mode=channel_mode)
+        final_loudness = measure_loudness_and_peaks_streaming(out_buf_data, out_sr)
+        encode_audio_streaming(
+            buffer=out_buffer,
+            output_path=tmp_out,
+            output_bit_depth=config.input.output_bit_depth,
+            dither=config.loudness.dither,
+            seed_context=workspace.job_id,
+        )
+
+        decision_summary = {
+            "strategy": "smart_safe",
+            "selected_route": selected_route,
+            "abstained": bool(decision.abstained or post_master_abstained),
+            "post_master_verified": bool(not post_master_abstained),
+            **(
+                {"post_master_failure_reason": stream_render_err or post_master_reason}
+                if post_master_abstained
+                else {}
+            ),
+            "confidence": decision.confidence,
+            "perceptual_backend": engine.perceptual_backend,
+            "decision_sha256": decision.decision_sha256,
+            "acoustic_evidence": asdict(evidence),
+            "candidates": [
+                {
+                    "route": c.route,
+                    "eligible": c.eligible,
+                    "safe": c.safe,
+                    "reasons": list(c.reasons),
+                    "rank_score": c.rank_score,
+                    "confidence": c.prediction_confidence,
+                    "evidence_sha256": c.evidence_sha256,
+                }
+                for c in decision.candidates
+            ],
+        }
+
+        in_stats = MediaStats(
+            path=str(in_path),
+            sha256=media.sha256,
+            samples=media.samples,
+            channels=media.channels,
+            sample_rate=media.sample_rate,
+            duration_s=media.duration_s,
+            integrated_lufs=source_loudness.integrated_lufs,
+            true_peak_dbtp=source_loudness.true_peak_dbtp,
+        )
+        out_sha = hash_file(tmp_out)
+        out_samples = int(out_buf_data.shape[-1])
+        out_stats = MediaStats(
+            path=str(out_path),
+            sha256=out_sha,
+            samples=out_samples,
+            channels=int(out_buf_data.shape[0]),
+            sample_rate=out_sr,
+            duration_s=out_samples / float(out_sr),
+            integrated_lufs=final_loudness.integrated_lufs,
+            true_peak_dbtp=final_loudness.true_peak_dbtp,
+        )
+
+        report = HawaVoCleanReport(
+            schema_version=REPORT_SCHEMA_VERSION,
+            release=current_release_metadata(),
+            build=current_build_metadata(),
+            job_id=workspace.job_id,
+            config_hash=workspace.config_hash,
+            input=in_stats,
+            output=out_stats,
+            core=CoreMetadata(
+                id=config.enhancement.core_id,
+                algorithm="smart_safe_preview_engine",
+                params_hash=decision.decision_sha256,
+                phase_coherent=True,
+                lock_sha256=core_lock_sha256,
+                weight_sha256={
+                    str(k): str(v) for k, v in dict(core_lock.get("weight_sha256", {})).items()
+                }
+                if isinstance(core_lock, dict)
+                else {},
+            ),
+            guard=GuardMetadata(
+                id=active_guard_cfg.guard_id,
+                probe_hash="",
+                calibration_id=str(calib_data["calibration_id"]),
+                calibration_sha256=calibration_sha256,
+            ),
+            environment=EnvironmentMetadata(
+                platform=platform.platform(),
+                os_version=platform.version(),
+                python_version=platform.python_version(),
+                numpy_version=np.__version__,
+                scipy_version=scipy.__version__,
+                soundfile_version=soundfile.__version__,
+                cpu_model=platform.processor(),
+                runtime_versions=runtime_versions(),
+                deterministic_settings=deterministic_settings(config),
+            ),
+            summary=UnitSummary(
+                units_total=1,
+                enhanced=1 if selected_route != "preserve" else 0,
+                reverted=1 if selected_route == "preserve" else 0,
+            ),
+            restoration=decision_summary,
+        )
+
+        json_str = serialize_json_report(report)
+        txt_str = generate_human_summary(report)
+
+        emit_progress(on_progress, ProgressEvent("publish", PROGRESS_PUBLISH, "Publishing master"))
+        dest_audio, dest_json, dest_txt = workspace.publish_atomically(
+            temp_audio_path=tmp_out,
+            destination_audio_path=out_path,
+            json_report_str=json_str,
+            txt_summary_str=txt_str,
+            overwrite=overwrite,
+            clean_only=clean_only,
+        )
+
+        workspace.journal.append(
+            JournalEvent.OUTPUT_PUBLISHED,
+            {"audio": str(dest_audio), "json": str(dest_json), "txt": str(dest_txt)},
+        )
+        workspace.journal.append(JournalEvent.JOB_COMPLETE)
+        _close_audio_memmaps(mappings)
+        workspace.cleanup()
+
+        logger.info(
+            f"Smart Safe streaming pipeline finished successfully! Published master to {dest_audio}"
+        )
+        return report
+
     emit_progress(on_progress, ProgressEvent("decode", 0.15, "Analyzing acoustic environment"))
     orig_raw = np.ascontiguousarray(audio_buf.data, dtype=np.float32)
-    orig_sr = int(audio_buf.sample_rate)
     orig_2d = orig_raw if orig_raw.ndim == 2 else orig_raw.reshape(1, -1)
     source_loudness = measure_loudness_and_peaks(orig_2d, orig_sr)
 
     # Pre-enhancement de-clip and explicit HPF on native-rate working copy (no-op if unrequested)
-    repair_flags = pro_repair or {}
     work_native = orig_2d.copy()
-    if repair_flags.get("declip"):
+    if want_pre_declip:
         work_native, _ = apply_declip(work_native, orig_sr)
-    if hpf_enabled is not False and (hpf_cutoff_hz is not None or hpf_enabled is True):
+    if want_pre_hpf:
         eff_hpf_hz = float(hpf_cutoff_hz) if hpf_cutoff_hz is not None else 80.0
         work_native = np.ascontiguousarray(
             np.vstack(
@@ -2475,7 +3377,7 @@ def _run_smart_safe(
     ) -> tuple[np.ndarray[Any, np.dtype[np.float32]], str | None]:
         if route_name == "preserve":
             return source_2d.copy(), None
-        if stereo_mode == "true_stereo_ms" and source_2d.shape[0] == 2:
+        if effective_stereo_mode == "true_stereo_ms" and source_2d.shape[0] == 2:
             mid_in, side_in = encode_mid_side(source_2d[0], source_2d[1])
             mid_out, err = engine.render_route_audio(
                 route_name,
@@ -2488,7 +3390,7 @@ def _run_smart_safe(
             n_target = min(len(mid_out), len(side_out))
             l_out, r_out = decode_mid_side(mid_out[:n_target], side_out[:n_target])
             return np.ascontiguousarray(np.vstack((l_out, r_out)), dtype=np.float32), err
-        if stereo_mode == "dual_mono_same" and source_2d.shape[0] == 2:
+        if effective_stereo_mode == "dual_mono_same" and source_2d.shape[0] == 2:
             mono_in = np.ascontiguousarray(0.5 * (source_2d[0] + source_2d[1]), dtype=np.float32)
             mono_out, err = engine.render_route_audio(
                 route_name,
@@ -2788,6 +3690,7 @@ def _run_smart_safe(
         {"audio": str(dest_audio), "json": str(dest_json), "txt": str(dest_txt)},
     )
     workspace.journal.append(JournalEvent.JOB_COMPLETE)
+    _close_audio_memmaps(mappings)
     workspace.cleanup()
 
     logger.info(f"Smart Safe pipeline finished successfully! Published master to {dest_audio}")

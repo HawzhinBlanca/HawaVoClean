@@ -92,16 +92,20 @@ test('IPC surface is fixed, unique, and contains no generic transport', () => {
 test('packaged media chooser advertises only the production decode contract', () => {
   assert.deepEqual([...AUDIO_EXTENSIONS], [
     'wav', 'wave', 'aif', 'aiff', 'aifc', 'flac', 'mp3', 'm4a', 'mp4',
-    'mov', 'aac', 'ogg', 'opus', 'webm', 'mxf',
+    'mov', 'mkv', 'mka', 'aac', 'ogg', 'oga', 'opus', 'webm', 'mxf',
+    'wma', 'caf', 'ac3', 'm4b', 'm4v', '3gp', 'ts',
   ]);
   assert.equal(requireSupportedMediaPath('/tmp/take.MP4', 'source'), '/tmp/take.MP4');
-  for (const extension of ['mov', 'aac', 'ogg', 'opus', 'webm', 'mxf']) {
+  for (const extension of [
+    'mov', 'mkv', 'mka', 'aac', 'ogg', 'oga', 'opus', 'webm', 'mxf',
+    'wma', 'caf', 'ac3', 'm4b', 'm4v', '3gp', 'ts',
+  ]) {
     assert.equal(
       requireSupportedMediaPath(`/tmp/take.${extension}`, 'source'),
       `/tmp/take.${extension}`,
     );
   }
-  for (const extension of ['caf', 'mkv', 'txt', 'exe', 'sh', 'html']) {
+  for (const extension of ['avi', 'w64', 'txt', 'exe', 'sh', 'html']) {
     assert.throws(
       () => requireSupportedMediaPath(`/tmp/take.${extension}`, 'source'),
       /supported audio or video extension/,

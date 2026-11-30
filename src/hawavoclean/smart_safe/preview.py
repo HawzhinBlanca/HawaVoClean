@@ -36,6 +36,7 @@ from hawavoclean.restoration.neural_bwe import NeuralBWERestorer, probe_neural_b
 from hawavoclean.restoration.profiles import SpeakerProfile
 from hawavoclean.restoration.protected_band import verify_protected_band_invariance
 from hawavoclean.restoration.speaker_embed import SpeakerEmbeddingExtractor
+from hawavoclean.runtime import evict_memmap_pages
 from hawavoclean.smart_safe.decision import (
     ALL_ROUTES,
     DEFAULT_POLICY,
@@ -283,6 +284,174 @@ def extract_preview_slice(
     spliced = _crossfade_concat(segments, fade)
     if len(spliced) > max_samples:
         spliced = spliced[:max_samples]
+    return np.ascontiguousarray(spliced, dtype=np.float32)
+
+
+_PREVIEW_SCAN_CHUNK_SAMPLES = 512 * 1024
+
+
+def select_representative_window_bounds_streaming(
+    data: np.ndarray,
+    sample_rate: int,
+    *,
+    max_duration_s: float = 10.0,
+) -> tuple[list[tuple[int, int]], int]:
+    """Select up to 3 speech-active window sample ranges in O(1) RAM over a memmap/array.
+
+    Returns ``(windows, fade_samples)`` in ``sample_rate`` sample coordinates.
+    """
+    n_samples = int(data.shape[-1])
+    max_samples = int(round(max_duration_s * sample_rate))
+    if n_samples <= max_samples or max_samples <= 0:
+        return [(0, min(n_samples, max(0, max_samples)))], 0
+
+    frame_len = max(16, int(sample_rate * 0.020))
+    frame_hop = frame_len
+    n_frames = (n_samples - frame_len) // frame_hop + 1
+    if n_frames < 4:
+        return [(0, max_samples)], 0
+
+    frame_rms = np.empty(n_frames, dtype=np.float32)
+    frames_per_chunk = max(1, _PREVIEW_SCAN_CHUNK_SAMPLES // frame_len)
+    chunk_samples = frames_per_chunk * frame_len
+    sum_sq = 0.0
+    frame_offset = 0
+    is_2d = data.ndim == 2
+    axis_ch = 0 if (is_2d and data.shape[0] <= 2) else 1
+
+    for start in range(0, n_frames * frame_len, chunk_samples):
+        stop = min(n_frames * frame_len, start + chunk_samples)
+        blk = (
+            data[:, start:stop]
+            if (is_2d and axis_ch == 0)
+            else (data[start:stop, :] if is_2d else data[start:stop])
+        )
+        mono_blk = (
+            np.mean(blk, axis=axis_ch, dtype=np.float64)
+            if is_2d
+            else np.asarray(blk, dtype=np.float64)
+        )
+        sum_sq += float(np.dot(mono_blk, mono_blk))
+        n_blk_frames = len(mono_blk) // frame_len
+        reshaped = mono_blk[: n_blk_frames * frame_len].reshape((n_blk_frames, frame_len))
+        frame_rms[frame_offset : frame_offset + n_blk_frames] = np.sqrt(
+            np.mean(reshaped * reshaped, axis=1) + 1e-12
+        ).astype(np.float32)
+        frame_offset += n_blk_frames
+        evict_memmap_pages(data, start, stop)
+
+    overall_rms = float(np.sqrt(sum_sq / max(1, n_frames * frame_len)))
+    if overall_rms < 1e-4:
+        return [(0, max_samples)], 0
+
+    mean_rms = float(np.mean(frame_rms))
+    if mean_rms < 1e-4 or float(np.std(frame_rms)) < 1e-4 * mean_rms:
+        return [(0, max_samples)], 0
+
+    if max_samples < int(1.5 * sample_rate):
+        win_frames = max(1, max_samples // frame_hop)
+        step_frames = max(1, win_frames // 4)
+        best_start = 0
+        best_score = -1.0
+        for f_start in range(0, max(1, n_frames - win_frames + 1), step_frames):
+            f_end = min(n_frames, f_start + win_frames)
+            score = float(np.percentile(frame_rms[f_start:f_end], 85))
+            if score > best_score:
+                best_score = score
+                best_start = min(n_samples - max_samples, f_start * frame_hop)
+        return [(best_start, best_start + max_samples)], 0
+
+    fade = min(int(0.020 * sample_rate), max_samples // 20)
+    if n_samples >= max_samples + 2 * fade:
+        win_len = (max_samples + 2 * fade) // 3
+    else:
+        fade = 0
+        win_len = max_samples // 3
+
+    win_frames = max(1, win_len // frame_hop)
+    step_frames = max(1, win_frames // 4)
+    candidates: list[tuple[int, float, float]] = []
+    for f_start in range(0, max(1, n_frames - win_frames + 1), step_frames):
+        f_end = min(n_frames, f_start + win_frames)
+        s_start = min(n_samples - win_len, f_start * frame_hop)
+        seg_rms = frame_rms[f_start:f_end]
+        speech_e = float(np.percentile(seg_rms, 85))
+        floor_e = float(np.percentile(seg_rms, 15))
+        contrast = floor_e / (speech_e + 1e-6)
+        candidates.append((s_start, speech_e, contrast))
+
+    max_speech = max(c[1] for c in candidates)
+    if max_speech < 1e-4:
+        return [(0, max_samples)], 0
+
+    active_threshold = max(1e-4, 0.25 * max_speech)
+    active = [c for c in candidates if c[1] >= active_threshold]
+    if not active:
+        return [(0, max_samples)], 0
+
+    chosen: list[int] = []
+
+    def _non_overlapping(pool: list[tuple[int, float, float]]) -> list[tuple[int, float, float]]:
+        return [c for c in pool if all(abs(c[0] - prev) >= win_len for prev in chosen)]
+
+    chosen.append(max(active, key=lambda c: c[1])[0])
+    rem_mid = _non_overlapping(active)
+    if rem_mid:
+        midpoint = (n_samples - win_len) / 2.0
+        chosen.append(min(rem_mid, key=lambda c: abs(c[0] - midpoint))[0])
+    rem_contrast = _non_overlapping(active)
+    if rem_contrast:
+        chosen.append(max(rem_contrast, key=lambda c: c[2])[0])
+
+    chosen.sort()
+    if len(chosen) == 1:
+        center = chosen[0] + win_len // 2
+        start = max(0, min(n_samples - max_samples, center - max_samples // 2))
+        return [(start, start + max_samples)], 0
+
+    windows = [(s, min(n_samples, s + win_len)) for s in chosen]
+    return windows, fade
+
+
+def extract_preview_slice_streaming(
+    data: np.ndarray,
+    sample_rate: int,
+    *,
+    max_duration_s: float = 10.0,
+    target_sample_rate: int = 48000,
+) -> np.ndarray:
+    """Extract a representative bounded 48 kHz mono preview from a memmap in O(1) RAM."""
+    windows, fade_src = select_representative_window_bounds_streaming(
+        data,
+        sample_rate,
+        max_duration_s=max_duration_s,
+    )
+    max_target_samples = int(round(max_duration_s * target_sample_rate))
+    is_2d = data.ndim == 2
+    axis_ch = 0 if (is_2d and data.shape[0] <= 2) else 1
+    segments: list[np.ndarray] = []
+    for start, end in windows:
+        raw = (
+            data[:, start:end]
+            if (is_2d and axis_ch == 0)
+            else (data[start:end, :] if is_2d else data[start:end])
+        )
+        seg = (
+            np.mean(raw, axis=axis_ch).astype(np.float32)
+            if is_2d
+            else np.asarray(raw, dtype=np.float32)
+        )
+        if sample_rate != target_sample_rate and seg.size > 0:
+            seg = resample_audio(seg, sample_rate, target_sample_rate)
+        segments.append(np.ascontiguousarray(seg, dtype=np.float32))
+    if not segments:
+        return np.zeros(0, dtype=np.float32)
+    if len(segments) == 1:
+        return np.ascontiguousarray(segments[0][:max_target_samples], dtype=np.float32)
+    fade_target = int(round(fade_src * (target_sample_rate / float(sample_rate))))
+    spliced = _crossfade_concat(segments, fade_target)
+    if len(spliced) > max_target_samples:
+        spliced = spliced[:max_target_samples]
     return np.ascontiguousarray(spliced, dtype=np.float32)
 
 

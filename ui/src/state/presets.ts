@@ -9,7 +9,16 @@ export type DeliveryPresetId =
   | 'podcast'
   | 'streaming';
 
-export type ExportFormatId = 'wav24' | 'wav32f' | 'flac' | 'aac' | 'video_mux';
+export type ExportFormatId =
+  | 'wav24'
+  | 'wav32f'
+  | 'aiff'
+  | 'flac'
+  | 'mp3'
+  | 'aac'
+  | 'ogg'
+  | 'opus'
+  | 'video_mux';
 
 export type StereoModeId =
   | 'auto'
@@ -92,8 +101,12 @@ const DELIVERY_PRESET_SET: ReadonlySet<string> = new Set<DeliveryPresetId>([
 const EXPORT_FORMAT_SET: ReadonlySet<string> = new Set<ExportFormatId>([
   'wav24',
   'wav32f',
+  'aiff',
   'flac',
+  'mp3',
   'aac',
+  'ogg',
+  'opus',
   'video_mux',
 ]);
 
@@ -765,10 +778,18 @@ export function exportFormatExtension(format: ExportFormatId): string {
     case 'wav24':
     case 'wav32f':
       return 'wav';
+    case 'aiff':
+      return 'aiff';
     case 'flac':
       return 'flac';
+    case 'mp3':
+      return 'mp3';
     case 'aac':
       return 'm4a';
+    case 'ogg':
+      return 'ogg';
+    case 'opus':
+      return 'opus';
     case 'video_mux':
       return 'mp4';
   }

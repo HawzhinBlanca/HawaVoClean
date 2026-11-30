@@ -201,6 +201,7 @@ def test_assistant_and_model_unavailability_use_authenticated_api(
     monkeypatch.setenv("HAWAVOCLEAN_WORK_DIR", str(tmp_path))
     monkeypatch.setenv("HAWAVOCLEAN_CHAT_PROVIDER", "rules")
     monkeypatch.delenv("HAWAVOCLEAN_AUDIOGHOST_PYTHON", raising=False)
+    monkeypatch.setenv("HAWAVOCLEAN_AUDIOGHOST_ROOT", str(tmp_path / "no-audioghost"))
     monkeypatch.delenv("HAWAVOCLEAN_ROFORMER_PYTHON", raising=False)
     monkeypatch.setenv("HAWAVOCLEAN_ROFORMER_MODEL_DIR", str(tmp_path / "no-roformer-models"))
     manager = JobManager()

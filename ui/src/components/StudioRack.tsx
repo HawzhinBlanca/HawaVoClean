@@ -64,8 +64,12 @@ const EXPORT_FORMAT_OPTIONS: readonly {
 }[] = [
   { id: 'wav24', labelKey: 'srFormatWav24' },
   { id: 'wav32f', labelKey: 'srFormatWav32f' },
+  { id: 'aiff', labelKey: 'srFormatAiff' },
   { id: 'flac', labelKey: 'srFormatFlac' },
+  { id: 'mp3', labelKey: 'srFormatMp3' },
   { id: 'aac', labelKey: 'srFormatAac' },
+  { id: 'ogg', labelKey: 'srFormatOgg' },
+  { id: 'opus', labelKey: 'srFormatOpus' },
   { id: 'video_mux', labelKey: 'srFormatMuxVideo', videoOnly: true },
 ];
 

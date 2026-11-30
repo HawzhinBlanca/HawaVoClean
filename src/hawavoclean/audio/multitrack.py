@@ -351,99 +351,143 @@ def _linear_to_dbfs(val: float) -> float:
     return max(FLOOR_DBFS, float(20.0 * math.log10(val)))
 
 
+def _open_multitrack_stream(
+    file_path: Path,
+) -> tuple[
+    int,
+    int,
+    int,
+    Literal["PCM_24", "FLOAT"],
+    Any,
+]:
+    """Return ``(channels, sample_rate, total_frames, subtype, block_iterator_factory)``.
+
+    Uses ``soundfile`` when the container is natively readable (WAV/RF64/FLAC/AIFF/OGG)
+    and falls back to streamed FFmpeg PCM decoding for video/broadcast containers
+    (MKV/MOV/MP4/MXF/AC3/WMA/Opus/etc.).
+    """
+    try:
+        with sf.SoundFile(str(file_path)) as probe_reader:
+            channels = int(probe_reader.channels)
+            sample_rate = int(probe_reader.samplerate)
+            total_frames = int(probe_reader.frames)
+            subtype: Literal["PCM_24", "FLOAT"] = (
+                "FLOAT" if probe_reader.subtype == "FLOAT" else "PCM_24"
+            )
+
+        def _sf_iter() -> Any:
+            with sf.SoundFile(str(file_path)) as reader:
+                while True:
+                    block = reader.read(POLY_STREAM_BLOCK_FRAMES, dtype="float32", always_2d=True)
+                    if block.shape[0] == 0:
+                        break
+                    yield block
+
+        return channels, sample_rate, total_frames, subtype, _sf_iter
+    except Exception as sf_exc:
+        from hawavoclean.audio.decode import iter_decode_audio
+        from hawavoclean.audio.probe import probe_audio
+
+        try:
+            probe = probe_audio(
+                file_path,
+                max_sample_rate=384_000,
+                max_channels=MAX_POLY_WAV_CHANNELS,
+            )
+        except Exception:
+            raise sf_exc from None
+
+        def _ffmpeg_iter() -> Any:
+            for chunk in iter_decode_audio(probe, chunk_samples=POLY_STREAM_BLOCK_FRAMES):
+                # iter_decode_audio yields (channels, samples); multitrack expects (samples, channels)
+                yield np.ascontiguousarray(chunk.data.T, dtype=np.float32)
+
+        return probe.channels, probe.sample_rate, probe.samples, "PCM_24", _ffmpeg_iter
+
+
 def inspect_polywav_tracks(path: Path) -> list[TrackInfo]:
-    """Inspect a 1-16 channel WAV/BWF file and return per-track audio & speech heuristics."""
+    """Inspect a 1-16 channel audio/video file and return per-track audio & speech heuristics."""
     file_path = Path(path).resolve()
     if not file_path.is_file():
         raise FileNotFoundError(f"Poly-WAV file not found: {file_path}")
 
     ixml_names = _read_ixml_track_names(file_path)
-
-    with sf.SoundFile(str(file_path)) as reader:
-        channels = int(reader.channels)
-        sample_rate = int(reader.samplerate)
-        if not 1 <= channels <= MAX_POLY_WAV_CHANNELS:
-            raise ValueError(
-                f"Poly-WAV track count {channels} outside supported range 1..{MAX_POLY_WAV_CHANNELS}"
-            )
-        if sample_rate <= 0:
-            raise ValueError(f"Invalid sample_rate {sample_rate} in {file_path}")
-
-        sos = _build_speech_band_sos(sample_rate)
-        zi_list: list[np.ndarray[Any, np.dtype[np.float64]]] | None = (
-            [np.zeros((sos.shape[0], 2), dtype=np.float64) for _ in range(channels)]
-            if sos is not None
-            else None
+    channels, sample_rate, _total_frames, _subtype, iter_blocks = _open_multitrack_stream(file_path)
+    if not 1 <= channels <= MAX_POLY_WAV_CHANNELS:
+        raise ValueError(
+            f"Poly-WAV track count {channels} outside supported range 1..{MAX_POLY_WAV_CHANNELS}"
         )
+    if sample_rate <= 0:
+        raise ValueError(f"Invalid sample_rate {sample_rate} in {file_path}")
 
-        frame_len = max(16, int(round(sample_rate * 0.020)))
-        sum_sq = np.zeros(channels, dtype=np.float64)
-        peaks = np.zeros(channels, dtype=np.float64)
-        active_frames = np.zeros(channels, dtype=np.int64)
-        total_frames_counted = 0
-        total_samples = 0
+    sos = _build_speech_band_sos(sample_rate)
+    zi_list: list[np.ndarray[Any, np.dtype[np.float64]]] | None = (
+        [np.zeros((sos.shape[0], 2), dtype=np.float64) for _ in range(channels)]
+        if sos is not None
+        else None
+    )
 
-        # Remainder buffer for exact 20 ms framing across streamed blocks.
-        rem_full = np.empty((0, channels), dtype=np.float64)
-        rem_band = np.empty((0, channels), dtype=np.float64)
+    frame_len = max(16, int(round(sample_rate * 0.020)))
+    sum_sq = np.zeros(channels, dtype=np.float64)
+    peaks = np.zeros(channels, dtype=np.float64)
+    active_frames = np.zeros(channels, dtype=np.int64)
+    total_frames_counted = 0
+    total_samples = 0
 
-        while True:
-            block = reader.read(POLY_STREAM_BLOCK_FRAMES, dtype="float32", always_2d=True)
-            if block.shape[0] == 0:
-                break
-            if not np.all(np.isfinite(block)):
-                raise ValueError(f"Audio data in {file_path} contains NaN or Inf values")
+    # Remainder buffer for exact 20 ms framing across streamed blocks.
+    rem_full = np.empty((0, channels), dtype=np.float64)
+    rem_band = np.empty((0, channels), dtype=np.float64)
 
-            block64 = block.astype(np.float64, copy=False)
-            total_samples += int(block64.shape[0])
-            sum_sq += np.sum(np.square(block64), axis=0)
-            peaks = np.maximum(peaks, np.max(np.abs(block64), axis=0))
+    for block in iter_blocks():
+        if not np.all(np.isfinite(block)):
+            raise ValueError(f"Audio data in {file_path} contains NaN or Inf values")
 
-            if sos is not None and zi_list is not None:
-                band64 = np.empty_like(block64)
-                for ch in range(channels):
-                    filtered, zi_list[ch] = scipy.signal.sosfilt(
-                        sos, block64[:, ch], zi=zi_list[ch]
-                    )
-                    band64[:, ch] = filtered
-            else:
-                band64 = block64
+        block64 = block.astype(np.float64, copy=False)
+        total_samples += int(block64.shape[0])
+        sum_sq += np.sum(np.square(block64), axis=0)
+        peaks = np.maximum(peaks, np.max(np.abs(block64), axis=0))
 
-            if rem_full.shape[0] > 0:
-                full_cat = np.vstack((rem_full, block64))
-                band_cat = np.vstack((rem_band, band64))
-            else:
-                full_cat = block64
-                band_cat = band64
+        if sos is not None and zi_list is not None:
+            band64 = np.empty_like(block64)
+            for ch in range(channels):
+                filtered, zi_list[ch] = scipy.signal.sosfilt(sos, block64[:, ch], zi=zi_list[ch])
+                band64[:, ch] = filtered
+        else:
+            band64 = block64
 
-            n_complete = full_cat.shape[0] // frame_len
-            if n_complete > 0:
-                used = n_complete * frame_len
-                full_frames = full_cat[:used].reshape((n_complete, frame_len, channels))
-                band_frames = band_cat[:used].reshape((n_complete, frame_len, channels))
-                full_rms = np.sqrt(np.mean(np.square(full_frames), axis=1))
-                band_rms = np.sqrt(np.mean(np.square(band_frames), axis=1))
-                # A frame counts as speech-active when speech-band RMS > -48 dBFS (~0.004)
-                # and speech-band accounts for >= 35% of frame RMS (rejects 50/60 Hz hum & hiss).
-                speech_ratio = band_rms / (full_rms + 1e-12)
-                is_active = (band_rms > 0.004) & (speech_ratio >= 0.35)
-                active_frames += np.sum(is_active, axis=0)
-                total_frames_counted += n_complete
-                rem_full = full_cat[used:]
-                rem_band = band_cat[used:]
-            else:
-                rem_full = full_cat
-                rem_band = band_cat
+        if rem_full.shape[0] > 0:
+            full_cat = np.vstack((rem_full, block64))
+            band_cat = np.vstack((rem_band, band64))
+        else:
+            full_cat = block64
+            band_cat = band64
 
-        # Handle very short files (< 20 ms) with one partial frame.
-        if total_frames_counted == 0 and rem_full.shape[0] > 0:
-            full_rms_short = np.sqrt(np.mean(np.square(rem_full), axis=0))
-            band_rms_short = np.sqrt(np.mean(np.square(rem_band), axis=0))
-            speech_ratio_short = band_rms_short / (full_rms_short + 1e-12)
-            active_frames += ((band_rms_short > 0.004) & (speech_ratio_short >= 0.35)).astype(
-                np.int64
-            )
-            total_frames_counted = 1
+        n_complete = full_cat.shape[0] // frame_len
+        if n_complete > 0:
+            used = n_complete * frame_len
+            full_frames = full_cat[:used].reshape((n_complete, frame_len, channels))
+            band_frames = band_cat[:used].reshape((n_complete, frame_len, channels))
+            full_rms = np.sqrt(np.mean(np.square(full_frames), axis=1))
+            band_rms = np.sqrt(np.mean(np.square(band_frames), axis=1))
+            # A frame counts as speech-active when speech-band RMS > -48 dBFS (~0.004)
+            # and speech-band accounts for >= 35% of frame RMS (rejects 50/60 Hz hum & hiss).
+            speech_ratio = band_rms / (full_rms + 1e-12)
+            is_active = (band_rms > 0.004) & (speech_ratio >= 0.35)
+            active_frames += np.sum(is_active, axis=0)
+            total_frames_counted += n_complete
+            rem_full = full_cat[used:]
+            rem_band = band_cat[used:]
+        else:
+            rem_full = full_cat
+            rem_band = band_cat
+
+    # Handle very short files (< 20 ms) with one partial frame.
+    if total_frames_counted == 0 and rem_full.shape[0] > 0:
+        full_rms_short = np.sqrt(np.mean(np.square(rem_full), axis=0))
+        band_rms_short = np.sqrt(np.mean(np.square(rem_band), axis=0))
+        speech_ratio_short = band_rms_short / (full_rms_short + 1e-12)
+        active_frames += ((band_rms_short > 0.004) & (speech_ratio_short >= 0.35)).astype(np.int64)
+        total_frames_counted = 1
 
     duration_s = round(total_samples / float(sample_rate), 4) if total_samples > 0 else 0.0
     tracks: list[TrackInfo] = []
@@ -484,7 +528,7 @@ def extract_polywav_tracks(
     track_indices: list[int],
     out_dir: Path,
 ) -> list[Path]:
-    """Stream-extract selected 0-based tracks from a Poly-WAV into mono WAV files in ``out_dir``."""
+    """Stream-extract selected 0-based tracks from a multi-channel file into mono WAVs."""
     file_path = Path(path).resolve()
     if not file_path.is_file():
         raise FileNotFoundError(f"Poly-WAV file not found: {file_path}")
@@ -501,60 +545,51 @@ def extract_polywav_tracks(
     unique_indices: list[int] = list(dict.fromkeys(track_indices))
 
     try:
-        with sf.SoundFile(str(file_path)) as reader:
-            channels = int(reader.channels)
-            sample_rate = int(reader.samplerate)
-            total_frames = int(reader.frames)
-            if not 1 <= channels <= MAX_POLY_WAV_CHANNELS:
+        channels, sample_rate, total_frames, subtype, iter_blocks = _open_multitrack_stream(
+            file_path
+        )
+        if not 1 <= channels <= MAX_POLY_WAV_CHANNELS:
+            raise ValueError(
+                f"Poly-WAV track count {channels} outside supported range 1..{MAX_POLY_WAV_CHANNELS}"
+            )
+        if sample_rate <= 0:
+            raise ValueError(f"Invalid sample_rate {sample_rate} in {file_path}")
+        for idx in track_indices:
+            if isinstance(idx, bool) or not 0 <= idx < channels:
                 raise ValueError(
-                    f"Poly-WAV track count {channels} outside supported range 1..{MAX_POLY_WAV_CHANNELS}"
+                    f"Track index {idx!r} out of range 0..{channels - 1} for {file_path}"
                 )
-            if sample_rate <= 0:
-                raise ValueError(f"Invalid sample_rate {sample_rate} in {file_path}")
-            for idx in track_indices:
-                if isinstance(idx, bool) or not 0 <= idx < channels:
-                    raise ValueError(
-                        f"Track index {idx!r} out of range 0..{channels - 1} for {file_path}"
-                    )
 
-            subtype: Literal["PCM_24", "FLOAT"] = "FLOAT" if reader.subtype == "FLOAT" else "PCM_24"
-            container = _wav_container_format(1, total_frames, subtype)
+        container = _wav_container_format(1, total_frames, subtype)
 
-            stem = _sanitize_track_slug(file_path.stem)
+        stem = _sanitize_track_slug(file_path.stem)
+        for idx in unique_indices:
+            raw_name = ixml_names.get(idx)
+            if raw_name:
+                filename = f"{stem}_track_{idx + 1:02d}_{_sanitize_track_slug(raw_name)}.wav"
+            else:
+                filename = f"{stem}_track_{idx + 1:02d}.wav"
+            final_path = target_dir / filename
+            tmp_path = target_dir / (f".{filename}.{os.getpid()}.{threading.get_ident()}.tmp.wav")
+            final_by_idx[idx] = final_path
+            tmp_by_idx[idx] = tmp_path
+            writers[idx] = sf.SoundFile(
+                str(tmp_path),
+                mode="w",
+                samplerate=sample_rate,
+                channels=1,
+                subtype=subtype,
+                format=container,
+            )
+
+        for block in iter_blocks():
+            if not np.all(np.isfinite(block)):
+                raise ValueError(f"Audio data in {file_path} contains NaN or Inf values")
             for idx in unique_indices:
-                raw_name = ixml_names.get(idx)
-                if raw_name:
-                    filename = f"{stem}_track_{idx + 1:02d}_{_sanitize_track_slug(raw_name)}.wav"
-                else:
-                    filename = f"{stem}_track_{idx + 1:02d}.wav"
-                final_path = target_dir / filename
-                tmp_path = target_dir / (
-                    f".{filename}.{os.getpid()}.{threading.get_ident()}.tmp.wav"
-                )
-                final_by_idx[idx] = final_path
-                tmp_by_idx[idx] = tmp_path
-                writers[idx] = sf.SoundFile(
-                    str(tmp_path),
-                    mode="w",
-                    samplerate=sample_rate,
-                    channels=1,
-                    subtype=subtype,
-                    format=container,
-                )
+                writers[idx].write(np.ascontiguousarray(block[:, idx : idx + 1], dtype=np.float32))
 
-            while True:
-                block = reader.read(POLY_STREAM_BLOCK_FRAMES, dtype="float32", always_2d=True)
-                if block.shape[0] == 0:
-                    break
-                if not np.all(np.isfinite(block)):
-                    raise ValueError(f"Audio data in {file_path} contains NaN or Inf values")
-                for idx in unique_indices:
-                    writers[idx].write(
-                        np.ascontiguousarray(block[:, idx : idx + 1], dtype=np.float32)
-                    )
-
-            for idx in unique_indices:
-                writers[idx].close()
+        for idx in unique_indices:
+            writers[idx].close()
 
         # All file handles (reader and all writers) are closed before atomic replace (Windows-safe).
         for idx in unique_indices:

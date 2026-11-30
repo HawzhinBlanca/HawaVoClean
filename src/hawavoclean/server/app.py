@@ -94,6 +94,7 @@ from hawavoclean.report.schema import HawaVoCleanReport
 from hawavoclean.report.summary import generate_human_summary
 from hawavoclean.report.writer import serialize_json_report
 from hawavoclean.server.analysis import (
+    ANALYSIS_MAX_SAMPLE_RATE,
     DEFAULT_BUCKETS,
     MAX_BUCKETS,
     PeaksWindowError,
@@ -1254,7 +1255,7 @@ def _analyze_smart_source(
             raise ApiError(404, "not_found", f"unknown or expired sourceId: {source_id}")
         probe = probe_audio(
             source,
-            max_sample_rate=48_000,
+            max_sample_rate=ANALYSIS_MAX_SAMPLE_RATE,
             max_file_size_bytes=DEFAULT_MAX_UPLOAD_BYTES,
             max_duration_s=MAX_SMART_ANALYSIS_DURATION_S,
             max_channels=2,
@@ -1267,7 +1268,8 @@ def _analyze_smart_source(
                 "resource_limit",
                 "Smart analysis supports recordings up to six hours",
             )
-        report = analyze_audio_stream(iter_decode_audio(probe))
+        decode_sr = 48_000 if probe.sample_rate > 48_000 else None
+        report = analyze_audio_stream(iter_decode_audio(probe, target_sample_rate=decode_sr))
         return SmartAnalysisResponseV1.model_validate({"schema_version": 1, **asdict(report)})
 
 
@@ -1855,8 +1857,12 @@ def _default_export_dest_path(
     ext_map: dict[ExportFormat, str] = {
         "wav24": ".wav",
         "wav32f": ".wav",
+        "aiff": ".aiff",
         "flac": ".flac",
+        "mp3": ".mp3",
         "aac": ".m4a",
+        "ogg": ".ogg",
+        "opus": ".opus",
         "video_mux": (
             source_resolved.suffix.lower()
             if source_resolved is not None
@@ -3370,7 +3376,7 @@ def create_app(
             submit_speaker_id = req.strategy.speaker_profile_id
             submit_ambience_floor_db = req.strategy.ambience_floor_db
             submit_delivery_preset = req.strategy.delivery_preset
-            submit_stereo_mode = req.strategy.stereo_mode
+            submit_stereo_mode = req.strategy.stereo_mode or "auto"
             submit_pro_repair = req.strategy.pro_repair
             submit_hpf_enabled = req.strategy.hpf_enabled
             submit_hpf_cutoff_hz = req.strategy.hpf_cutoff_hz
@@ -3421,7 +3427,7 @@ def create_app(
                 submit_time_range = req.strategy.time_range
                 submit_ambience_floor_db = req.strategy.ambience_floor_db
                 submit_delivery_preset = req.strategy.delivery_preset
-                submit_stereo_mode = req.strategy.stereo_mode
+                submit_stereo_mode = req.strategy.stereo_mode or "auto"
                 submit_pro_repair = req.strategy.pro_repair
                 submit_hpf_enabled = req.strategy.hpf_enabled
                 submit_hpf_cutoff_hz = req.strategy.hpf_cutoff_hz
@@ -3448,7 +3454,7 @@ def create_app(
                 submit_time_range = req.strategy.time_range
                 submit_ambience_floor_db = req.strategy.ambience_floor_db
                 submit_delivery_preset = req.strategy.delivery_preset
-                submit_stereo_mode = req.strategy.stereo_mode
+                submit_stereo_mode = req.strategy.stereo_mode or "auto"
                 submit_pro_repair = req.strategy.pro_repair
                 submit_hpf_enabled = req.strategy.hpf_enabled
                 submit_hpf_cutoff_hz = req.strategy.hpf_cutoff_hz
@@ -3512,7 +3518,7 @@ def create_app(
                         await asyncio.to_thread(
                             probe_audio,
                             source,
-                            max_sample_rate=192000,
+                            max_sample_rate=ANALYSIS_MAX_SAMPLE_RATE,
                             max_duration_s=MAX_DURATION_S,
                             max_channels=2,
                             max_file_size_bytes=MAX_FILE_SIZE_BYTES,

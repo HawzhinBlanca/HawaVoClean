@@ -25,8 +25,12 @@ import { sourceHasVideo } from './VideoPreview';
 const EXPORT_FORMAT_LABEL: Record<ExportFormatId, string> = {
   wav24: 'WAV 24-bit',
   wav32f: 'WAV 32f',
+  aiff: 'AIFF',
   flac: 'FLAC',
+  mp3: 'MP3',
   aac: 'AAC',
+  ogg: 'OGG',
+  opus: 'Opus',
   video_mux: 'Mux Video',
 };
 
@@ -164,8 +168,12 @@ function ExportDeliveryButton({
       >
         <option value="wav24">WAV 24</option>
         <option value="wav32f">WAV 32f</option>
+        <option value="aiff">AIFF</option>
         <option value="flac">FLAC</option>
+        <option value="mp3">MP3</option>
         <option value="aac">AAC</option>
+        <option value="ogg">OGG</option>
+        <option value="opus">Opus</option>
         {isVideo ? <option value="video_mux">{isCkb ? 'ڤیدیۆ' : 'Mux Video'}</option> : null}
       </select>
       <button

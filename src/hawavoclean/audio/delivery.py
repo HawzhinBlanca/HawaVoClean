@@ -44,13 +44,17 @@ Float32Array = np.ndarray[Any, np.dtype[np.float32]]
 DeliveryPreset = Literal[
     "match_input", "ebu_r128", "atsc_a85", "dialogue_gated", "podcast", "streaming"
 ]
-ExportFormat = Literal["wav24", "wav32f", "flac", "aac", "video_mux"]
+ExportFormat = Literal["wav24", "wav32f", "aiff", "flac", "mp3", "aac", "ogg", "opus", "video_mux"]
 
 EXPORT_FORMAT_EXTENSIONS: dict[ExportFormat, frozenset[str]] = {
     "wav24": frozenset({".wav"}),
     "wav32f": frozenset({".wav"}),
+    "aiff": frozenset({".aiff", ".aif"}),
     "flac": frozenset({".flac"}),
+    "mp3": frozenset({".mp3"}),
     "aac": frozenset({".m4a", ".aac"}),
+    "ogg": frozenset({".ogg", ".oga"}),
+    "opus": frozenset({".opus"}),
     "video_mux": frozenset({".mp4", ".mov", ".mkv"}),
 }
 
@@ -1307,11 +1311,11 @@ def _export_soundfile(
     master_resolved: Path,
     tmp_path: Path,
     *,
-    fmt: Literal["wav24", "wav32f", "flac"],
+    fmt: Literal["wav24", "wav32f", "aiff", "flac", "ogg"],
     meta_chunks: dict[bytes, bytes],
     dither_wav24: bool = True,
 ) -> None:
-    """Stream-transcode master WAV to wav24 (with TPDF dither), wav32f, or flac via soundfile."""
+    """Stream-transcode master WAV to wav24, wav32f, aiff, flac, or ogg via soundfile."""
     with sf.SoundFile(str(master_resolved), mode="r") as reader:
         sample_rate = int(reader.samplerate)
         channels = int(reader.channels)
@@ -1322,13 +1326,19 @@ def _export_soundfile(
         if fmt == "flac":
             container = "FLAC"
             subtype = "PCM_24"
+        elif fmt == "aiff":
+            container = "AIFF"
+            subtype = "PCM_24"
+        elif fmt == "ogg":
+            container = "OGG"
+            subtype = "VORBIS"
         else:
             subtype = "PCM_24" if fmt == "wav24" else "FLOAT"
             bytes_per_sample = 3 if subtype == "PCM_24" else 4
             estimated = channels * frames * bytes_per_sample + _WAV_HEADER_RESERVE_BYTES
             container = "RF64" if estimated > _WAV_CLASSIC_LIMIT_BYTES else "WAV"
 
-        apply_dither = fmt == "wav24" and dither_wav24
+        apply_dither = fmt in ("wav24", "aiff") and dither_wav24
         lsb = np.float32(1.0 / (2 ** (24 - 1)))
         scale = np.float32(2 ** (24 - 1))
         rngs = [
@@ -1413,11 +1423,25 @@ def export_delivery_artifact(
     Supported formats:
     - ``"wav24"``: 24-bit PCM WAV/RF64 (with BWF/iXML metadata preservation)
     - ``"wav32f"``: 32-bit float WAV/RF64 (with BWF/iXML metadata preservation)
+    - ``"aiff"``: 24-bit PCM AIFF
     - ``"flac"``: 24-bit lossless FLAC
+    - ``"mp3"``: 320 kbps MP3 via bundled/system FFmpeg (libmp3lame)
     - ``"aac"``: 256 kbps AAC via bundled/system FFmpeg
+    - ``"ogg"``: Ogg Vorbis via streaming libsndfile
+    - ``"opus"``: 192 kbps Opus via bundled/system FFmpeg (libopus)
     - ``"video_mux"``: lossless ``-c:v copy`` video mux-back replacing audio stream
     """
-    valid_formats: set[str] = {"wav24", "wav32f", "flac", "aac", "video_mux"}
+    valid_formats: set[str] = {
+        "wav24",
+        "wav32f",
+        "aiff",
+        "flac",
+        "mp3",
+        "aac",
+        "ogg",
+        "opus",
+        "video_mux",
+    }
     if fmt not in valid_formats:
         raise ValueError(f"Unsupported export format: {fmt!r}")
 
@@ -1451,8 +1475,12 @@ def export_delivery_artifact(
     default_suffix = {
         "wav24": ".wav",
         "wav32f": ".wav",
+        "aiff": ".aiff",
         "flac": ".flac",
+        "mp3": ".mp3",
         "aac": ".m4a",
+        "ogg": ".ogg",
+        "opus": ".opus",
         "video_mux": source_resolved.suffix
         if source_resolved and source_resolved.suffix
         else ".mp4",
@@ -1463,13 +1491,53 @@ def export_delivery_artifact(
     )
 
     try:
-        if fmt in ("wav24", "wav32f", "flac"):
+        if fmt in ("wav24", "wav32f", "aiff", "flac", "ogg"):
             _export_soundfile(
                 master_resolved,
                 tmp_path,
                 fmt=fmt,
                 meta_chunks=meta_chunks,
             )
+        elif fmt == "mp3":
+            ffmpeg_bin = ffmpeg_bin_path()
+            if not ffmpeg_bin:
+                raise PreflightError("FFmpeg binary is required for MP3 export but was not found.")
+            cmd = [
+                ffmpeg_bin,
+                "-nostdin",
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                str(master_resolved),
+                "-vn",
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                "320k",
+                str(tmp_path),
+            ]
+            _run_ffmpeg_checked(cmd, timeout_s=600.0, label="MP3 export")
+        elif fmt == "opus":
+            ffmpeg_bin = ffmpeg_bin_path()
+            if not ffmpeg_bin:
+                raise PreflightError("FFmpeg binary is required for Opus export but was not found.")
+            cmd = [
+                ffmpeg_bin,
+                "-nostdin",
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                str(master_resolved),
+                "-vn",
+                "-c:a",
+                "libopus",
+                "-b:a",
+                "192k",
+                str(tmp_path),
+            ]
+            _run_ffmpeg_checked(cmd, timeout_s=600.0, label="Opus export")
         elif fmt == "aac":
             ffmpeg_bin = ffmpeg_bin_path()
             if not ffmpeg_bin:
@@ -1491,7 +1559,7 @@ def export_delivery_artifact(
             if tmp_suffix.lower() in (".m4a", ".mp4"):
                 cmd.extend(["-movflags", "+faststart"])
             cmd.append(str(tmp_path))
-            _run_ffmpeg_checked(cmd, timeout_s=300.0, label="AAC export")
+            _run_ffmpeg_checked(cmd, timeout_s=600.0, label="AAC export")
         else:
             assert source_resolved is not None
             ffmpeg_bin = ffmpeg_bin_path()

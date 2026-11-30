@@ -68,7 +68,9 @@ DeliveryPresetV1 = Literal[
     "match_input", "ebu_r128", "atsc_a85", "dialogue_gated", "podcast", "streaming"
 ]
 StereoModeV1 = Literal["auto", "dual_mono_same", "split_speakers", "true_stereo_ms"]
-ExportFormatV1 = Literal["wav24", "wav32f", "flac", "aac", "video_mux"]
+ExportFormatV1 = Literal[
+    "wav24", "wav32f", "aiff", "flac", "mp3", "aac", "ogg", "opus", "video_mux"
+]
 PreviewProfileV1 = Literal["production", "studio", "studio_pro", "dereverb", "lowband"]
 SpectrogramModeV1 = Literal["original", "cleaned", "delta"]
 SpectrogramScaleV1 = Literal["log", "mel", "linear"]

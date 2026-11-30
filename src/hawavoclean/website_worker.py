@@ -1931,6 +1931,8 @@ def main() -> None:
     config = json.loads(config_path.read_text())
     worker = Worker(config["url"], config["publishable_key"], config["worker_token"])
     next_maintenance = 0.0
+    poll_backoff_s = 3.0
+    last_net_log = 0.0
     while True:
         if time.monotonic() >= next_maintenance:
             try:
@@ -1938,9 +1940,32 @@ def main() -> None:
                 worker.cleanup_expired()
                 worker.publish_edit_capabilities()
             except Exception as exc:
-                print(f"audio_maintenance_unavailable:{type(exc).__name__}", file=sys.stderr)
+                now = time.monotonic()
+                if now - last_net_log >= 30.0:
+                    print(
+                        f"audio_maintenance_unavailable:{type(exc).__name__}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    last_net_log = now
             next_maintenance = time.monotonic() + 30
-        worker.run_one()
+        try:
+            worker.run_one()
+            poll_backoff_s = 3.0
+        except (httpx.HTTPError, OSError) as exc:
+            if args.once:
+                raise
+            now = time.monotonic()
+            if now - last_net_log >= 30.0:
+                print(
+                    f"audio_worker_network_unavailable:{type(exc).__name__}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                last_net_log = now
+            time.sleep(poll_backoff_s)
+            poll_backoff_s = min(60.0, poll_backoff_s * 2.0)
+            continue
         if args.once:
             return
         time.sleep(3)

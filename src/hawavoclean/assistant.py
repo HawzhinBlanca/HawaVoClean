@@ -75,7 +75,9 @@ PlaybackActionPlan = Literal[
     "solo_freq",
     "clear_solo",
 ]
-ExportFormatPlan = Literal["wav24", "wav32f", "flac", "aac", "video_mux"]
+ExportFormatPlan = Literal[
+    "wav24", "wav32f", "aiff", "flac", "mp3", "aac", "ogg", "opus", "video_mux"
+]
 UnitOverrideActionPlan = Literal["force_original", "force_enhanced", "blend"]
 BandwidthShape = Literal["unknown", "silence", "fullband", "steep_lowpass"]
 ActiveAssistantMode = Literal["local_llm", "deterministic_rules"]
@@ -608,7 +610,7 @@ You can control EVERY feature of HawaVoClean from chat. Choose exactly one opera
 - playback: control playback/comparison immediately. Set playback_action to one of:
   play, pause, play_original, play_cleaned, hear_removed, loop_on, loop_off, seek (with seek_s),
   set_mix (with wet_dry_mix 0..1), solo_freq (with solo_hz 20..18000 to isolate a frequency band live), clear_solo.
-- export: save/export the cleaned master. Set export_format to wav24, wav32f, flac, aac, or video_mux (and optional delivery_preset).
+- export: save/export the cleaned master. Set export_format to wav24, wav32f, aiff, flac, mp3, aac, ogg, opus, or video_mux (and optional delivery_preset).
 - undo / redo / reset: undo last edit, redo last edit, or reset all studio settings to defaults.
 - unit_override: override one guard decision unit. Set unit_override={unit_id, action ("force_original"|"force_enhanced"|"blend"), strength}.
 - ui_action: control workspace UI or diagnose the loaded recording. Set ui_action to one of:
@@ -668,7 +670,7 @@ def _schema() -> dict[str, Any]:
         "solo_freq",
         "clear_solo",
     ]
-    export_enum = ["wav24", "wav32f", "flac", "aac", "video_mux"]
+    export_enum = ["wav24", "wav32f", "aiff", "flac", "mp3", "aac", "ogg", "opus", "video_mux"]
     nullable_bool: dict[str, Any] = {"anyOf": [{"type": "boolean"}, {"type": "null"}]}
     nullable_time_range: dict[str, Any] = {
         "anyOf": [
@@ -1907,11 +1909,19 @@ def _rules_plan(request: AudioPlanRequest) -> PlanPayload:
         fmt: ExportFormatPlan = "wav24"
         if re.search(r"\bflac\b", raw_lower):
             fmt = "flac"
+        elif re.search(r"\baiff?\b", raw_lower):
+            fmt = "aiff"
+        elif re.search(r"\bmp3\b", raw_lower):
+            fmt = "mp3"
         elif re.search(r"\b(aac|m4a)\b", raw_lower):
             fmt = "aac"
+        elif re.search(r"\bogg\b", raw_lower):
+            fmt = "ogg"
+        elif re.search(r"\bopus\b", raw_lower):
+            fmt = "opus"
         elif re.search(r"\b(32[\s-]?bit|wav32|float32|32f)\b", raw_lower):
             fmt = "wav32f"
-        elif re.search(r"\b(video|mp4|mov|mux)\b", raw_lower):
+        elif re.search(r"\b(video|mp4|mov|mkv|mux)\b", raw_lower):
             fmt = "video_mux"
         delivery_exp = mods_exp.get("delivery_preset")
         suffix = f" ({', '.join(exp_notes)})" if exp_notes else ""

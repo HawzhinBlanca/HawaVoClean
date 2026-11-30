@@ -412,7 +412,7 @@ def test_export_delivery_artifact_path_validation_and_atomic_cleanup(tmp_path: P
     sf.write(str(master_wav), np.zeros((256, 1), dtype=np.float32), SR, subtype="PCM_24")
 
     with pytest.raises(ValueError, match="Unsupported export format"):
-        export_delivery_artifact(master_wav, tmp_path / "out.wav", fmt=cast(ExportFormat, "mp3"))
+        export_delivery_artifact(master_wav, tmp_path / "out.wav", fmt=cast(ExportFormat, "wma"))
 
     with pytest.raises(ValueError, match="overwrite master_wav"):
         export_delivery_artifact(master_wav, master_wav, fmt="wav24")

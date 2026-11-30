@@ -291,7 +291,8 @@ def test_mp4_video_container_extracts_audio_and_ignores_video_frames(tmp_path: P
         ("fake.flac", "aiff"),
         ("fake.aiff", "mp3"),
         ("fake.m4a", "wav"),
-        ("fake.ogg", "ogg"),
+        ("fake.opus", "mp3"),
+        ("fake.avi", "avi"),
         ("no_ext", "wav"),
     ],
 )

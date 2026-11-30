@@ -336,7 +336,16 @@ test('extended formats, export filters, sourceId validation, and open-with argv 
   }
   assert.deepEqual(
     MASTER_EXPORT_FILTERS.map((f) => [...f.extensions]),
-    [['wav'], ['flac'], ['aac', 'm4a'], ['mp4']],
+    [
+      ['wav'],
+      ['aiff', 'aif'],
+      ['flac'],
+      ['mp3'],
+      ['aac', 'm4a'],
+      ['ogg', 'oga'],
+      ['opus'],
+      ['mp4', 'mov', 'mkv'],
+    ],
   );
   assert.deepEqual(
     RECORD_BUNDLE_EXPORT_FILTERS.map((f) => [...f.extensions]),

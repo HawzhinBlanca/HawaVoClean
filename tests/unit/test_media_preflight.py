@@ -120,6 +120,16 @@ def _mock_ffprobe(
         ("speech.mp3", "mp3"),
         ("speech.m4a", "mov,mp4,m4a,3gp,3g2,mj2"),
         ("phone.m4a.mp4", "mov,mp4,m4a,3gp,3g2,mj2"),
+        ("speech.wave", "wav"),
+        ("speech.aac", "aac"),
+        ("speech.ogg", "ogg"),
+        ("speech.opus", "ogg"),
+        ("speech.webm", "matroska,webm"),
+        ("speech.mov", "mov,mp4,m4a,3gp,3g2,mj2"),
+        ("speech.mkv", "matroska,webm"),
+        ("speech.mxf", "mxf"),
+        ("speech.wma", "asf"),
+        ("speech.caf", "caf"),
     ],
 )
 def test_natural_contract_accepts_only_declared_container_families(
@@ -131,7 +141,12 @@ def test_natural_contract_accepts_only_declared_container_families(
 
 @pytest.mark.parametrize(
     ("name", "format_name"),
-    [("speech.ogg", "ogg"), ("renamed.wav", "mp3"), ("no-extension", "wav")],
+    [
+        ("speech.avi", "avi"),
+        ("renamed.wav", "mp3"),
+        ("renamed.opus", "mp3"),
+        ("no-extension", "wav"),
+    ],
 )
 def test_natural_contract_rejects_unsupported_or_renamed_container(
     tmp_path: Path, name: str, format_name: str

@@ -35,20 +35,34 @@ export const AUDIO_EXTENSIONS = Object.freeze([
   'm4a',
   'mp4',
   'mov',
+  'mkv',
+  'mka',
   'aac',
   'ogg',
+  'oga',
   'opus',
   'webm',
   'mxf',
+  'wma',
+  'caf',
+  'ac3',
+  'm4b',
+  'm4v',
+  '3gp',
+  'ts',
 ] as const);
 
 const AUDIO_EXTENSION_SET: ReadonlySet<string> = new Set(AUDIO_EXTENSIONS);
 
 export const MASTER_EXPORT_FILTERS = Object.freeze([
   Object.freeze({ name: 'WAV audio', extensions: Object.freeze(['wav']) }),
+  Object.freeze({ name: 'AIFF audio', extensions: Object.freeze(['aiff', 'aif']) }),
   Object.freeze({ name: 'FLAC audio', extensions: Object.freeze(['flac']) }),
+  Object.freeze({ name: 'MP3 audio', extensions: Object.freeze(['mp3']) }),
   Object.freeze({ name: 'AAC audio', extensions: Object.freeze(['aac', 'm4a']) }),
-  Object.freeze({ name: 'MP4 media', extensions: Object.freeze(['mp4']) }),
+  Object.freeze({ name: 'OGG Vorbis audio', extensions: Object.freeze(['ogg', 'oga']) }),
+  Object.freeze({ name: 'Opus audio', extensions: Object.freeze(['opus']) }),
+  Object.freeze({ name: 'Video media', extensions: Object.freeze(['mp4', 'mov', 'mkv']) }),
 ] as const);
 
 export const RECORD_BUNDLE_EXPORT_FILTERS = Object.freeze([

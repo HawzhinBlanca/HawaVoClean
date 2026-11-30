@@ -90,8 +90,17 @@ def _check_decoded(
 def decode_audio(
     probe: AudioProbeResult,
     timeout_s: float = 120.0,
+    *,
+    target_sample_rate: int | None = None,
 ) -> AudioBuffer:
     """Decode audio file to float32 AudioBuffer with strict byte and sanity checks."""
+    if target_sample_rate is not None and (
+        isinstance(target_sample_rate, bool) or target_sample_rate <= 0
+    ):
+        raise ValueError(
+            f"target_sample_rate must be a positive integer, got {target_sample_rate!r}"
+        )
+    out_sr = probe.sample_rate if target_sample_rate is None else int(target_sample_rate)
     file_path = probe.path
     ffmpeg_bin = ffmpeg_bin_path()
 
@@ -111,7 +120,7 @@ def decode_audio(
             "-acodec",
             "pcm_f32le",
             "-ar",
-            str(probe.sample_rate),
+            str(out_sr),
             "-ac",
             str(probe.channels),
             "pipe:1",
@@ -150,13 +159,17 @@ def decode_audio(
                     f"Decoded sample rate {sr} does not match probe {probe.sample_rate}"
                 )
             arr = np.ascontiguousarray(data.T, dtype=np.float32)  # shape (channels, samples)
+            if out_sr != sr:
+                from hawavoclean.audio.resample import resample_audio
+
+                arr = resample_audio(arr, sr, out_sr)
         except Exception as e:
             raise InvalidUserInputError(f"Failed to decode audio file {file_path}: {e}") from e
 
     # Sanity checks: NaN, Inf, extreme amplitude
     _check_decoded(arr, file_path)
 
-    return AudioBuffer(data=arr, sample_rate=probe.sample_rate)
+    return AudioBuffer(data=arr, sample_rate=out_sr)
 
 
 def window_sample_bounds(probe: AudioProbeResult, start_s: float, end_s: float) -> tuple[int, int]:
@@ -317,6 +330,7 @@ def iter_decode_audio(
     *,
     no_progress_timeout_s: float = STREAM_NO_PROGRESS_TIMEOUT_S,
     max_decoded_samples: int | None = None,
+    target_sample_rate: int | None = None,
 ) -> Iterator[AudioBuffer]:
     """Decode a whole file as a sequence of contiguous ``AudioBuffer`` chunks.
 
@@ -349,8 +363,15 @@ def iter_decode_audio(
         raise ValueError(
             f"no_progress_timeout_s must be a positive finite number, got {no_progress_timeout_s}"
         )
+    if target_sample_rate is not None and (
+        isinstance(target_sample_rate, bool) or target_sample_rate <= 0
+    ):
+        raise ValueError(
+            f"target_sample_rate must be a positive integer, got {target_sample_rate!r}"
+        )
+    out_sr = probe.sample_rate if target_sample_rate is None else int(target_sample_rate)
     if max_decoded_samples is None:
-        decoded_sample_ceiling = int(math.ceil(MAX_STREAM_DECODE_DURATION_S * probe.sample_rate))
+        decoded_sample_ceiling = int(math.ceil(MAX_STREAM_DECODE_DURATION_S * out_sr))
     else:
         if isinstance(max_decoded_samples, bool) or max_decoded_samples < 1:
             raise ValueError(f"max_decoded_samples must be >= 1, got {max_decoded_samples}")
@@ -368,7 +389,7 @@ def iter_decode_audio(
             flat.reshape((len(raw) // frame_bytes, probe.channels)).T, dtype=np.float32
         )
         _check_decoded(arr, file_path)
-        return AudioBuffer(data=arr, sample_rate=probe.sample_rate)
+        return AudioBuffer(data=arr, sample_rate=out_sr)
 
     if ffmpeg_bin:
         cmd = [
@@ -385,13 +406,13 @@ def iter_decode_audio(
             # stream below. The extra frame ensures a source beyond the limit
             # is observed as an overflow rather than looking like clean EOF.
             "-t",
-            f"{(decoded_sample_ceiling + 1) / probe.sample_rate:.9f}",
+            f"{(decoded_sample_ceiling + 1) / out_sr:.9f}",
             "-f",
             "f32le",
             "-acodec",
             "pcm_f32le",
             "-ar",
-            str(probe.sample_rate),
+            str(out_sr),
             "-ac",
             str(probe.channels),
             "pipe:1",
@@ -565,7 +586,12 @@ def iter_decode_audio(
                         )
                     if data.shape[0] == 0:
                         break
-                    decoded = int(data.shape[0])
+                    arr = np.ascontiguousarray(data.T, dtype=np.float32)
+                    if out_sr != f.samplerate:
+                        from hawavoclean.audio.resample import resample_audio
+
+                        arr = resample_audio(arr, f.samplerate, out_sr)
+                    decoded = int(arr.shape[1])
                     if total + decoded > decoded_sample_ceiling:
                         raise MediaPreflightError(
                             MediaPreflightReason.RESOURCE_BOMB,
@@ -573,9 +599,8 @@ def iter_decode_audio(
                             f"ceiling of {decoded_sample_ceiling:,} samples: {file_path}",
                         )
                     total += decoded
-                    arr = np.ascontiguousarray(data.T, dtype=np.float32)
                     _check_decoded(arr, file_path)
-                    yield AudioBuffer(data=arr, sample_rate=probe.sample_rate)
+                    yield AudioBuffer(data=arr, sample_rate=out_sr)
         except InvalidUserInputError:
             raise
         except Exception as e:
@@ -591,6 +616,7 @@ def decode_audio_to_memmap(
     timeout_s: float = 1800.0,
     *,
     chunk_samples: int = DECODE_CHUNK_SAMPLES,
+    target_sample_rate: int | None = None,
 ) -> AudioBuffer:
     """Decode ``probe`` into a planar, disk-backed float32 buffer.
 
@@ -608,6 +634,13 @@ def decode_audio_to_memmap(
     The returned mapping remains owned by the caller and must stay live until
     processing has finished.
     """
+    if target_sample_rate is not None and (
+        isinstance(target_sample_rate, bool) or target_sample_rate <= 0
+    ):
+        raise ValueError(
+            f"target_sample_rate must be a positive integer, got {target_sample_rate!r}"
+        )
+    out_sr = probe.sample_rate if target_sample_rate is None else int(target_sample_rate)
 
     destination = Path(output_path).resolve()
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -630,8 +663,9 @@ def decode_audio_to_memmap(
             probe,
             chunk_samples=chunk_samples,
             timeout_s=timeout_s,
+            target_sample_rate=out_sr if out_sr != probe.sample_rate else None,
         ):
-            if chunk.channels != probe.channels or chunk.sample_rate != probe.sample_rate:
+            if chunk.channels != probe.channels or chunk.sample_rate != out_sr:
                 raise InvalidUserInputError(
                     "Streaming decoder changed the declared channel count or sample rate."
                 )
@@ -687,7 +721,7 @@ def decode_audio_to_memmap(
             mode="r+",
             shape=(probe.channels, total_samples),
         )
-        return AudioBuffer(data=mapped, sample_rate=probe.sample_rate)
+        return AudioBuffer(data=mapped, sample_rate=out_sr)
     except OSError as exc:
         handle_stack.close()
         with contextlib.suppress(OSError):

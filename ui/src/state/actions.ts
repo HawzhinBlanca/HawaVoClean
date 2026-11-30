@@ -191,7 +191,7 @@ function failed(e: unknown, name?: string, statusPrefix?: string): UiFailure {
  * ever widens its range the worst case is a stale note, not a wall.
  */
 export const PIPELINE_MIN_RATE_HZ = 8000;
-export const PIPELINE_MAX_RATE_HZ = 48000;
+export const PIPELINE_MAX_RATE_HZ = 384000;
 
 /** Why this clip's rate will be refused by the pipeline, or null if it will not. */
 export function rateWarning(sampleRate: number): string | null {
@@ -996,10 +996,27 @@ export const ACCEPTED_EXTENSIONS = [
   'mp3',
   'm4a',
   'mp4',
+  'mov',
+  'mkv',
+  'mka',
+  'aac',
+  'ogg',
+  'oga',
+  'opus',
+  'webm',
+  'mxf',
+  'wma',
+  'caf',
+  'ac3',
+  'm4b',
+  'm4v',
+  '3gp',
+  'ts',
 ] as const;
 
 /** The short version, for the one line the drop well has room for. */
-export const ACCEPTED_SHORTLIST = 'wav · aiff · flac · mp3 · m4a · mp4';
+export const ACCEPTED_SHORTLIST =
+  'wav · aiff · flac · mp3 · m4a · aac · ogg · opus · wma · mp4 · mov · mkv · webm · mxf';
 
 export function extensionOf(name: string): string {
   const dot = name.lastIndexOf('.');

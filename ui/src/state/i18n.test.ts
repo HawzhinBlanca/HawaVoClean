@@ -54,8 +54,12 @@ const UNIVERSAL_LATIN_KEYS = new Set<keyof TranslationCatalog>([
   'proStereoMs',
   'attenuate12',
   'srFormatWav32f',
+  'srFormatAiff',
   'srFormatFlac',
+  'srFormatMp3',
   'srFormatAac',
+  'srFormatOgg',
+  'srFormatOpus',
 ]);
 
 const KURDISH_SCRIPT_RE = /[\u0600-\u06FF]/;
