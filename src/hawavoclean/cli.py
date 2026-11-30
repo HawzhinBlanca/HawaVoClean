@@ -1883,6 +1883,11 @@ class _BatchChild:
         reader, self._reader = self._reader, None
         if reader is not None:
             reader.join(timeout=2.0)
+        if proc is not None:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    with contextlib.suppress(Exception):
+                        stream.close()
         if self._stderr_path is not None:
             path, self._stderr_path = self._stderr_path, None
             with contextlib.suppress(OSError):
