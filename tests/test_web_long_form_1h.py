@@ -15,6 +15,7 @@ import pytest
 import soundfile as sf
 
 from hawavoclean import auto_clean, pipeline, website_edit, website_worker
+from hawavoclean.finishing.truepeak import EDGE, true_peak_linear
 from hawavoclean.paths import ffmpeg_bin_path
 
 
@@ -31,6 +32,21 @@ def _write_long_speech_wav(path: Path, *, sr: int, seconds: int, channels: int =
     ) as handle:
         for _ in range(seconds):
             handle.write(block)
+
+
+@pytest.mark.parametrize("chunk_frames", [EDGE // 2, 2 * EDGE, 262_144])
+def test_streaming_peak_covers_every_chunk_boundary(tmp_path: Path, chunk_frames: int) -> None:
+    path = tmp_path / "boundary-peak.wav"
+    signal = np.zeros((2, max(8 * EDGE, 4 * chunk_frames) + 17), dtype=np.float32)
+    signal[1, 2 * chunk_frames - 5 : 2 * chunk_frames - 2] = [0.89, 0.89, -0.89]
+    signal[0, -1] = 0.25
+    sf.write(path, signal.T, 44_100, subtype="FLOAT")
+
+    expected = 20 * np.log10(true_peak_linear(signal))
+    assert expected > -1.0
+    assert auto_clean._measure_file_streaming(path, chunk_frames=chunk_frames)[
+        "true_peak_dbtp"
+    ] == pytest.approx(expected, abs=1e-6)
 
 
 def test_long_form_over_120s_streams_cleanly_in_auto_clean(tmp_path: Path) -> None:

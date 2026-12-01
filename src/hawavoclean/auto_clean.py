@@ -168,40 +168,28 @@ def _measure_file_streaming(
         meter = StreamingLoudnessMeter(sr, channels)
         max_tp = 0.0
         tail = np.empty((channels, 0), dtype=np.float32)
+        deferred = 0
         pos = 0
         while pos < total:
             if check is not None:
                 check()
             take = min(chunk_frames, total - pos)
             raw = stream.read(take, dtype="float32", always_2d=True).T
-            if raw.shape[1] == 0:
-                break
+            if raw.shape[1] != take:
+                raise ValueError("Audio ended before its declared sample count.")
             meter.push(raw)
+            pos += take
             buf = np.concatenate((tail, raw), axis=1) if tail.shape[1] else raw
-            core_start = tail.shape[1]
+            # Include the previous block's deferred frames now that right context is available.
+            core_start = tail.shape[1] - deferred
             core_end = buf.shape[1]
-            # Evaluate true peak on the newly arrived region with prior tail context.
-            if pos + raw.shape[1] < total:
-                # Hold back TP_EDGE samples so the next chunk supplies right-side context.
-                eval_end = max(core_start, core_end - TP_EDGE)
-            else:
-                eval_end = core_end
+            eval_end = core_end if pos == total else max(core_start, core_end - TP_EDGE)
             if eval_end > core_start:
                 env = oversampled_peak_envelope_window(buf, 4, core_start, eval_end)
-                if env.size:
-                    blk_tp = float(np.max(env))
-                    if blk_tp > max_tp:
-                        max_tp = blk_tp
+                max_tp = max(max_tp, float(np.max(env)))
+            deferred = core_end - eval_end
             keep = min(buf.shape[1], 2 * TP_EDGE)
             tail = np.ascontiguousarray(buf[:, buf.shape[1] - keep :], dtype=np.float32)
-            pos += raw.shape[1]
-        # Finalize any held-back right-edge samples at EOF.
-        if tail.shape[1] > 0:
-            env = oversampled_peak_envelope_window(tail, 4, 0, tail.shape[1])
-            if env.size:
-                blk_tp = float(np.max(env))
-                if blk_tp > max_tp:
-                    max_tp = blk_tp
         measured = meter.finish(max_tp)
         lufs = float(measured.integrated_lufs)
         peak = float(measured.true_peak_dbtp)
