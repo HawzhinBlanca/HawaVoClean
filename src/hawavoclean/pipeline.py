@@ -547,6 +547,7 @@ def _scan_audio_safety_streaming(
 
 _SMART_SAFE_STREAM_CHUNK_S = 20.0
 _SMART_SAFE_STREAM_OVERLAP_S = 1.0
+_STREAM_RENDER_BUDGET_EXCEEDED = "Full-length render exceeds the measured processing budget."
 
 
 def _render_smart_safe_streaming(
@@ -561,6 +562,7 @@ def _render_smart_safe_streaming(
     speaker_id: str | None,
     allow_research_restore: bool,
     on_progress: ProgressCallback | None = None,
+    render_deadline: float | None = None,
 ) -> str | None:
     """Stream-render a Smart Safe route into a planar target_sr memmap with overlap-add."""
     from hawavoclean.audio.multitrack import decode_mid_side, denoise_side_channel, encode_mid_side
@@ -642,7 +644,16 @@ def _render_smart_safe_streaming(
     covered = 0
     pos = 0
     chunk_idx = 0
+    render_started = time.monotonic()
     while pos < dst_total:
+        if render_deadline is not None:
+            now = time.monotonic()
+            if now >= render_deadline:
+                return _STREAM_RENDER_BUDGET_EXCEEDED
+            if chunk_idx >= 2:
+                estimated_completion = render_started + (now - render_started) * dst_total / covered
+                if estimated_completion > render_deadline:
+                    return _STREAM_RENDER_BUDGET_EXCEEDED
         stop = min(pos + chunk_len, dst_total)
         blk_in = _slice_at_target_sr(pos, stop)
         blk_out, err = _render_block(blk_in)
@@ -883,6 +894,8 @@ def run_pipeline(
     stereo_mode: str | None = None,
     hpf_enabled: bool | None = None,
     hpf_cutoff_hz: float | None = None,
+    *,
+    smart_safe_render_deadline: float | None = None,
 ) -> HawaVoCleanReport:
     """Execute the complete end-to-end HawaVoClean pipeline.
 
@@ -1069,6 +1082,7 @@ def run_pipeline(
             stereo_mode=stereo_mode,
             hpf_enabled=hpf_enabled,
             hpf_cutoff_hz=hpf_cutoff_hz,
+            smart_safe_render_deadline=smart_safe_render_deadline,
         )
     except HawaVoCleanError:
         # Known, reported failures (bad input, refused destination, ...) must
@@ -1202,6 +1216,8 @@ def _run_after_preflight(
     stereo_mode: str | None = None,
     hpf_enabled: bool | None = None,
     hpf_cutoff_hz: float | None = None,
+    *,
+    smart_safe_render_deadline: float | None = None,
 ) -> HawaVoCleanReport:
     """Everything after preflight; split out so the caller can scope cleanup."""
     # Probe metadata is not trusted to choose the decoder: a damaged container
@@ -1268,6 +1284,7 @@ def _run_after_preflight(
             hpf_cutoff_hz=hpf_cutoff_hz,
             streaming=streaming_smart_safe,
             disk_mappings=disk_mappings,
+            render_deadline=smart_safe_render_deadline,
         )
 
     streaming_natural = disk_backed_decode and decoded_bytes >= NATURAL_STREAMING_THRESHOLD_BYTES
@@ -2719,6 +2736,7 @@ def _run_smart_safe(
     *,
     streaming: bool = False,
     disk_mappings: list[np.ndarray[Any, np.dtype[np.float32]]] | None = None,
+    render_deadline: float | None = None,
 ) -> HawaVoCleanReport:
     from dataclasses import asdict
 
@@ -2750,6 +2768,7 @@ def _run_smart_safe(
     from hawavoclean.report.writer import serialize_json_report
     from hawavoclean.runtime import evict_memmap_pages
     from hawavoclean.smart_safe.analyzer import analyze_audio_stream
+    from hawavoclean.smart_safe.decision import SmartSafeRanker, decide_smart_safe
     from hawavoclean.smart_safe.preview import (
         SmartSafePreviewEngine,
         abstain_to_least_intervention,
@@ -2904,6 +2923,7 @@ def _run_smart_safe(
                 speaker_id=speaker_id,
                 allow_research_restore=allow_research_restore,
                 on_progress=on_progress,
+                render_deadline=render_deadline,
             )
             return stage, sr, err
 
@@ -2914,6 +2934,40 @@ def _run_smart_safe(
         master_audio, out_sr, stream_render_err = _render_streaming_route(
             selected_route, "smart-master.f32"
         )
+        over_budget_route = None
+        if stream_render_err == _STREAM_RENDER_BUDGET_EXCEEDED and selected_route != "production":
+            over_budget_route = selected_route
+            if isinstance(master_audio, np.memmap):
+                _release_audio_memmap(master_audio, mappings)
+            # Reuse measured previews and the same safety and improvement requirements.
+            previews = {
+                route: preview
+                for route, preview in previews.items()
+                if route in ("preserve", "production")
+            }
+            decision = decide_smart_safe(
+                evidence,
+                [preview.evidence for preview in previews.values()],
+                restore_policy="disabled",
+                speaker_profile_id=speaker_id,
+                ranker=SmartSafeRanker(
+                    version=decision.ranker_version,
+                    artifact_sha256=decision.ranker_sha256,
+                    signed=False,
+                    qualified=False,
+                ),
+                require_qualified_ranker=False,
+            )
+            selected_route = decision.selected_route
+            emit_progress(
+                on_progress,
+                ProgressEvent(
+                    "enhance", 0.70, f"Rendering a faster safe option ({selected_route})"
+                ),
+            )
+            master_audio, out_sr, stream_render_err = _render_streaming_route(
+                selected_route, "smart-master-fallback.f32"
+            )
 
         # 5. Streaming Post-Master Invariant Verification (full-file safety scan + matched windows)
         emit_progress(on_progress, ProgressEvent("guard", 0.85, "Verifying post-master invariants"))
@@ -3110,6 +3164,13 @@ def _run_smart_safe(
             if orig_floor_temp is not None:
                 _release_audio_memmap(orig_floor_temp, mappings)
 
+        # The original and analysis stages are only needed through the post
+        # checks and room-tone repair. Release them before the limiter or a
+        # delivery preset allocates another recording-sized stage.
+        for mapping in mappings[:]:
+            if isinstance(mapping, np.memmap) and not np.shares_memory(mapping, master_audio):
+                _release_audio_memmap(mapping, mappings)
+
         # 6. Streaming Delivery Preset or Lookahead Limiter
         has_explicit_dsp = bool(
             any(repair_flags.values())
@@ -3157,6 +3218,10 @@ def _run_smart_safe(
             mappings.append(limited_res.limited_waveform)
             master_final = limited_res.limited_waveform
 
+        for mapping in mappings[:]:
+            if isinstance(mapping, np.memmap) and not np.shares_memory(mapping, master_final):
+                _release_audio_memmap(mapping, mappings)
+
         # 7. Streaming Loudness & Encode (RF64-capable for >4 GiB outputs)
         tmp_out = workspace.root / "master.wav"
         out_buf_data = master_final if master_final.ndim == 2 else master_final.reshape(1, -1)
@@ -3175,6 +3240,11 @@ def _run_smart_safe(
             "selected_route": selected_route,
             "abstained": bool(decision.abstained or post_master_abstained),
             "post_master_verified": bool(not post_master_abstained),
+            **(
+                {"render_budget_fallback_from": over_budget_route}
+                if over_budget_route is not None
+                else {}
+            ),
             **(
                 {"post_master_failure_reason": stream_render_err or post_master_reason}
                 if post_master_abstained
@@ -3209,12 +3279,15 @@ def _run_smart_safe(
             true_peak_dbtp=source_loudness.true_peak_dbtp,
         )
         out_sha = hash_file(tmp_out)
-        out_samples = int(out_buf_data.shape[-1])
+        out_channels, out_samples = map(int, out_buf_data.shape)
+        for mapping in mappings[:]:
+            if isinstance(mapping, np.memmap):
+                _release_audio_memmap(mapping, mappings)
         out_stats = MediaStats(
             path=str(out_path),
             sha256=out_sha,
             samples=out_samples,
-            channels=int(out_buf_data.shape[0]),
+            channels=out_channels,
             sample_rate=out_sr,
             duration_s=out_samples / float(out_sr),
             integrated_lufs=final_loudness.integrated_lufs,

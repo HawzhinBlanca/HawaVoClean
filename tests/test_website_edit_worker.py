@@ -374,7 +374,9 @@ def test_v3_cancel_or_limits_reap_child_before_deleting_private_files(
         if reason == "cancel"
         else "Processing time limit reached. Your original is preserved."
         if reason == "time"
-        else "The local sound processor reached its resource limit. Your original is preserved."
+        else "The private processor reached its temporary storage limit. Your original is preserved."
+        if reason == "scratch"
+        else "The private processor reached its memory limit. Your original is preserved."
     )
     worker.client.close()
 

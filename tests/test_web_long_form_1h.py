@@ -5,13 +5,14 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import numpy as np
 import pytest
 import soundfile as sf
 
-from hawavoclean import auto_clean, website_edit, website_worker
+from hawavoclean import auto_clean, pipeline, website_edit, website_worker
 from hawavoclean.paths import ffmpeg_bin_path
 
 
@@ -64,6 +65,37 @@ def test_long_form_over_120s_streams_cleanly_in_auto_clean(tmp_path: Path) -> No
     measured = auto_clean._measure_file_streaming(out_dir / "result.wav")
     assert measured["true_peak_dbtp"] is not None
     assert measured["true_peak_dbtp"] <= -1.0 + 1e-6
+
+
+def test_streaming_render_rejects_projected_deadline_overrun(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Two 20-second blocks took four seconds. At that rate the 100-second
+    # file cannot finish within the eight-second render budget.
+    timestamps = iter((0.0, 0.0, 2.0, 4.0))
+    monkeypatch.setattr(pipeline, "time", SimpleNamespace(monotonic=lambda: next(timestamps)))
+    source = np.ones((1, 1000), dtype=np.float32)
+    destination = np.memmap(
+        tmp_path / "render.f32", dtype=np.float32, mode="w+", shape=source.shape
+    )
+    engine = SimpleNamespace(render_route_audio=lambda _, audio, *_a, **_kw: (audio, None))
+
+    result = pipeline._render_smart_safe_streaming(
+        engine=engine,
+        route_name="studio_pro",
+        source_2d=source,
+        source_sr=10,
+        target_sr=10,
+        dst=destination,
+        stereo_mode=None,
+        speaker_id=None,
+        allow_research_restore=False,
+        render_deadline=8.0,
+    )
+
+    assert result == pipeline._STREAM_RENDER_BUDGET_EXCEEDED
+    assert np.all(destination[:, :390] == 1.0)
+    assert np.count_nonzero(destination[:, 390:]) == 0
 
 
 def test_hires_96khz_and_flac_inputs_are_accepted(tmp_path: Path) -> None:
@@ -226,3 +258,24 @@ def test_worker_tus_resumable_upload_chunks_recovers_and_rejects_untrusted_origi
         worker._upload_storage_object(
             "audio-generated", "u/j/a/result.wav", artifact, deadline=1e18, heartbeat=_beat
         )
+
+
+@pytest.mark.parametrize(
+    ("seconds", "channels", "source_bytes", "expected"),
+    [
+        (5554, 2, 196_836_478, "PCM_24"),
+        (6600, 2, 2_000_000_000, "PCM_16"),
+        (7200, 2, 2_000_000_000, "PCM_16"),
+        (7200, 1, 2_000_000_000, "PCM_24"),
+    ],
+)
+def test_long_web_job_reserves_room_for_both_downloads(
+    seconds: int, channels: int, source_bytes: int, expected: str
+) -> None:
+    frames = seconds * 48_000
+    budget = auto_clean._long_form_artifact_budget(source_bytes)
+    subtype = auto_clean._choose_long_form_wav_subtype(frames, channels, budget)
+    assert subtype == expected
+    wav_bytes = frames * channels * (3 if subtype == "PCM_24" else 2) + 4096
+    assert wav_bytes <= auto_clean.MAX_ARTIFACT_BYTES
+    assert source_bytes + wav_bytes * 2 + 65536 + 8192 <= website_worker.MAX_JOB_BYTES

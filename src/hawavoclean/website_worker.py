@@ -27,6 +27,9 @@ import httpx
 import numpy as np
 import soundfile as sf
 
+from hawavoclean.auto_clean import MAX_JOB_BYTES as MAX_JOB_BYTES
+from hawavoclean.auto_clean import MAX_SCRATCH_BYTES as MAX_SCRATCH_BYTES
+
 _logger = logging.getLogger(__name__)
 _RPC_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _UUID_RE = re.compile(
@@ -106,8 +109,6 @@ _SENSITIVE_TEXT_RE = re.compile(
     r")"
 )
 MAX_GENERATED_BYTES = 2_000_000_000
-MAX_JOB_BYTES = 5_000_000_000
-MAX_SCRATCH_BYTES = 8 * 1024 * 1024 * 1024
 MAX_WORKER_RSS_KIB = 8 * 1024 * 1024
 MAX_AUTO_SECONDS = 3600
 MAX_EDIT_SECONDS = 3600
@@ -122,6 +123,7 @@ _IMPLEMENTATION_FILES = (
     "src/hawavoclean/website_edit.py",
     "src/hawavoclean/audio_listener.py",
     "src/hawavoclean/auto_clean.py",
+    "src/hawavoclean/pipeline.py",
     "src/hawavoclean/auto_strategy.py",
     "src/hawavoclean/auto_voice.py",
     "src/hawavoclean/auto_defects.py",
@@ -450,6 +452,21 @@ def scratch_bytes(directory: Path) -> int:
         if path.is_file():
             total += path.stat().st_size
     return total
+
+
+def _check_processing_resources(directory: Path, pid: int, rss_limit_kib: int, phase: str) -> None:
+    scratch = scratch_bytes(directory)
+    if scratch > MAX_SCRATCH_BYTES:
+        _logger.warning("audio_scratch_limit phase=%s bytes=%d", phase, scratch)
+        raise ValueError(
+            "The private processor reached its temporary storage limit. Your original is preserved."
+        )
+    rss = process_tree_rss_kib(pid)
+    if rss > rss_limit_kib:
+        _logger.warning("audio_memory_limit phase=%s rss_kib=%d", phase, rss)
+        raise ValueError(
+            "The private processor reached its memory limit. Your original is preserved."
+        )
 
 
 def process_tree_rss_kib(pid: int) -> int:
@@ -1655,13 +1672,7 @@ class Worker:
                         except (OSError, ValueError, AttributeError, TypeError):
                             pass
                     check(phase)
-                    if (
-                        scratch_bytes(directory) > MAX_SCRATCH_BYTES
-                        or process_tree_rss_kib(process.pid) > MAX_EDIT_RSS_KIB
-                    ):
-                        raise ValueError(
-                            "The local sound processor reached its resource limit. Your original is preserved."
-                        )
+                    _check_processing_resources(directory, process.pid, MAX_EDIT_RSS_KIB, phase)
                     time.sleep(0.5)
                 check("checking")
                 if scratch_bytes(directory) > MAX_SCRATCH_BYTES:
@@ -1823,13 +1834,7 @@ class Worker:
                             pass
                     if not self.active(job, phase):
                         raise ValueError("Cancelled or access revoked.")
-                    if (
-                        scratch_bytes(directory) > MAX_SCRATCH_BYTES
-                        or process_tree_rss_kib(process.pid) > MAX_WORKER_RSS_KIB
-                    ):
-                        raise ValueError(
-                            "The private processor reached its resource limit. Your original is preserved."
-                        )
+                    _check_processing_resources(directory, process.pid, MAX_WORKER_RSS_KIB, phase)
                     time.sleep(0.5)
                 if scratch_bytes(directory) > MAX_SCRATCH_BYTES:
                     raise ValueError("Processing scratch limit reached.")

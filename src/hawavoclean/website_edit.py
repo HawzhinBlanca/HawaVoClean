@@ -2243,12 +2243,14 @@ def _profile() -> dict[str, Any]:
     return value
 
 
-def _copy_exclusive(source: Path, destination: Path) -> None:
+def _move_cleanup_artifact(source: Path, destination: Path) -> None:
+    """Publish within the job directory without doubling large WAV artifacts."""
     if source.is_symlink() or not source.is_file() or source.stat().st_size > MAX_ARTIFACT_BYTES:
         raise ValueError("Invalid result artifact.")
-    with source.open("rb") as original, destination.open("xb") as result:
-        while block := original.read(65536):
-            result.write(block)
+    # Both directories are private staging directories on the same volume.
+    # Linking the completed file also preserves exclusive destination creation.
+    os.link(source, destination, follow_symlinks=False)
+    source.unlink()
 
 
 def _safe_provenance(value: dict[str, Any]) -> dict[str, Any]:
@@ -2654,10 +2656,10 @@ def _clean(
             clean_kwargs["time_range"] = plan.time_range
         child_manifest = run_auto_clean(source, child_out, **clean_kwargs)
         summary = json.loads((child_out / "summary.json").read_text())
-        _copy_exclusive(child_out / "reference.wav", out / "reference.wav")
+        _move_cleanup_artifact(child_out / "reference.wav", out / "reference.wav")
         result_name = child_manifest["result"]
         if result_name != "reference.wav":
-            _copy_exclusive(child_out / result_name, out / "result.wav")
+            _move_cleanup_artifact(child_out / result_name, out / "result.wav")
             result_name = "result.wav"
         summary.update(
             policy_revision=POLICY,

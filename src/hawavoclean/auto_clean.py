@@ -46,7 +46,12 @@ from hawavoclean.smart_safe.decision import Route
 
 MAX_INPUT_BYTES = 2_000_000_000
 MAX_ARTIFACT_BYTES = 2_000_000_000
-MAX_SCRATCH_BYTES = 8 * 1024 * 1024 * 1024
+MAX_JOB_BYTES = 5_000_000_000
+LONG_FORM_METADATA_RESERVE_BYTES = 1024 * 1024
+# At two hours of 48 kHz stereo, each float32 stage takes 2.76 GB.
+# A pinned reference, overlapping DSP/codec stages and the input share this
+# bounded disk allowance. The worker applies a separate process-tree RSS cap.
+MAX_SCRATCH_BYTES = 16 * 1024 * 1024 * 1024
 MAX_SECONDS = 7200
 SHORT_FORM_MAX_SECONDS = 120
 MAX_TIMEOUT_SECONDS = 3600
@@ -129,10 +134,18 @@ def _measure(audio: np.ndarray, sr: int) -> dict[str, float | None]:
     }
 
 
-def _choose_long_form_wav_subtype(frames: int, channels: int) -> str:
-    """Select PCM_24 when it fits cleanly inside MAX_ARTIFACT_BYTES, else PCM_16."""
-    pcm24_bytes = frames * max(1, channels) * 3 + 4096
-    return "PCM_24" if pcm24_bytes <= MAX_ARTIFACT_BYTES - 50_000_000 else "PCM_16"
+def _long_form_artifact_budget(source_bytes: int) -> int:
+    # A successful cleanup publishes both the canonical reference and its
+    # timeline-aligned result. Reserve room for both even before selection.
+    return min(
+        MAX_ARTIFACT_BYTES, (MAX_JOB_BYTES - source_bytes - LONG_FORM_METADATA_RESERVE_BYTES) // 2
+    )
+
+
+def _choose_long_form_wav_subtype(frames: int, channels: int, artifact_budget: int) -> str:
+    """Keep 24-bit WAV when the reference and result can both be delivered."""
+    pcm24_bytes = frames * channels * 3 + 4096
+    return "PCM_24" if pcm24_bytes <= artifact_budget - 50_000_000 else "PCM_16"
 
 
 def _measure_file_streaming(
@@ -1115,7 +1128,8 @@ def _run_long_form_auto_clean(
     channels = int(probe.channels)
     source_digest = str(probe.sha256)
     estimated_frames = max(1, int(math.ceil(max(0.0, float(probe.duration_s)) * out_sr)))
-    wav_subtype = _choose_long_form_wav_subtype(estimated_frames, channels)
+    artifact_budget = _long_form_artifact_budget(source.stat().st_size)
+    wav_subtype = _choose_long_form_wav_subtype(estimated_frames, channels, artifact_budget)
 
     reference_path = output_directory / "reference.wav"
     total_frames = 0
@@ -1153,8 +1167,8 @@ def _run_long_form_auto_clean(
 
     if total_frames <= 0:
         raise ValueError("Recording contains no decoded audio.")
-    if reference_path.stat().st_size > MAX_ARTIFACT_BYTES:
-        # Fallback to PCM_16 if container duration lied and PCM_24 exceeded MAX_ARTIFACT_BYTES.
+    if reference_path.stat().st_size > artifact_budget:
+        # Correct an underreported duration using the actual decoded data.
         if wav_subtype != "PCM_16":
             wav_subtype = "PCM_16"
             compact_ref = output_directory / "reference-compact.wav"
@@ -1168,8 +1182,8 @@ def _run_long_form_auto_clean(
                 check=check,
             )
             os.replace(compact_ref, reference_path)
-        else:
-            raise ValueError("Automatic artifact exceeds the delivery limit.")
+        if reference_path.stat().st_size > artifact_budget:
+            raise ValueError("Automatic artifacts exceed the recording’s delivery budget.")
 
     region_samples: tuple[int, int] | None = None
     if region is not None:
@@ -1264,6 +1278,8 @@ def _run_long_form_auto_clean(
 
         report = None
         try:
+            # Leave part of the job budget for full-file guards, WAV encoding and delivery.
+            now = time.monotonic()
             report = run_pipeline(
                 pipeline_input,
                 candidate_out,
@@ -1276,6 +1292,7 @@ def _run_long_form_auto_clean(
                 allow_research_restore=False,
                 delivery_preset=delivery_preset,
                 stereo_mode="auto",
+                smart_safe_render_deadline=now + 0.85 * (deadline - now),
             )
         except AmbiguousStereoError:
             if manual is None:
@@ -1300,12 +1317,26 @@ def _run_long_form_auto_clean(
             if manual is None:
                 chosen_route = str(restoration.get("selected_route", "preserve"))
                 abstained = bool(restoration.get("abstained", chosen_route == "preserve"))
+                slower_route = restoration.get("render_budget_fallback_from")
+                if isinstance(slower_route, str):
+                    declined.append(
+                        {
+                            "candidate": slower_route,
+                            "name": TREATMENT_NAMES.get(slower_route, slower_route),
+                            "reason": "The processor measured that this treatment would take too long.",
+                        }
+                    )
                 if isinstance(restoration.get("decision_sha256"), str):
                     decision_sha = str(restoration["decision_sha256"])
                 raw_cands = restoration.get("candidates", [])
                 if isinstance(raw_cands, list):
-                    for item in raw_cands[:6]:
-                        if isinstance(item, dict) and item.get("route") != chosen_route:
+                    for item in raw_cands:
+                        if len(declined) >= 6:
+                            break
+                        if isinstance(item, dict) and item.get("route") not in (
+                            chosen_route,
+                            slower_route,
+                        ):
                             reasons = item.get("reasons") or []
                             declined.append(
                                 {
@@ -1373,6 +1404,7 @@ def _run_long_form_auto_clean(
                         gain_linear=gain_linear,
                         check=check,
                     )
+                candidate_out.unlink()
                 final_measure = _measure_file_streaming(target_out, check=check)
                 final_peak = final_measure["true_peak_dbtp"]
                 if final_peak is not None and final_peak > -1.0 + 1e-6:
