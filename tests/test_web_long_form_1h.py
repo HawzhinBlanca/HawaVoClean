@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
 
 import httpx
@@ -205,6 +207,7 @@ def test_worker_tus_resumable_upload_chunks_recovers_and_rejects_untrusted_origi
     def handle(request: httpx.Request) -> httpx.Response:
         nonlocal injected_503
         if request.method == "POST" and request.url.path == "/storage/v1/upload/resumable":
+            assert request.url.host == "prototype.storage.supabase.co"
             assert request.headers["Tus-Resumable"] == "1.0.0"
             assert request.headers["Upload-Length"] == str(len(payload))
             assert request.headers["x-upsert"] == "false"
@@ -258,6 +261,51 @@ def test_worker_tus_resumable_upload_chunks_recovers_and_rejects_untrusted_origi
         worker._upload_storage_object(
             "audio-generated", "u/j/a/result.wav", artifact, deadline=1e18, heartbeat=_beat
         )
+
+
+def test_publication_sends_independent_large_wavs_together(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    both_started = Barrier(2, timeout=3)
+    finished: list[str] = []
+    heartbeats: list[bool] = []
+    artifacts = {
+        name: {"path": f"u/j/a/{name}", "bytes": 10_000_000}
+        for name in ("reference.wav", "result.wav")
+    }
+
+    def upload(
+        _bucket: str, _key: str, path: Path, _deadline: float, check: Callable[[], None]
+    ) -> None:
+        check()
+        both_started.wait()
+        check()
+        finished.append(path.name)
+
+    worker = website_worker.Worker("https://prototype.supabase.co", "test-only", "worker-secret")
+    with worker.client:
+        monkeypatch.setattr(worker, "_upload_storage_object", upload)
+        worker._publish_storage_artifacts(
+            tmp_path, artifacts, 1e18, lambda: heartbeats.append(True)
+        )
+    assert sorted(finished) == sorted(artifacts)
+    assert heartbeats == [True]
+
+
+def test_verification_heartbeat_is_paced_but_local_deadline_is_always_checked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = iter((1.0, 1.0, 1.1, 2.9, 3.1, 3.1, 4.0))
+    monkeypatch.setattr(website_worker, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    heartbeats: list[bool] = []
+    guard = website_worker._paced_job_check(lambda: heartbeats.append(True), 4.0)
+
+    for _ in range(4):
+        guard()
+
+    assert len(heartbeats) == 2
+    with pytest.raises(ValueError, match="Processing time limit reached"):
+        guard()
 
 
 @pytest.mark.parametrize(

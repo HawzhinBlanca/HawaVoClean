@@ -17,8 +17,10 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, suppress
 from pathlib import Path
+from threading import Event, Lock
 from typing import Any, cast
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -43,6 +45,7 @@ MAX_SEPARATION_SECONDS = 180
 MIN_REGION_SECONDS = 0.05
 TUS_THRESHOLD_BYTES = 6 * 1024 * 1024
 TUS_CHUNK_BYTES = 6 * 1024 * 1024
+WORKER_HEARTBEAT_SECONDS = 2.0
 ALLOWED_CONTENT_TYPES = frozenset(
     {
         "audio/wav",
@@ -467,6 +470,30 @@ def _check_processing_resources(directory: Path, pid: int, rss_limit_kib: int, p
         raise ValueError(
             "The private processor reached its memory limit. Your original is preserved."
         )
+
+
+def _paced_job_check(check: Callable[[], None], deadline: float) -> Callable[[], None]:
+    """Check the deadline locally on every block and renew a shared lease at most every two seconds."""
+    next_check = 0.0
+    lock = Lock()
+
+    def paced_check() -> None:
+        nonlocal next_check
+        with lock:
+            now = time.monotonic()
+            if now >= deadline:
+                raise ValueError("Processing time limit reached. Your original is preserved.")
+            if now >= next_check:
+                check()
+                next_check = time.monotonic() + WORKER_HEARTBEAT_SECONDS
+
+    return paced_check
+
+
+def _report_job_stage(kind: str, stage: str, started: float) -> float:
+    now = time.monotonic()
+    print(f"audio_job_stage kind={kind} stage={stage} seconds={now - started:.2f}", file=sys.stderr)
+    return now
 
 
 def process_tree_rss_kib(pid: int) -> int:
@@ -1481,27 +1508,46 @@ class Worker:
         )
         heartbeat()
         create_timeout = httpx.Timeout(connect=15.0, read=60.0, write=60.0, pool=15.0)
+        api_host = self.client.base_url.host
+        project = re.fullmatch(r"([a-z0-9-]+)\.supabase\.co", api_host)
+        direct_host = f"{project[1]}.storage.supabase.co" if project else api_host
+        tus_endpoint = "/storage/v1/upload/resumable"
+        upload_host = direct_host
+        create_headers = {
+            "Tus-Resumable": "1.0.0",
+            "Upload-Length": str(total_size),
+            "Upload-Metadata": metadata,
+            "x-upsert": "false",
+        }
         create_resp = self.client.post(
-            "/storage/v1/upload/resumable",
-            headers={
-                "Tus-Resumable": "1.0.0",
-                "Upload-Length": str(total_size),
-                "Upload-Metadata": metadata,
-                "x-upsert": "false",
-            },
-            timeout=create_timeout,
+            f"https://{upload_host}{tus_endpoint}", headers=create_headers, timeout=create_timeout
         )
+        # Retry only when the endpoint rejected creation without an upload URL.
+        if (
+            upload_host != api_host
+            and create_resp.status_code in (404, 405, 421)
+            and not create_resp.headers.get("Location")
+        ):
+            heartbeat()
+            upload_host = api_host
+            create_resp = self.client.post(
+                tus_endpoint, headers=create_headers, timeout=create_timeout
+            )
         create_resp.raise_for_status()
         location = create_resp.headers.get("Location") or create_resp.headers.get("location")
         if not location:
             raise RuntimeError("Resumable upload did not return a Location header.")
         parsed = urlsplit(location)
-        if parsed.scheme or parsed.netloc:
-            if parsed.scheme != "https" or parsed.netloc != self.client.base_url.host:
-                raise ValueError("Resumable upload returned an untrusted origin.")
-            tus_target = parsed.path + (f"?{parsed.query}" if parsed.query else "")
-        else:
-            tus_target = location if location.startswith("/") else "/" + location
+        if (parsed.scheme or parsed.netloc) and (
+            parsed.scheme != "https" or parsed.netloc not in (api_host, upload_host)
+        ):
+            raise ValueError("Resumable upload returned an untrusted origin.")
+        target_path = "/" + parsed.path.lstrip("/")
+        if not target_path.startswith(tus_endpoint + "/") or parsed.fragment:
+            raise ValueError("Resumable upload returned an untrusted path.")
+        tus_target = f"https://{parsed.netloc or upload_host}{target_path}" + (
+            f"?{parsed.query}" if parsed.query else ""
+        )
 
         offset = 0
         with file_path.open("rb") as stream:
@@ -1512,7 +1558,7 @@ class Worker:
                 stream.seek(offset)
                 chunk = stream.read(TUS_CHUNK_BYTES)
                 if not chunk:
-                    break
+                    raise RuntimeError("Result ended before the resumable upload was complete.")
                 uploaded_chunk = False
                 for attempt_idx in range(4):
                     try:
@@ -1535,14 +1581,17 @@ class Worker:
                         next_offset_hdr = patch_resp.headers.get(
                             "Upload-Offset"
                         ) or patch_resp.headers.get("upload-offset")
-                        offset = (
+                        next_offset = (
                             int(next_offset_hdr)
                             if next_offset_hdr is not None
                             else offset + len(chunk)
                         )
+                        if next_offset != offset + len(chunk):
+                            raise ValueError("Resumable upload returned an invalid offset.")
+                        offset = next_offset
                         uploaded_chunk = True
                         break
-                    except (httpx.HTTPError, ValueError):
+                    except (httpx.HTTPError, ValueError) as error:
                         if attempt_idx == 3 or time.monotonic() >= deadline:
                             raise
                         time.sleep(min(8.0, float(1 << attempt_idx)))
@@ -1557,14 +1606,55 @@ class Worker:
                                 "Upload-Offset"
                             ) or head_resp.headers.get("upload-offset")
                             if srv_off is not None:
-                                offset = int(srv_off)
+                                recovered_offset = int(srv_off)
+                                if not offset <= recovered_offset <= offset + len(chunk):
+                                    raise ValueError(
+                                        "Resumable upload returned an invalid offset."
+                                    ) from error
+                                offset = recovered_offset
                                 stream.seek(offset)
                                 chunk = stream.read(TUS_CHUNK_BYTES)
                                 if not chunk:
-                                    uploaded_chunk = True
+                                    uploaded_chunk = offset == total_size
                                     break
                 if not uploaded_chunk:
                     raise RuntimeError("Resumable upload chunk failed.")
+
+    def _publish_storage_artifacts(
+        self,
+        directory: Path,
+        artifacts: dict[str, dict[str, Any]],
+        deadline: float,
+        check: Callable[[], None],
+    ) -> None:
+        heartbeat = _paced_job_check(check, deadline)
+        stopped = Event()
+
+        def verify_active() -> None:
+            if stopped.is_set():
+                raise ValueError("Another result upload could not be completed.")
+            heartbeat()
+
+        def upload(name: str, artifact: dict[str, Any]) -> None:
+            self._upload_storage_object(
+                "audio-generated", artifact["path"], directory / name, deadline, verify_active
+            )
+
+        if sum(artifact["bytes"] > TUS_THRESHOLD_BYTES for artifact in artifacts.values()) < 2:
+            for name, artifact in artifacts.items():
+                upload(name, artifact)
+            return
+
+        # Only independent objects run concurrently; chunks of each TUS upload stay ordered.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pending = [pool.submit(upload, name, artifact) for name, artifact in artifacts.items()]
+            try:
+                for result in as_completed(pending):
+                    result.result()
+            finally:
+                stopped.set()
+                for result in pending:
+                    result.cancel()
 
     def run_edit_job(self, job: dict[str, Any]) -> bool:
         owner, job_id, attempt = (str(UUID(job[key])) for key in ("owner_id", "id", "attempt"))
@@ -1613,6 +1703,7 @@ class Worker:
                         request["audio_evidence"] = audio_evidence
                     if len(json.dumps(request, allow_nan=False).encode()) > MAX_REQUEST_BYTES:
                         raise ValueError("The local audio request exceeds its context limit.")
+                stage_started = time.monotonic()
                 size = self._download_storage_object(
                     "/storage/v1/object/authenticated/audio-prototype/" + prefix + "/input.wav",
                     source,
@@ -1621,6 +1712,7 @@ class Worker:
                 )
                 if size == 0:
                     raise ValueError("Choose a non-empty recording.")
+                stage_started = _report_job_stage("edit", "input_transfer", stage_started)
                 digest = file_digest(source)
                 request_file = directory / "request.json"
                 with os.fdopen(
@@ -1674,6 +1766,7 @@ class Worker:
                     check(phase)
                     _check_processing_resources(directory, process.pid, MAX_EDIT_RSS_KIB, phase)
                     time.sleep(0.5)
+                stage_started = _report_job_stage("edit", "engine", stage_started)
                 check("checking")
                 if scratch_bytes(directory) > MAX_SCRATCH_BYTES:
                     raise ValueError("The sound processing scratch limit was reached.")
@@ -1684,19 +1777,21 @@ class Worker:
                     clarification, message = True, summary["question"]
                 elif process.returncode == 0:
                     summary, manifest, artifacts = collect_edit_artifacts(
-                        output, source, digest, f"{prefix}/{attempt}", profile, check
+                        output,
+                        source,
+                        digest,
+                        f"{prefix}/{attempt}",
+                        profile,
+                        _paced_job_check(lambda: check("checking"), deadline),
                     )
                     if summary.get("parent_job_id") != request.get("parent_job_id"):
                         raise ValueError("Parent job reference does not match this request.")
-                    for name, artifact in artifacts.items():
-                        self._upload_storage_object(
-                            "audio-generated",
-                            artifact["path"],
-                            output / name,
-                            deadline,
-                            lambda: check("publishing"),
-                        )
+                    stage_started = _report_job_stage("edit", "verification", stage_started)
+                    self._publish_storage_artifacts(
+                        output, artifacts, deadline, lambda: check("publishing")
+                    )
                     check("publishing")
+                    _report_job_stage("edit", "publication", stage_started)
                     succeeded = True
                     message = (
                         "Your recording explanation is ready."
@@ -1774,6 +1869,7 @@ class Worker:
                     if time.monotonic() >= deadline or not self.active(job, phase_name):
                         raise ValueError("Cancelled, expired, or processing time limit reached.")
 
+                stage_started = time.monotonic()
                 size = self._download_storage_object(
                     "/storage/v1/object/authenticated/audio-prototype/" + prefix + "/input.wav",
                     source,
@@ -1782,6 +1878,7 @@ class Worker:
                 )
                 if not size:
                     raise ValueError("Choose a non-empty recording.")
+                stage_started = _report_job_stage("auto", "input_transfer", stage_started)
                 output_directory = directory / "result"
                 output_directory.mkdir()
                 env = {
@@ -1836,6 +1933,7 @@ class Worker:
                         raise ValueError("Cancelled or access revoked.")
                     _check_processing_resources(directory, process.pid, MAX_WORKER_RSS_KIB, phase)
                     time.sleep(0.5)
+                stage_started = _report_job_stage("auto", "engine", stage_started)
                 if scratch_bytes(directory) > MAX_SCRATCH_BYTES:
                     raise ValueError("Processing scratch limit reached.")
                 if process.returncode != 0:
@@ -1896,7 +1994,8 @@ class Worker:
                     from hawavoclean.auto_clean import _measure_file_streaming
 
                     measured = _measure_file_streaming(
-                        output_directory / result_name, check=lambda: _auto_check("checking")
+                        output_directory / result_name,
+                        check=_paced_job_check(lambda: _auto_check("checking"), deadline),
                     )
                     peak = measured["true_peak_dbtp"]
                     if peak is None or peak > -1.0 + 0.000001:
@@ -1914,16 +2013,13 @@ class Worker:
                     "reconstruction_applied": applied,
                     "source_sha256": file_digest(source),
                 }
-                for name, artifact in artifacts.items():
-                    self._upload_storage_object(
-                        "audio-generated",
-                        artifact["path"],
-                        output_directory / name,
-                        deadline,
-                        lambda: _auto_check("publishing"),
-                    )
+                stage_started = _report_job_stage("auto", "verification", stage_started)
+                self._publish_storage_artifacts(
+                    output_directory, artifacts, deadline, lambda: _auto_check("publishing")
+                )
                 if not self.active(job, "publishing"):
                     raise ValueError("Cancelled or access revoked.")
+                _report_job_stage("auto", "publication", stage_started)
                 succeeded = True
                 message = (
                     "Original preserved: no safe improvement was established."
