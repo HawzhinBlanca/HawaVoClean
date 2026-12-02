@@ -2339,3 +2339,16 @@ def test_less_keeps_prior_edit_region() -> None:
     )
     assert plan.time_range == region
     assert plan.strength < 0.6
+
+
+def test_protected_pause_measures_the_least_improved_channel(tmp_path: Path) -> None:
+    sr = 16000
+    rng = np.random.default_rng(41)
+    samples = rng.normal(0, 0.012, (2 * sr, 2))
+    before, after = tmp_path / "before.wav", tmp_path / "after.wav"
+    sf.write(before, samples, sr, subtype="FLOAT")
+    region = {"start_s": 0.25, "end_s": 1.75}
+    sf.write(after, samples * np.array([0.5, 1.0]), sr, subtype="FLOAT")
+    assert edit._pause_reduction_db(before, after, region) == pytest.approx(0, abs=0.0001)
+    sf.write(after, samples * 0.5, sr, subtype="FLOAT")
+    assert edit._pause_reduction_db(before, after, region) == pytest.approx(6.0206, abs=0.001)

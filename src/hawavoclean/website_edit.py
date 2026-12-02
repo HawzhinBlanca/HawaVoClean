@@ -2709,6 +2709,23 @@ def _explain(
     }
 
 
+def _pause_reduction_db(reference: Path, result: Path, region: dict[str, float]) -> float:
+    """Measure the change in the verified noise-only pause on the least-improved channel."""
+    powers = []
+    for path in (reference, result):
+        with sf.SoundFile(path) as audio:
+            frames = round((region["end_s"] - region["start_s"]) * audio.samplerate)
+            if not 0 < frames <= audio.samplerate * 8:
+                raise ValueError("Invalid protected pause length.")
+            audio.seek(round(region["start_s"] * audio.samplerate))
+            samples = audio.read(frames, dtype="float64", always_2d=True)
+            if len(samples) != frames or not np.isfinite(samples).all():
+                raise ValueError("Incomplete protected pause.")
+            powers.append(np.mean(samples**2, axis=0))
+    before, after = powers
+    return float(np.min(10 * np.log10(np.maximum(before, 1e-24) / np.maximum(after, 1e-24))))
+
+
 def _clean(
     source: Path,
     out: Path,
@@ -2745,8 +2762,29 @@ def _clean(
             clean_kwargs["time_range"] = plan.time_range
         child_manifest = run_auto_clean(source, child_out, **clean_kwargs)
         summary = json.loads((child_out / "summary.json").read_text())
-        _move_cleanup_artifact(child_out / "reference.wav", out / "reference.wav")
         result_name = child_manifest["result"]
+        if (
+            plan.provider == "protected_region"
+            and plan.time_range
+            and result_name != "reference.wav"
+        ):
+            reduction = _pause_reduction_db(
+                child_out / "reference.wav", child_out / result_name, plan.time_range
+            )
+            if reduction < 1.0:
+                # This route promises an audible change to a noise-only gap. Keep
+                # the original if the candidate barely changes the measured floor.
+                child_manifest.update(outcome="preserved_original", result="reference.wav")
+                result_name = "reference.wav"
+                summary = {
+                    "version": 1,
+                    "sourceDigest": summary["sourceDigest"],
+                    "outcome": "preserved_original",
+                    "selectedCandidate": "preserve",
+                    "message": "Original kept. The trial reduced the measured noise by less than 1 dB in the selected pause.",
+                    "listen_match": {"original_gain_db": 0.0, "result_gain_db": 0.0},
+                }
+        _move_cleanup_artifact(child_out / "reference.wav", out / "reference.wav")
         if result_name != "reference.wav":
             _move_cleanup_artifact(child_out / result_name, out / "result.wav")
             result_name = "result.wav"
