@@ -1133,6 +1133,7 @@ def _run_long_form_auto_clean(
     manual: dict[str, Any] | None,
     region: dict[str, float] | None,
     dialogue: str | None = None,
+    solo_repair: bool = False,
     deadline: float,
     check: Callable[[], None],
     phase: Callable[[str], None],
@@ -1221,6 +1222,14 @@ def _run_long_form_auto_clean(
 
     source_measure = _measure_file_streaming(reference_path, check=check)
     check()
+
+    if solo_repair:
+        from hawavoclean.finishing.solo_repair import finish_solo_repair
+
+        phase("processing")
+        return finish_solo_repair(
+            reference_path, region_samples, source_digest, check, source_measure
+        )
 
     if dialogue is not None:
         from hawavoclean.finishing.web_dialogue import finish_dialogue
@@ -1631,6 +1640,7 @@ def run_auto_clean(
     *,
     delivery: str = "natural",
     dialogue: str | None = None,
+    solo_repair: bool = False,
     allow_reconstruction: bool = False,
     timeout_s: float = 300,
     check_cancel: Callable[[], None] | None = None,
@@ -1705,11 +1715,20 @@ def run_auto_clean(
         or probe.sample_rate > 48000
         or source.stat().st_size > 48 * 1024 * 1024
     )
-    if use_long_form or dialogue is not None:
+    if solo_repair:
+        from hawavoclean.finishing.solo_repair import SELECT_PHRASE, SoloRepairUnavailable
+
+        if manual is not None or dialogue is not None or allow_reconstruction:
+            raise ValueError("Local solo repair must be requested as a separate edit.")
+        length = region["end_s"] - region["start_s"] if region else probe.duration_s
+        if length < 0.99 or length > 10.05:
+            raise SoloRepairUnavailable(SELECT_PHRASE)
+    if use_long_form or dialogue is not None or solo_repair:
         return _run_long_form_auto_clean(
             source=source,
             probe=probe,
             dialogue=dialogue,
+            solo_repair=solo_repair,
             output_directory=output_directory,
             delivery=delivery,
             allow_reconstruction=allow_reconstruction,

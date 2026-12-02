@@ -58,6 +58,7 @@ from hawavoclean.auto_clean import (
     _validated_time_range,
     run_auto_clean,
 )
+from hawavoclean.finishing.solo_repair import SoloRepairUnavailable
 from hawavoclean.hashing import hash_file
 from hawavoclean.separation.runtime import separate_audio
 
@@ -1791,6 +1792,44 @@ def resolve_plan(
 
     plan_message = request.message
     span, stripped, problem = _extract_time_range(request.message, None)
+    # Only an explicit imperative can select the single-speaker repair model.
+    repair_text = stripped if span else request.message
+    named = r"(?:nvidia[ ]+)?re[-‐‑ ]?use"
+    action = r"(?:use|apply|run|try|test|repair|restore|fix|enhance)"
+    words = r"(?:the|this|my|a|that|selected|damaged|distorted|muffled|local|solo|single|speaker|voice|speech|audio|recording|clip|phrase|passage|section|repair|with|using|for|on|to|in|of|here)"
+    normalized = " ".join(repair_text.lower().strip(" .!?").split())
+    named_request = re.fullmatch(
+        rf"(?:please )?(?:{action} )?(?:{words} )*{named}(?: {words})*(?: please)?", normalized
+    )
+    solo_request = re.fullmatch(
+        r"(?:please )?(?:repair|restore|fix) (?:my |the |this |a )?(?:damaged |distorted |muffled )?"
+        r"(?:solo|single[- ]speaker) (?:voice|speech|phrase|recording)(?: locally)?",
+        normalized,
+    )
+    if named_request or solo_request:
+        if problem:
+            raise NeedsClarification(problem)
+        if span:
+            typed = {"start_s": span.start_s, "end_s": span.end_s}
+            if validated_region and validated_region != typed:
+                raise NeedsClarification(
+                    "Choose one consistent start and end time for voice repair."
+                )
+            validated_region = typed
+        return EditPlan(
+            "clean",
+            None,
+            "reuse",
+            1.0,
+            "solo_repair_rules",
+            "Repair one damaged solo phrase with local NVIDIA RE-USE.",
+            "Explicit local solo repair request.",
+            time_range=validated_region,
+        )
+    if re.search(rf"\b{named}\b", normalized):
+        raise NeedsClarification(
+            "For local voice repair, select a solo phrase and say ‘Use RE-USE’. For standard cleanup say ‘Clean this recording’."
+        )
     allow_regions = allow_regional_cleanup or allow_span_separation
     if allow_regions:
         if problem:
@@ -2629,15 +2668,28 @@ def run_website_edit(
             ) and plan.provider != "audio_listener":
                 _unload_chat(check)
             if plan.operation == "clean":
-                manifest = _clean(
-                    source,
-                    output_directory,
-                    plan,
-                    phase,
-                    check,
-                    deadline,
-                    parent_job_id=validated_parent_job_id,
-                )
+                try:
+                    manifest = _clean(
+                        source,
+                        output_directory,
+                        plan,
+                        phase,
+                        check,
+                        deadline,
+                        parent_job_id=validated_parent_job_id,
+                    )
+                except SoloRepairUnavailable as exc:
+                    summary = {
+                        "version": 1,
+                        "policy_revision": POLICY,
+                        "outcome": "needs_clarification",
+                        "needs_clarification": True,
+                        "question": str(exc),
+                        "cloud_ai": False,
+                        "reconstruction_applied": False,
+                    }
+                    _json(output_directory / "summary.json", summary)
+                    return summary
             else:
                 manifest = _separate(
                     source,
@@ -2817,7 +2869,7 @@ def _clean(
             "allow_reconstruction": False,
             "manual_plan": (
                 None
-                if plan.cleanup_profile == "auto"
+                if plan.cleanup_profile in {"auto", "reuse"}
                 else {"profile": plan.cleanup_profile, "strength": plan.strength}
             ),
             "timeout_s": min(MAX_TIMEOUT_SECONDS, deadline - time.monotonic()),
@@ -2825,6 +2877,8 @@ def _clean(
         }
         if plan.time_range is not None:
             clean_kwargs["time_range"] = plan.time_range
+        if plan.cleanup_profile == "reuse":
+            clean_kwargs["solo_repair"] = True
         if plan.dialogue is not None:
             clean_kwargs["dialogue"] = plan.dialogue
         child_manifest = run_auto_clean(source, child_out, **clean_kwargs)

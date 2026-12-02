@@ -112,3 +112,15 @@ after navigation reliably, while a subsequent `downloadMedia` call timed out.
 Reloading the completed job and loading its previews allowed each original and
 stem download to be verified. No browser security settings were changed; this
 observation is not a claim about every browser's download behavior.
+
+### Optional solo voice repair
+
+In the website chat, “Use RE-USE” repairs a short uploaded voice clip. “Use RE-USE from 0:02 to 0:08” or an existing player selection targets that passage on the original timeline. The opt-in takes one 1–10 second mono or dual-mono phrase, the speaker detector's single-window duration. A second speaker, overlapping voices, insufficient speech or missing local assets produces a clarification. Speaker detection is an estimate. Automatic cleanup and ordinary cleanup chat do not select the model.
+
+The worker runs the full-precision NVIDIA NemotronLabs RE-USE model on its CPU. The voice_repair report identifies that enhancement separately from the optional LavaSR bandwidth reconstruction flag. No cloud model or audio upload to a model vendor is involved. Canonical audio outside a selection is copied; if that audio would exceed the website's output ceiling the user can export the solo clip separately.
+
+Local runtime for the deployed Apple Silicon worker:
+
+- Install the speech executable and libspeech.4.dylib from [speech.cpp v0.10.1](https://github.com/nyosegawa/speech.cpp/releases/tag/v0.10.1) into .local-ai/models/solo-repair.
+- Place the [F32 RE-USE weights](https://huggingface.co/sakasegawa/NVIDIA-NemotronLabs-RE-USE-GGUF) there as model.gguf, retaining the OpenMDW-1.1 license and notices.
+- Place the [MIT speaker segmentation export](https://huggingface.co/onnx-community/pyannote-segmentation-3.0/blob/main/onnx/model.onnx) there as segmentation.onnx. The existing private .local-ai/bench-env/bin/python runs the isolated speaker check with NumPy, SciPy, SoundFile and ONNX Runtime. The worker checks the asset hashes before processing. Model files and recordings stay outside Git.
