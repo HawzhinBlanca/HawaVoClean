@@ -23,6 +23,7 @@ from hawavoclean.finishing.solo_repair import (
     _run,
 )
 from hawavoclean.hashing import hash_file
+from hawavoclean.paths import ffmpeg_bin_path
 
 Array = np.ndarray[Any, Any]
 Check = Callable[[], None]
@@ -172,9 +173,12 @@ def finish_selective(
     with tempfile.TemporaryDirectory(dir=out) as temporary, sf.SoundFile(reference) as reader:
         scratch = Path(temporary)
         rate = reader.samplerate
+        decoder = ffmpeg_bin_path()
+        if decoder is None:
+            raise SoloRepairUnavailable("The local audio decoder is unavailable.")
         if _run(
             [
-                "ffmpeg",
+                decoder,
                 "-nostdin",
                 "-loglevel",
                 "error",
