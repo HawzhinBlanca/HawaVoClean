@@ -133,6 +133,8 @@ _IMPLEMENTATION_FILES = (
     "src/hawavoclean/auto_voice.py",
     "src/hawavoclean/finishing/web_dialogue.py",
     "src/hawavoclean/finishing/solo_repair.py",
+    "src/hawavoclean/finishing/selective_repair.py",
+    "src/hawavoclean/finishing/selective_scan.py",
     "src/hawavoclean/finishing/solo_speaker_check.py",
     "src/hawavoclean/auto_defects.py",
     ".local-ai/audioghost-ai/backend/workers/__init__.py",
@@ -1117,6 +1119,18 @@ def collect_edit_artifacts(
         if outcome == "processed" and name != "reference.wav":
             from hawavoclean.auto_clean import _measure_file_streaming
 
+            if (
+                operation == "clean"
+                and name == "result.wav"
+                and summary.get("selectedCandidate") == "selective_reuse"
+                and summary.get("requested_cleanup", {}).get("profile") == "selective_reuse"
+            ):
+                from hawavoclean.finishing.selective_repair import verify_selective_samples
+
+                verify_selective_samples(
+                    directory / "reference.wav", path, summary["voice_repair"]["regions"], check
+                )
+                continue
             measured = _measure_file_streaming(path, check=check, measure_loudness=False)
             peak = measured["true_peak_dbtp"]
             if peak is None or peak > -1.0 + 0.000001:

@@ -103,3 +103,33 @@ def test_cancelled_repair_does_not_retry_cpu(
     monkeypatch.setattr(repair, "_run", cancel)
     with pytest.raises(TimeoutError, match="cancelled"):
         repair._render_phrase(tmp_path / "in.wav", tmp_path / "wet.wav", 16000, 16000, lambda: None)
+
+
+def test_selective_requires_explicit_full_recording_request() -> None:
+    text = "Use selective RE-USE on the full recording. Repair only damaged solo speech and keep the second voice natural"
+    assert edit.resolve_plan(text).cleanup_profile == "selective_reuse"
+    assert edit.resolve_plan("Use selective RE-USE").provider == "selective_repair_rules"
+    for other in ("Don't use selective RE-USE", "Use selective RE-USE on both speakers"):
+        with pytest.raises(edit.NeedsClarification):
+            edit.resolve_plan(other)
+    with pytest.raises(edit.NeedsClarification):
+        edit.resolve_plan(text, time_range={"start_s": 1, "end_s": 6})
+
+
+def test_selective_output_verifies_protected_pcm(tmp_path: Path) -> None:
+    from hawavoclean.finishing.selective_repair import verify_selective_samples
+
+    rate = 16000
+    original = np.zeros(rate * 3, dtype=np.float32)
+    original[:rate] = 0.99
+    result = original.copy()
+    result[rate : 2 * rate] = 0.04
+    reference, repaired = tmp_path / "reference.wav", tmp_path / "result.wav"
+    sf.write(reference, original, rate)
+    sf.write(repaired, result, rate)
+    regions = [{"lo": rate, "hi": 2 * rate}]
+    verify_selective_samples(reference, repaired, regions, lambda: None)
+    result[2 * rate + 3] = 0.01
+    sf.write(repaired, result, rate)
+    with pytest.raises(ValueError, match="outside"):
+        verify_selective_samples(reference, repaired, regions, lambda: None)

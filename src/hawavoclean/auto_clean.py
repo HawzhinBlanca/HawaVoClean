@@ -1134,6 +1134,7 @@ def _run_long_form_auto_clean(
     region: dict[str, float] | None,
     dialogue: str | None = None,
     solo_repair: bool = False,
+    selective_repair: bool = False,
     deadline: float,
     check: Callable[[], None],
     phase: Callable[[str], None],
@@ -1222,6 +1223,12 @@ def _run_long_form_auto_clean(
 
     source_measure = _measure_file_streaming(reference_path, check=check)
     check()
+
+    if selective_repair:
+        from hawavoclean.finishing.selective_repair import finish_selective
+
+        phase("processing")
+        return finish_selective(reference_path, source_digest, check, source_measure)
 
     if solo_repair:
         from hawavoclean.finishing.solo_repair import finish_solo_repair
@@ -1641,6 +1648,7 @@ def run_auto_clean(
     delivery: str = "natural",
     dialogue: str | None = None,
     solo_repair: bool = False,
+    selective_repair: bool = False,
     allow_reconstruction: bool = False,
     timeout_s: float = 300,
     check_cancel: Callable[[], None] | None = None,
@@ -1723,12 +1731,15 @@ def run_auto_clean(
         length = region["end_s"] - region["start_s"] if region else probe.duration_s
         if length < 0.99 or length > 10.05:
             raise SoloRepairUnavailable(SELECT_PHRASE)
-    if use_long_form or dialogue is not None or solo_repair:
+    if selective_repair and (region or manual or dialogue or solo_repair or allow_reconstruction):
+        raise ValueError("Selective RE-USE requires a separate full-recording request.")
+    if use_long_form or dialogue is not None or solo_repair or selective_repair:
         return _run_long_form_auto_clean(
             source=source,
             probe=probe,
             dialogue=dialogue,
             solo_repair=solo_repair,
+            selective_repair=selective_repair,
             output_directory=output_directory,
             delivery=delivery,
             allow_reconstruction=allow_reconstruction,

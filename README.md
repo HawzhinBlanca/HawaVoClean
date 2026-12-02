@@ -28,6 +28,8 @@ perceptual quality remains experimental. See the
 [live integration evidence](integration/AUDIO-EDIT-STATUS.md) and
 [implementation and setup notes](docs/audio-assistant-implementation.md).
 
+In the website’s **Ask for a change** chat, enter **Use selective RE-USE** to check a long recording. It repairs noisy solo phrases of the opening speaker only when the local processor can distinguish that voice from another speaker, verify the phrase and measure an improvement. The result lists listening timestamps. Other audio stays sample-identical to the decoded original. If nothing qualifies, the original is returned. Automatic cleanup is still the default.
+
 **Three enhancement cores, honestly labelled.** The default production core
 is a decision-directed spectral Wiener filter — classical DSP, gentle,
 guarded strictly. The optional **studio profile** uses a real neural model:

@@ -1463,6 +1463,7 @@ def _normalize_previous_result(previous_result: dict[str, Any]) -> dict[str, Any
         "delivery",
         "auto",
         "preserve",
+        "selective_reuse",
     }
     if profile not in allowed_profiles:
         raise ValueError("Unsupported previous cleanup profile.")
@@ -1798,6 +1799,25 @@ def resolve_plan(
     action = r"(?:use|apply|run|try|test|repair|restore|fix|enhance)"
     words = r"(?:the|this|my|a|that|selected|damaged|distorted|muffled|local|solo|single|speaker|voice|speech|audio|recording|clip|phrase|passage|section|repair|with|using|for|on|to|in|of|here)"
     normalized = " ".join(repair_text.lower().strip(" .!?").split())
+    selective_request = re.fullmatch(
+        rf"(?:please )?(?:use |apply |run |try )?selective {named}"
+        r"(?: (?:on|for|across) (?:this |the |my )?(?:full |long |whole )?recording)?"
+        r"(?:[,.; ]+repair only damaged solo speech)?"
+        r"(?:[,.; ]+(?:and )?keep (?:the )?second voice natural)?",
+        normalized,
+    )
+    if selective_request:
+        if problem or span or validated_region:
+            raise NeedsClarification("Turn off passage targeting for selective RE-USE.")
+        return EditPlan(
+            "clean",
+            None,
+            "selective_reuse",
+            1.0,
+            "selective_repair_rules",
+            "Repair only verified damaged solo phrases of the opening voice.",
+            "Explicit local full-recording repair request.",
+        )
     named_request = re.fullmatch(
         rf"(?:please )?(?:{action} )?(?:{words} )*{named}(?: {words})*(?: please)?", normalized
     )
@@ -1828,7 +1848,7 @@ def resolve_plan(
         )
     if re.search(rf"\b{named}\b", normalized):
         raise NeedsClarification(
-            "For local voice repair, select a solo phrase and say ‘Use RE-USE’. For standard cleanup say ‘Clean this recording’."
+            "For local voice repair, select a solo phrase and say ‘Use RE-USE’. For a long recording, say ‘Use selective RE-USE’ to repair damaged solo phrases of the opening voice."
         )
     allow_regions = allow_regional_cleanup or allow_span_separation
     if allow_regions:
@@ -2869,7 +2889,7 @@ def _clean(
             "allow_reconstruction": False,
             "manual_plan": (
                 None
-                if plan.cleanup_profile in {"auto", "reuse"}
+                if plan.cleanup_profile in {"auto", "reuse", "selective_reuse"}
                 else {"profile": plan.cleanup_profile, "strength": plan.strength}
             ),
             "timeout_s": min(MAX_TIMEOUT_SECONDS, deadline - time.monotonic()),
@@ -2877,6 +2897,8 @@ def _clean(
         }
         if plan.time_range is not None:
             clean_kwargs["time_range"] = plan.time_range
+        if plan.cleanup_profile == "selective_reuse":
+            clean_kwargs["selective_repair"] = True
         if plan.cleanup_profile == "reuse":
             clean_kwargs["solo_repair"] = True
         if plan.dialogue is not None:
