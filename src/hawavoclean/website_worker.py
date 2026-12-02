@@ -131,6 +131,7 @@ _IMPLEMENTATION_FILES = (
     "src/hawavoclean/pipeline.py",
     "src/hawavoclean/auto_strategy.py",
     "src/hawavoclean/auto_voice.py",
+    "src/hawavoclean/finishing/web_dialogue.py",
     "src/hawavoclean/auto_defects.py",
     ".local-ai/audioghost-ai/backend/workers/__init__.py",
     ".local-ai/audioghost-ai/backend/workers/compat.py",

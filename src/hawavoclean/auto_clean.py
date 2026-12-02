@@ -1132,6 +1132,7 @@ def _run_long_form_auto_clean(
     allow_reconstruction: bool,
     manual: dict[str, Any] | None,
     region: dict[str, float] | None,
+    dialogue: str | None = None,
     deadline: float,
     check: Callable[[], None],
     phase: Callable[[str], None],
@@ -1220,6 +1221,13 @@ def _run_long_form_auto_clean(
 
     source_measure = _measure_file_streaming(reference_path, check=check)
     check()
+
+    if dialogue is not None:
+        from hawavoclean.finishing.web_dialogue import finish_dialogue
+
+        return finish_dialogue(
+            reference_path, dialogue, source_digest, check, phase, source_measure
+        )
 
     delivery_preset: DeliveryPreset | None = "podcast" if delivery == "podcast" else None
     selected = "preserve"
@@ -1622,6 +1630,7 @@ def run_auto_clean(
     output_directory: Path,
     *,
     delivery: str = "natural",
+    dialogue: str | None = None,
     allow_reconstruction: bool = False,
     timeout_s: float = 300,
     check_cancel: Callable[[], None] | None = None,
@@ -1637,6 +1646,14 @@ def run_auto_clean(
         raise ValueError("Invalid automatic cleanup options.")
     if manual_instruction is not None and manual_plan is not None:
         raise ValueError("Choose one manual cleanup plan source.")
+    if dialogue is not None and (
+        dialogue not in {"level", "compress", "both"}
+        or time_range
+        or manual_instruction
+        or manual_plan
+        or allow_reconstruction
+    ):
+        raise ValueError("Invalid dialogue dynamics request.")
     region = _validated_time_range(time_range)
     manual = (
         _validated_manual_plan(manual_plan)
@@ -1688,10 +1705,11 @@ def run_auto_clean(
         or probe.sample_rate > 48000
         or source.stat().st_size > 48 * 1024 * 1024
     )
-    if use_long_form:
+    if use_long_form or dialogue is not None:
         return _run_long_form_auto_clean(
             source=source,
             probe=probe,
+            dialogue=dialogue,
             output_directory=output_directory,
             delivery=delivery,
             allow_reconstruction=allow_reconstruction,

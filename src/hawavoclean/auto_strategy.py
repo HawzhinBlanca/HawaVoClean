@@ -146,6 +146,26 @@ def aggregate_window_evidence(windows: list[dict[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def speech_rider_controls(
+    levels: np.ndarray, active_mask: np.ndarray
+) -> tuple[np.ndarray, dict[str, Any]]:
+    if np.count_nonzero(active_mask) < 8:
+        return np.zeros(len(levels)), {
+            "needed": False,
+            "reason": "Too few reliable speech windows for automatic riding.",
+        }
+    speech = levels[active_mask]
+    spread = float(np.percentile(speech, 90) - np.percentile(speech, 20))
+    info: dict[str, Any] = {"needed": False, "speech_spread_db": spread}
+    if spread <= 10 or float(np.median(speech)) < -62:
+        info["reason"] = "Measured speech dynamics did not require automatic riding."
+        return np.zeros(len(levels)), info
+    desired = np.zeros(len(levels))
+    desired[active_mask] = np.clip(0.35 * (np.median(speech) - speech), -3, 2)
+    info["needed"] = True
+    return desired, info
+
+
 def plan_speech_leveling(
     channel: np.ndarray,
     sr: int,
@@ -188,14 +208,9 @@ def plan_speech_leveling(
         ]
     )
     levels = 20 * np.log10(np.maximum(rms, 1e-9))
-    speech = levels[active_mask]
-    spread = float(np.percentile(speech, 90) - np.percentile(speech, 20))
-    info: dict[str, Any] = {"needed": False, "speech_spread_db": spread}
-    if spread <= 10 or float(np.median(speech)) < -62:
-        info["reason"] = "Measured speech dynamics did not require automatic riding."
+    desired, info = speech_rider_controls(levels, active_mask)
+    if not info["needed"]:
         return gains, info
-    desired = np.zeros(count)
-    desired[active_mask] = np.clip(0.35 * (np.median(speech) - speech), -3, 2)
     centers = np.array(
         [
             0.5 * (start + min(start + frame, len(channel)) - 1)

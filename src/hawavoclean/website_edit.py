@@ -394,6 +394,7 @@ class EditPlan:
     revision_of: dict[str, Any] | None = None
     anchors: tuple[Anchor, ...] = ()
     audio_observation: dict[str, Any] | None = None
+    dialogue: str | None = None
 
 
 def _safe_text(value: Any, *, max_len: int = 300) -> str | None:
@@ -1695,6 +1696,53 @@ def _history(value: list[dict[str, Any]] | None) -> list[ChatMessage]:
     return messages
 
 
+def _dialogue_request(text: str) -> str | None:
+    """Recognize explicit dynamics requests without silently dropping another edit."""
+    value = text.casefold().strip().strip(".!? ")
+    value = re.sub(r"^(?:please |can you |could you )+", "", value)
+    value = re.sub(
+        r"\b(?:don['’]t|do not) (?:compress(?: the (?:voice|audio|dialogue))?|add compression)\b",
+        "no compression",
+        value,
+    )
+    value = re.sub(
+        r"\b(?:without (?:any )?compression|compression (?:disabled|off))\b",
+        "and no compression",
+        value,
+    )
+    value = re.sub(r"\s+but\s+", " and ", value)
+    value = re.sub(
+        r"\blevel and (?:gently )?compress (?:the |my )?(dialogue|speech|voices?|audio)\b",
+        r"level the \1 and gentle compression",
+        value,
+    )
+    parts = re.split(r"\s*(?:,|;|\band\b|\bwith\b)\s*", value)
+    # Preserve an explicit opt-out across splitting.
+    no_compression = "no compression" in parts
+    level = compress = False
+    for part in filter(None, parts):
+        if re.fullmatch(
+            r"(?:(?:gently )?(?:level|balance|even out|smooth out|equalize|even)) (?:the |my )?(?:(?:speech|dialogue|dialog|voice|voices|audio|recording)(?: levels?| volume| loudness)?|volume|levels?)(?: out)?|(?:apply |use |add )?(?:speech|dialogue|voice|audio) level(?:ing|ling|er)|هاوسەنگکردنی ئاستی دەنگ",
+            part,
+        ):
+            level = True
+        elif re.fullmatch(
+            r"(?:(?:apply|use|add|enable) )?(?:a )?(?:(?:light|gentle|smooth|soft|mild) )?(?:speech |dialogue |voice )?compress(?:ion|or)|(?:gently |lightly )?compress (?:the |my )?(?:speech|voice|dialogue|audio)(?: gently| lightly)?|کۆمپرێشنی نەرم",
+            part,
+        ):
+            compress = True
+        elif re.fullmatch(
+            r"(?:no compression|compression off|any compression|keep (?:the |my )?(?:second |quieter )?(?:voice|speech|dialogue) natural)",
+            part,
+        ):
+            continue
+        else:
+            return None
+    if no_compression:
+        compress = False
+    return "both" if level and compress else "level" if level else "compress" if compress else None
+
+
 def resolve_plan(
     instruction: str,
     history: list[dict[str, Any]] | None = None,
@@ -1825,6 +1873,23 @@ def resolve_plan(
             raise NeedsClarification(
                 "This request processes the whole recording. Please name one sound to keep or remove without a time range."
             )
+
+    dialogue = _dialogue_request(plan_message)
+    if dialogue is not None:
+        if validated_region is not None:
+            raise NeedsClarification(
+                "Dialogue leveling and gentle compression currently apply to the full recording. Please request a whole-recording edit."
+            )
+        return EditPlan(
+            "clean",
+            None,
+            "auto",
+            1.0,
+            "dialogue_rules",
+            "Apply requested dialogue dynamics.",
+            "Explicit local dialogue request.",
+            dialogue=dialogue,
+        )
 
     if previous_result is not None:
         revision_plan = _resolve_revision_plan(
@@ -2760,6 +2825,8 @@ def _clean(
         }
         if plan.time_range is not None:
             clean_kwargs["time_range"] = plan.time_range
+        if plan.dialogue is not None:
+            clean_kwargs["dialogue"] = plan.dialogue
         child_manifest = run_auto_clean(source, child_out, **clean_kwargs)
         summary = json.loads((child_out / "summary.json").read_text())
         result_name = child_manifest["result"]
