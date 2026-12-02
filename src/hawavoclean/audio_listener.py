@@ -1063,6 +1063,7 @@ def build_defect_timeline(
     max_spans: int = 24,
     include_aadd: bool = False,
     hiss_only: bool = False,
+    region: dict[str, float] | None = None,
 ) -> list[dict[str, Any]]:
     """Run deterministic windowed DSP defect analysis over native audio.
 
@@ -1082,8 +1083,16 @@ def build_defect_timeline(
     with diagnostic_source(path) as decoded, sf.SoundFile(decoded) as audio:
         sr = audio.samplerate
         win_samples = max(64, round(sr * bounded_window_s))
-        offset = 0
-        for data in audio.blocks(blocksize=win_samples * 128, dtype="float64", always_2d=True):
+        offset, stop = 0, len(audio)
+        if region is not None:
+            offset = max(0, round(region["start_s"] * sr))
+            stop = min(stop, round(region["end_s"] * sr))
+            if stop <= offset:
+                return []
+            audio.seek(offset)
+        for data in audio.blocks(
+            blocksize=win_samples * 128, frames=stop - offset, dtype="float64", always_2d=True
+        ):
             np.nan_to_num(data, copy=False, nan=0.0, posinf=1.0, neginf=-1.0)
             spans = [] if hiss_only else _detect_clipping(data, sr, win_samples)
             if not hiss_only:
@@ -1102,7 +1111,9 @@ def build_defect_timeline(
             offset += len(data)
 
     if include_aadd:
-        raw_spans.extend(_run_optional_aadd_spans(path))
+        for span in _run_optional_aadd_spans(path):
+            if region is None or region["start_s"] <= span.start_s < span.end_s <= region["end_s"]:
+                raw_spans.append(span)
 
     merged = _merge_spans(raw_spans, gap_s=bounded_window_s * 0.5)
     if len(merged) > capped_max:
@@ -1130,7 +1141,7 @@ def find_hiss_pause(path: Path, region: dict[str, float] | None = None) -> dict[
     from hawavoclean.auto_voice import analyze_speech_activity
 
     with diagnostic_source(path) as decoded, sf.SoundFile(decoded) as audio:
-        spans = build_defect_timeline(decoded, max_spans=128, hiss_only=True)
+        spans = build_defect_timeline(decoded, max_spans=128, hiss_only=True, region=region)
         hiss = sorted(
             (s for s in spans if s["kind"] == "hiss"),
             key=lambda s: s["end_s"] - s["start_s"],
@@ -1140,9 +1151,6 @@ def find_hiss_pause(path: Path, region: dict[str, float] | None = None) -> dict[
         for span in hiss[:6]:
             start = float(span["start_s"]) + 0.15
             end = min(float(span["end_s"]) - 0.15, start + 8)
-            if region:
-                start = max(start, region["start_s"])
-                end = min(end, region["end_s"])
             if end - start < 0.5:
                 continue
             audio.seek(round(start * sr))

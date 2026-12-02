@@ -549,6 +549,7 @@ def _observation_to_dict(obs: Any) -> dict[str, Any] | None:
 def _compute_defect_timeline(
     source: Path,
     *,
+    region: dict[str, float] | None = None,
     timeline_fn: Callable[..., Sequence[Mapping[str, Any]]] | None = None,
 ) -> list[dict[str, Any]] | None:
     if timeline_fn is not None:
@@ -560,7 +561,7 @@ def _compute_defect_timeline(
     if mod is None or not hasattr(mod, "build_defect_timeline"):
         return None
     try:
-        return _sanitize_defect_timeline(mod.build_defect_timeline(source))
+        return _sanitize_defect_timeline(mod.build_defect_timeline(source, region=region))
     except (OSError, RuntimeError, ValueError):
         return None
 
@@ -2436,7 +2437,9 @@ def run_website_edit(
             from hawavoclean.audio_listener import diagnostic_source
 
             with diagnostic_source(source) as diagnostic_path:
-                pre_timeline = _compute_defect_timeline(diagnostic_path, timeline_fn=timeline_fn)
+                pre_timeline = _compute_defect_timeline(
+                    diagnostic_path, region=effective_time_range, timeline_fn=timeline_fn
+                )
                 pre_observation = _listen_to_audio(
                     diagnostic_path,
                     question="Inspect recording quality: listen for hiss, room echo, music and speech. Describe only acoustic sounds.",
@@ -2478,6 +2481,7 @@ def run_website_edit(
             if candidate_evidence["evidence_sufficient"]:
                 effective_audio_evidence = candidate_evidence
         plan_instruction = instruction
+        selected_passage_uncertain = False
         embedded, stripped, range_problem = _extract_time_range(instruction, None)
         if (
             _PROTECTED_HISS_RE.fullmatch((stripped if embedded else instruction).strip())
@@ -2491,9 +2495,16 @@ def run_website_edit(
                 plan_instruction = stripped.strip()
             from hawavoclean.audio_listener import find_hiss_pause
 
-            effective_time_range = find_hiss_pause(source, effective_time_range)
+            hiss_passage = find_hiss_pause(source, effective_time_range)
+            selected_passage_uncertain = effective_time_range is not None and hiss_passage is None
+            effective_time_range = hiss_passage
             effective_allow_regional_cleanup = effective_time_range is not None
         try:
+            if selected_passage_uncertain:
+                raise NeedsClarification(
+                    "The selected passage has no confirmed hiss-only pause. I kept it intact. "
+                    "Try a quieter gap, or ask for gentle cleanup across the speech."
+                )
             if (
                 effective_audio_evidence is None
                 and effective_previous_result is None
@@ -2608,7 +2619,9 @@ def _explain(
             else None
         )
         if existing_timeline is None:
-            computed_timeline = _compute_defect_timeline(source, timeline_fn=timeline_fn)
+            computed_timeline = _compute_defect_timeline(
+                source, region=plan.time_range, timeline_fn=timeline_fn
+            )
         existing_obs = (
             evidence_summary.get("audio_observation")
             if isinstance(evidence_summary, Mapping)

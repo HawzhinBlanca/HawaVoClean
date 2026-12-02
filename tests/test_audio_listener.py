@@ -895,3 +895,25 @@ def test_listen_to_audio_clip_parses_fenced_json_and_handles_nonzero_exit(
     assert failed.available is False
     assert failed.status == "error"
     assert failed.reason is not None and "/Users/" not in failed.reason
+
+
+def test_selected_hiss_passage_can_start_late_in_a_sustained_noise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hawavoclean import auto_voice
+
+    sr = 24_000
+    noise = np.random.default_rng(17).normal(0, 0.012, sr * 13)
+    wav = _write_wav(tmp_path / "steady-hiss.wav", noise, sr=sr)
+    silent = {"available": True, "channels": [{"high_activity_seconds": 0}]}
+    monkeypatch.setattr(auto_voice, "analyze_speech_activity", lambda *_: silent)
+    region = {"start_s": 10.0, "end_s": 12.0}
+    result = audio_listener.find_hiss_pause(wav, region)
+    assert result is not None
+    assert 10 <= result["start_s"] < result["end_s"] <= 12
+    monkeypatch.setattr(
+        auto_voice,
+        "analyze_speech_activity",
+        lambda *_: {"available": True, "channels": [{"high_activity_seconds": 0.6}]},
+    )
+    assert audio_listener.find_hiss_pause(wav, region) is None
