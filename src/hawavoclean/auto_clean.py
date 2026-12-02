@@ -16,7 +16,10 @@ import signal
 import subprocess
 import sys
 import time
+from collections import deque
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, cast
@@ -153,19 +156,33 @@ def _measure_file_streaming(
     *,
     check: Callable[[], None] | None = None,
     chunk_frames: int = 262_144,
+    measure_loudness: bool = True,
 ) -> dict[str, float | None]:
-    """Measure integrated LUFS and 4x oversampled true peak of a WAV file in O(1) RAM."""
-    from hawavoclean.finishing.loudness import StreamingLoudnessMeter
+    """Scan the entire file for true peaks, with optional integrated LUFS."""
+    from hawavoclean.finishing.loudness import LOUDNESS_BLOCK_SIZE_S, StreamingLoudnessMeter
     from hawavoclean.finishing.truepeak import EDGE as TP_EDGE
-    from hawavoclean.finishing.truepeak import oversampled_peak_envelope_window
+    from hawavoclean.finishing.truepeak import oversampled_peak_linear_window
 
-    with sf.SoundFile(path) as stream:
+    with sf.SoundFile(path) as stream, ExitStack() as resources:
         sr = int(stream.samplerate)
         channels = int(stream.channels)
         total = int(stream.frames)
         if total <= 0 or channels <= 0 or sr <= 0:
             return {"lufs": None, "true_peak_dbtp": None}
-        meter = StreamingLoudnessMeter(sr, channels)
+        # Very short, quiet clips use the loudness meter's established sample-peak fallback.
+        meter = (
+            StreamingLoudnessMeter(sr, channels)
+            if measure_loudness or total < sr * LOUDNESS_BLOCK_SIZE_S
+            else None
+        )
+        # Peak windows are independent. Keep reads and loudness ordered and at
+        # most two peak windows in flight, regardless of recording length.
+        pool = (
+            resources.enter_context(ThreadPoolExecutor(max_workers=2))
+            if total > 2 * chunk_frames and channels <= 2 and (os.cpu_count() or 1) >= 4
+            else None
+        )
+        pending: deque[Future[float]] = deque()
         max_tp = 0.0
         tail = np.empty((channels, 0), dtype=np.float32)
         deferred = 0
@@ -177,7 +194,6 @@ def _measure_file_streaming(
             raw = stream.read(take, dtype="float32", always_2d=True).T
             if raw.shape[1] != take:
                 raise ValueError("Audio ended before its declared sample count.")
-            meter.push(raw)
             pos += take
             buf = np.concatenate((tail, raw), axis=1) if tail.shape[1] else raw
             # Include the previous block's deferred frames now that right context is available.
@@ -185,16 +201,34 @@ def _measure_file_streaming(
             core_end = buf.shape[1]
             eval_end = core_end if pos == total else max(core_start, core_end - TP_EDGE)
             if eval_end > core_start:
-                env = oversampled_peak_envelope_window(buf, 4, core_start, eval_end)
-                max_tp = max(max_tp, float(np.max(env)))
+                if pool is None:
+                    max_tp = max(
+                        max_tp, oversampled_peak_linear_window(buf, 4, core_start, eval_end)
+                    )
+                else:
+                    if len(pending) == 2:
+                        max_tp = max(max_tp, pending.popleft().result())
+                    pending.append(
+                        pool.submit(oversampled_peak_linear_window, buf, 4, core_start, eval_end)
+                    )
+            if meter is not None:
+                meter.push(raw)
+            elif not np.isfinite(raw).all():
+                raise ValueError("Audio contains invalid samples.")
             deferred = core_end - eval_end
             keep = min(buf.shape[1], 2 * TP_EDGE)
             tail = np.ascontiguousarray(buf[:, buf.shape[1] - keep :], dtype=np.float32)
-        measured = meter.finish(max_tp)
-        lufs = float(measured.integrated_lufs)
-        peak = float(measured.true_peak_dbtp)
+        for block in pending:
+            max_tp = max(max_tp, block.result())
+        measured = meter.finish(max_tp) if meter is not None else None
+        lufs = measured.integrated_lufs if measure_loudness and measured is not None else None
+        peak = (
+            measured.true_peak_dbtp
+            if measured is not None
+            else float(20.0 * np.log10(max_tp + 1e-9))
+        )
         return {
-            "lufs": lufs if math.isfinite(lufs) else None,
+            "lufs": lufs if lufs is not None and math.isfinite(lufs) else None,
             "true_peak_dbtp": peak if math.isfinite(peak) else None,
         }
 
@@ -1349,7 +1383,9 @@ def _run_long_form_auto_clean(
 
             if selected != "preserve":
                 phase("checking")
-                cand_measure = _measure_file_streaming(candidate_out, check=check)
+                cand_measure = _measure_file_streaming(
+                    candidate_out, check=check, measure_loudness=False
+                )
                 cand_peak = cand_measure["true_peak_dbtp"]
                 gain_linear = 1.0
                 if cand_peak is not None and cand_peak > -1.05:

@@ -44,9 +44,29 @@ def test_streaming_peak_covers_every_chunk_boundary(tmp_path: Path, chunk_frames
 
     expected = 20 * np.log10(true_peak_linear(signal))
     assert expected > -1.0
-    assert auto_clean._measure_file_streaming(path, chunk_frames=chunk_frames)[
-        "true_peak_dbtp"
-    ] == pytest.approx(expected, abs=1e-6)
+    full = auto_clean._measure_file_streaming(path, chunk_frames=chunk_frames)
+    peak_only = auto_clean._measure_file_streaming(
+        path, chunk_frames=chunk_frames, measure_loudness=False
+    )
+    assert full["true_peak_dbtp"] == pytest.approx(expected, abs=1e-6)
+    assert peak_only == {"lufs": None, "true_peak_dbtp": full["true_peak_dbtp"]}
+
+
+def test_peak_only_scan_preserves_quiet_clip_fallback_and_rejects_non_finite_samples(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "quiet.wav"
+    samples = np.full(200, 1e-6, dtype=np.float32)
+    sf.write(path, samples, 8000, subtype="FLOAT")
+    full = auto_clean._measure_file_streaming(path)
+    assert (
+        auto_clean._measure_file_streaming(path, measure_loudness=False)["true_peak_dbtp"]
+        == full["true_peak_dbtp"]
+    )
+    invalid = np.full(4000, np.nan, dtype=np.float32)
+    sf.write(path, invalid, 8000, subtype="FLOAT")
+    with pytest.raises(ValueError, match="invalid samples"):
+        auto_clean._measure_file_streaming(path, measure_loudness=False)
 
 
 def test_long_form_over_120s_streams_cleanly_in_auto_clean(tmp_path: Path) -> None:

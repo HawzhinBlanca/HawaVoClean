@@ -61,39 +61,49 @@ def _core_envelope(
     out[start:end] = oversampled_peak_envelope_window(waveform, factor, start, end)
 
 
+def _oversampled_window(
+    waveform: np.ndarray[Any, np.dtype[np.float32]],
+    factor: int,
+    start: int,
+    end: int,
+) -> np.ndarray[Any, np.dtype[np.float32]]:
+    samples = waveform.shape[1]
+    if not 0 <= start <= end <= samples:
+        raise ValueError(f"Invalid true-peak window [{start}, {end}) for {samples} samples")
+    if start == end:
+        return np.empty((waveform.shape[0], 0), dtype=np.float32)
+    lo = max(0, start - EDGE)
+    hi = min(samples, end + EDGE)
+    piece = waveform[:, lo:hi].astype(np.float32, copy=False)
+    over = scipy.signal.resample_poly(piece, up=factor, down=1, axis=-1)
+    core_lo = (start - lo) * factor
+    return np.asarray(over[:, core_lo : core_lo + (end - start) * factor], dtype=np.float32)
+
+
 def oversampled_peak_envelope_window(
     waveform: np.ndarray[Any, np.dtype[np.float32]],
     factor: int,
     start: int,
     end: int,
 ) -> np.ndarray[Any, np.dtype[np.float32]]:
-    """Return the whole-file envelope for exactly ``[start, end)``.
-
-    Real samples on both sides are included before oversampling, so a window at
-    an internal streaming boundary is identical to the corresponding slice of
-    :func:`oversampled_peak_envelope`. The returned allocation is proportional
-    to the requested window, never to the complete recording.
-    """
-    channels, samples = waveform.shape
-    del channels
-    if not 0 <= start <= end <= samples:
-        raise ValueError(f"Invalid true-peak window [{start}, {end}) for {samples} samples")
+    """Return the whole-file envelope for exactly ``[start, end)``, with real context."""
+    core = _oversampled_window(waveform, factor, start, end)
     if start == end:
         return np.empty(0, dtype=np.float32)
-    lo = max(0, start - EDGE)
-    hi = min(samples, end + EDGE)
-    piece = waveform[:, lo:hi].astype(np.float32, copy=False)
-    over = scipy.signal.resample_poly(piece, up=factor, down=1, axis=-1)
-    np.abs(over, out=over)  # resample_poly hands us a fresh array; fold in place
-    env = np.max(over, axis=0)  # (len(piece)*factor,)
-    # Fold to one value per original sample, then keep only the core.
-    core_lo = (start - lo) * factor
-    core_hi = core_lo + (end - start) * factor
-    core = env[core_lo:core_hi]
-    pad = (-len(core)) % factor
-    if pad:
-        core = np.pad(core, (0, pad), mode="edge")
-    return np.asarray(core.reshape(-1, factor).max(axis=1)[: end - start], dtype=np.float32)
+    np.abs(core, out=core)
+    return np.asarray(np.max(core, axis=0).reshape(-1, factor).max(axis=1), dtype=np.float32)
+
+
+def oversampled_peak_linear_window(
+    waveform: np.ndarray[Any, np.dtype[np.float32]],
+    factor: int,
+    start: int,
+    end: int,
+) -> float:
+    """Reduce the same oversampled window directly when only its maximum is needed."""
+    core = _oversampled_window(waveform, factor, start, end)
+    np.abs(core, out=core)
+    return float(np.max(core, initial=0.0))
 
 
 def oversampled_peak_envelope(
@@ -137,15 +147,12 @@ def true_peak_linear(waveform: np.ndarray[Any, np.dtype[np.float32]], factor: in
     if workers <= 1 or len(bounds) <= 1:
         peak = 0.0
         for start, end in bounds:
-            envelope = oversampled_peak_envelope_window(waveform, factor, start, end)
-            if envelope.size:
-                peak = max(peak, float(np.max(envelope)))
+            peak = max(peak, oversampled_peak_linear_window(waveform, factor, start, end))
             evict_memmap_pages(waveform, start, end)
         return peak
 
     def run(span: tuple[int, int]) -> float:
-        envelope = oversampled_peak_envelope_window(waveform, factor, span[0], span[1])
-        val = float(np.max(envelope)) if envelope.size else 0.0
+        val = oversampled_peak_linear_window(waveform, factor, span[0], span[1])
         evict_memmap_pages(waveform, span[0], span[1])
         return val
 

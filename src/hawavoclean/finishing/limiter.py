@@ -9,7 +9,10 @@ raises instead of silently clipping.
 """
 
 import os
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Generator
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -292,6 +295,46 @@ def _stream_required_gain(
     return np.asarray(anticipated[: end - start], dtype=np.float32)
 
 
+def _stream_gain_windows(
+    waveform: np.ndarray[Any, np.dtype[np.float32]],
+    *,
+    chunk_samples: int,
+    input_gain: np.float32,
+    ceiling_linear: float,
+    lookahead_samples: int,
+) -> Generator[tuple[int, int, np.ndarray[Any, np.dtype[np.float32]]], None, None]:
+    channels, samples = waveform.shape
+    windows = (
+        (start, min(samples, start + chunk_samples)) for start in range(0, samples, chunk_samples)
+    )
+
+    def gain(start: int, end: int) -> np.ndarray[Any, np.dtype[np.float32]]:
+        return _stream_required_gain(
+            waveform,
+            start=start,
+            end=end,
+            input_gain=input_gain,
+            ceiling_linear=ceiling_linear,
+            lookahead_samples=lookahead_samples,
+        )
+
+    if channels > 2 or samples <= 4 * chunk_samples or (os.cpu_count() or 1) < 4:
+        for start, end in windows:
+            yield start, end, gain(start, end)
+        return
+
+    # The unsmoothed windows are independent. The caller still carries release state in order.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending: deque[tuple[int, int, Future[np.ndarray[Any, np.dtype[np.float32]]]]] = deque()
+        for start, end in windows:
+            pending.append((start, end, pool.submit(gain, start, end)))
+            if len(pending) == 2:
+                lo, hi, task = pending.popleft()
+                yield lo, hi, task.result()
+        for lo, hi, task in pending:
+            yield lo, hi, task.result()
+
+
 def apply_lookahead_limiter_to_memmap(
     waveform: np.ndarray[Any, np.dtype[np.float32]],
     sample_rate: int,
@@ -309,7 +352,7 @@ def apply_lookahead_limiter_to_memmap(
     This is numerically the same limiter as :func:`apply_lookahead_limiter`:
     4x peak envelope, future minimum, shift-doubling attack ramp, scalar
     carried release, 8x verification and one transparent global trim. Only
-    one bounded chunk plus FIR/future context is resident. The returned gain
+    bounded chunks plus FIR/future context are resident. The returned gain
     envelope is intentionally empty; retaining it would recreate the very
     file-length allocation this path removes.
     """
@@ -350,29 +393,25 @@ def apply_lookahead_limiter_to_memmap(
         release_state = 1.0
         min_gain = 1.0
 
-        for start in range(0, samples, chunk_samples):
-            if on_progress is not None and samples > 0:
-                on_progress(float(start) / float(samples))
-            end = min(samples, start + chunk_samples)
-            smooth = _stream_required_gain(
+        with closing(
+            _stream_gain_windows(
                 waveform,
-                start=start,
-                end=end,
+                chunk_samples=chunk_samples,
                 input_gain=input_gain,
                 ceiling_linear=ceiling_linear,
                 lookahead_samples=lookahead_samples,
             )
-            release_state = _release_smooth(
-                smooth,
-                release_coeff,
-                release_state,
-            )
-            if smooth.size:
-                min_gain = min(min_gain, float(np.min(smooth)))
-            gained = np.multiply(waveform[:, start:end], input_gain, dtype=np.float32)
-            limited[:, start:end] = np.multiply(gained, smooth, dtype=np.float32)
-            evict_memmap_pages(waveform, start, end)
-            evict_memmap_pages(limited, start, end)
+        ) as windows:
+            for start, end, smooth in windows:
+                if on_progress is not None:
+                    on_progress(float(start) / float(samples))
+                release_state = _release_smooth(smooth, release_coeff, release_state)
+                if smooth.size:
+                    min_gain = min(min_gain, float(np.min(smooth)))
+                gained = np.multiply(waveform[:, start:end], input_gain, dtype=np.float32)
+                limited[:, start:end] = np.multiply(gained, smooth, dtype=np.float32)
+                evict_memmap_pages(waveform, start, end)
+                evict_memmap_pages(limited, start, end)
         limited.flush()
 
         peak = true_peak_linear(limited, factor=8)

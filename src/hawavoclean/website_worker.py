@@ -126,6 +126,8 @@ _IMPLEMENTATION_FILES = (
     "src/hawavoclean/website_edit.py",
     "src/hawavoclean/audio_listener.py",
     "src/hawavoclean/auto_clean.py",
+    "src/hawavoclean/finishing/limiter.py",
+    "src/hawavoclean/finishing/truepeak.py",
     "src/hawavoclean/pipeline.py",
     "src/hawavoclean/auto_strategy.py",
     "src/hawavoclean/auto_voice.py",
@@ -1112,7 +1114,7 @@ def collect_edit_artifacts(
         if outcome == "processed" and name != "reference.wav":
             from hawavoclean.auto_clean import _measure_file_streaming
 
-            measured = _measure_file_streaming(path, check=check)
+            measured = _measure_file_streaming(path, check=check, measure_loudness=False)
             peak = measured["true_peak_dbtp"]
             if peak is None or peak > -1.0 + 0.000001:
                 raise ValueError("A sound stem exceeds its verified peak bound.")
@@ -1996,6 +1998,7 @@ class Worker:
                     measured = _measure_file_streaming(
                         output_directory / result_name,
                         check=_paced_job_check(lambda: _auto_check("checking"), deadline),
+                        measure_loudness=False,
                     )
                     peak = measured["true_peak_dbtp"]
                     if peak is None or peak > -1.0 + 0.000001:

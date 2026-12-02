@@ -1,5 +1,6 @@
 """Unit tests for BS.1770 loudness normalization and true-peak limiting."""
 
+import os
 from pathlib import Path
 
 import numpy as np
@@ -105,3 +106,32 @@ def test_streaming_loudness_and_memmap_limiter(tmp_path: Path) -> None:
     # Invalid waveform shape
     with pytest.raises(ValueError, match="shape"):
         apply_lookahead_limiter_to_memmap(stereo[0], sr, tmp_path / "stage2.pcm")
+
+
+@pytest.mark.unit
+def test_parallel_streaming_limiter_preserves_samples_at_boundaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hawavoclean.finishing import limiter
+
+    chunk = 2048
+    waveform = np.random.default_rng(23).normal(0, 0.3, (2, 8 * chunk + 73)).astype(np.float32)
+    waveform[0, chunk - 3 : chunk + 2] = [0.91, 0.97, -0.82, 0.9, 0.96]
+    monkeypatch.setattr(os, "cpu_count", lambda: 1)
+    serial = limiter.apply_lookahead_limiter_to_memmap(
+        waveform,
+        48000,
+        tmp_path / "serial.pcm",
+        input_gain_linear=1.35,
+        chunk_samples=chunk,
+    )
+    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    parallel = limiter.apply_lookahead_limiter_to_memmap(
+        waveform,
+        48000,
+        tmp_path / "parallel.pcm",
+        input_gain_linear=1.35,
+        chunk_samples=chunk,
+    )
+    assert np.array_equal(parallel.limited_waveform, serial.limited_waveform)
+    assert parallel.max_gain_reduction_db == serial.max_gain_reduction_db
