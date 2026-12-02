@@ -2298,3 +2298,44 @@ def test_explain_without_prior_report_uses_timeline_and_listener_and_cli_span_se
     assert sep_calls[0]["anchors"] == [("+", 0.1, 0.4)]
     cli_summary = json.loads((out_cli / "summary.json").read_text())
     assert cli_summary["anchors"] == [["+", 0.1, 0.4]]
+
+
+def test_fresh_mp4_diagnosis_uses_default_worker_and_both_channels(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        pytest.skip("AAC fixture needs FFmpeg")
+    sr = 48000
+    t = np.arange(sr * 3) / sr
+    hum = 0.05 * np.sin(2 * np.pi * 50 * t)
+    wav = tmp_path / "original.wav"
+    sf.write(wav, np.column_stack([hum, -hum]), sr)
+    source = tmp_path / "upload.wav"
+    subprocess.run(
+        [ffmpeg, "-loglevel", "error", "-i", str(wav), "-c:a", "aac", "-f", "mp4", str(source)],
+        check=True,
+    )
+    out = tmp_path / "job"
+    result = edit.run_website_edit(source, out, instruction="What needs fixing?")
+    saved = json.loads((out / "summary.json").read_text())
+    assert result["outcome"] == "explain"
+    assert not (out / "result.wav").exists()
+    assert any(s["kind"] == "hum" for s in saved["evidence_summary"]["defect_timeline"])
+    assert saved["cloud_ai"] is False
+
+
+def test_less_keeps_prior_edit_region() -> None:
+    region = {"start_s": 1.0, "end_s": 3.0}
+    plan = edit.resolve_plan(
+        "a little less",
+        previous_result={
+            "operation": "clean",
+            "selectedCandidate": "production",
+            "strength": 0.6,
+            "time_range": region,
+        },
+    )
+    assert plan.time_range == region
+    assert plan.strength < 0.6

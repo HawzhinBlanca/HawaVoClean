@@ -233,6 +233,18 @@ _IMPERATIVE_EDIT_RE = re.compile(
     r"analy[sz]e\s+.*?\band\s+(?:auto\s+)?clean)\b",
     re.IGNORECASE,
 )
+_PROTECTED_HISS_RE = re.compile(
+    r"^(?:please\s+)?(?:lower|reduce|remove|clean|suppress|cut|tame)\s+(?:the\s+)?"
+    r"(?:hiss|background noise|room noise)\s*[,;]?\s+(?:but\s+|and\s+)?"
+    r"(?:keep|preserve|protect|leave)\s+(?:(?:the|both|all)\s+)?"
+    r"(?:flute|music|background music|room tone|voices?|speakers?|speech)"
+    r"(?:\s*(?:,|and)\s*(?:(?:the|both|all)\s+)?"
+    r"(?:flute|music|background music|room tone|voices?|speakers?|speech))*"
+    r"(?:\s+(?:alone|intact|unchanged))?[.!?]?$",
+    re.I,
+)
+
+
 _REVISION_GENTLER_RE = re.compile(
     r"^\s*(?:please\s+)?(?:"
     r"(?:make\s+it\s+|try\s+(?:a\s+)?)?(?:a\s+bit\s+|slightly\s+|a\s+little\s+)?"
@@ -241,6 +253,7 @@ _REVISION_GENTLER_RE = re.compile(
     r"(?:\s+than\s+(?:that|before|the\s+last\s+one))?"
     r"|(?:dial|scale|pull|back)\s+(?:it\s+|the\s+cleanup\s+|the\s+noise\s+reduction\s+)?(?:back|down)"
     r"(?:\s+(?:a\s+bit|slightly))?"
+    r"|(?:a\s+little|a\s+bit)\s+less"
     r"|tone\s+it\s+down(?:\s+(?:a\s+bit|slightly))?"
     r"|(?:use\s+|apply\s+)?less\s+(?:noise\s+reduction|cleanup|processing)"
     r"|(?:that(?:'s|\s+is)\s+)?too\s+(?:processed|strong|aggressive|heavy)"
@@ -987,7 +1000,7 @@ def build_audio_evidence_summary(
         or noise_info["flagged"]
         or echo_info["flagged"]
         or any(v is not None for v in loudness_info.values())
-        or bool(sanitized_timeline)
+        or sanitized_timeline is not None
         or (
             sanitized_obs is not None
             and sanitized_obs["available"]
@@ -1523,6 +1536,8 @@ def _resolve_revision_plan(
         return None
 
     parent = _normalize_previous_result(previous_result)
+    if time_range is None and previous_result.get("time_range") is not None:
+        time_range = _validated_time_range(previous_result["time_range"])
     prev_profile: str = parent["profile"]
     prev_strength: float = parent["strength"]
     prev_outcome: str = parent["outcome"]
@@ -1816,6 +1831,23 @@ def resolve_plan(
         )
         if revision_plan is not None:
             return revision_plan
+
+    if _PROTECTED_HISS_RE.fullmatch(plan_message):
+        if validated_region is None:
+            raise NeedsClarification(
+                "I could not verify a hiss-only passage. Select the noise between phrases "
+                "to reduce it while preserving the rest of the recording."
+            )
+        return EditPlan(
+            operation="clean",
+            target=None,
+            cleanup_profile="production",
+            strength=0.45,
+            provider="protected_region",
+            explanation="Reduce noise only inside the identified passage.",
+            fallback_reason="Bounded noise reduction around protected sounds.",
+            time_range=validated_region,
+        )
 
     compound_cleanup = _is_compound_cleanup(plan_message)
     if _COMPOUND.search(plan_message) and not (
@@ -2395,21 +2427,49 @@ def run_website_edit(
             effective_audio_evidence is None
             and effective_previous_result is None
             and _classify_explain_intent(instruction) == "diagnosis"
-            and (timeline_fn is not None or listener_fn is not None)
         ):
             reg_tuple_opt = (
                 (effective_time_range["start_s"], effective_time_range["end_s"])
                 if effective_time_range is not None
                 else None
             )
-            pre_timeline = _compute_defect_timeline(source, timeline_fn=timeline_fn)
-            pre_observation = _listen_to_audio(
-                source,
-                question=instruction,
-                target_sound=None,
-                region=reg_tuple_opt,
-                listener_fn=listener_fn,
-            )
+            from hawavoclean.audio_listener import diagnostic_source
+
+            with diagnostic_source(source) as diagnostic_path:
+                pre_timeline = _compute_defect_timeline(diagnostic_path, timeline_fn=timeline_fn)
+                pre_observation = _listen_to_audio(
+                    diagnostic_path,
+                    question="Inspect recording quality: listen for hiss, room echo, music and speech. Describe only acoustic sounds.",
+                    target_sound=None,
+                    region=reg_tuple_opt,
+                    listener_fn=listener_fn,
+                )
+                if listener_fn is None and pre_observation and pre_observation.get("available"):
+                    # The listener can guess dialogue content even on a quality-only query.
+                    labels = {
+                        "music",
+                        "flute",
+                        "hiss",
+                        "hum",
+                        "room tone",
+                        "echo",
+                        "reverb",
+                        "click",
+                        "wind",
+                        "background noise",
+                        "laughter",
+                        "breathing",
+                        "speech",
+                    }
+                    sounds = [x for x in pre_observation.get("sounds_heard", []) if x in labels]
+                    if pre_observation.get("speech_present") and "speech" not in sounds:
+                        sounds.append("speech")
+                    pre_observation["sounds_heard"] = sounds
+                    pre_observation["summary"] = (
+                        "Possible sounds in the sampled passage include " + ", ".join(sounds) + "."
+                        if sounds
+                        else "The sampled passage had no confidently identified sound."
+                    )
             candidate_evidence = build_audio_evidence_summary(
                 {},
                 defect_timeline=pre_timeline,
@@ -2417,6 +2477,22 @@ def run_website_edit(
             )
             if candidate_evidence["evidence_sufficient"]:
                 effective_audio_evidence = candidate_evidence
+        plan_instruction = instruction
+        embedded, stripped, range_problem = _extract_time_range(instruction, None)
+        if (
+            _PROTECTED_HISS_RE.fullmatch((stripped if embedded else instruction).strip())
+            and not range_problem
+        ):
+            if embedded:
+                marked = {"start_s": embedded.start_s, "end_s": embedded.end_s}
+                if effective_time_range is not None and effective_time_range != marked:
+                    raise ValueError("Conflicting passage selections.")
+                effective_time_range = marked
+                plan_instruction = stripped.strip()
+            from hawavoclean.audio_listener import find_hiss_pause
+
+            effective_time_range = find_hiss_pause(source, effective_time_range)
+            effective_allow_regional_cleanup = effective_time_range is not None
         try:
             if (
                 effective_audio_evidence is None
@@ -2426,10 +2502,10 @@ def run_website_edit(
                 and not effective_allow_span_separation
                 and pre_observation is None
             ):
-                plan = resolve_plan(instruction, history)
+                plan = resolve_plan(plan_instruction, history)
             else:
                 plan = resolve_plan(
-                    instruction,
+                    plan_instruction,
                     history,
                     audio_evidence=effective_audio_evidence,
                     previous_result=effective_previous_result,
@@ -2672,6 +2748,13 @@ def _clean(
             cloud_ai=False,
             reconstruction_applied=False,
         )
+        if plan.provider == "protected_region" and plan.time_range is not None:
+            start = _format_timestamp(plan.time_range["start_s"])
+            end = _format_timestamp(plan.time_range["end_s"])
+            if summary.get("outcome") == "processed":
+                summary["message"] = (
+                    f"Reduced noise only from {start} to {end}. Compare that passage."
+                )
         if plan.revision_of is not None:
             summary["revision"] = plan.revision_of
         if plan.time_range is not None:

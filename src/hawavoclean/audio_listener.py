@@ -24,8 +24,8 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -1012,12 +1012,57 @@ def _run_optional_aadd_spans(
         return []
 
 
+@contextlib.contextmanager
+def diagnostic_source(path: Path) -> Iterator[Path]:
+    """Offer a bounded, seekable PCM source to both diagnostic passes."""
+    from hawavoclean.audio.decode import iter_decode_audio
+    from hawavoclean.audio.probe import probe_audio
+    from hawavoclean.errors import HawaVoCleanError
+
+    try:
+        info = sf.info(path)
+    except RuntimeError:
+        info = None
+    if info and info.format in {"WAV", "WAVEX", "AIFF", "RF64"}:
+        if not 1 <= info.channels <= 2 or info.duration > 7200.1:
+            raise ValueError("Choose mono or stereo audio up to two hours.")
+        if info.samplerate <= 48000:
+            yield path
+            return
+    with tempfile.TemporaryDirectory(prefix="hawa-diagnosis-") as scratch:
+        dest = Path(scratch) / "source.wav"
+        try:
+            probe = probe_audio(
+                path,
+                max_sample_rate=384000,
+                supported_sample_rates=[8000],
+                max_channels=2,
+                max_duration_s=7200.1,
+                max_file_size_bytes=2_000_000_000,
+            )
+            sr = min(48000, probe.sample_rate)
+            with sf.SoundFile(
+                dest, "w", samplerate=sr, channels=probe.channels, subtype="FLOAT"
+            ) as out:
+                for block in iter_decode_audio(
+                    probe,
+                    target_sample_rate=sr,
+                    max_decoded_samples=round(sr * 7200.1),
+                    timeout_s=600,
+                ):
+                    out.write(block.data.T)
+        except HawaVoCleanError as exc:
+            raise ValueError("Recording could not be decoded for diagnosis.") from exc
+        yield dest
+
+
 def build_defect_timeline(
     audio_path: Path | str,
     *,
     window_s: float = 0.25,
     max_spans: int = 24,
     include_aadd: bool = False,
+    hiss_only: bool = False,
 ) -> list[dict[str, Any]]:
     """Run deterministic windowed DSP defect analysis over native audio.
 
@@ -1033,25 +1078,28 @@ def build_defect_timeline(
         return []
 
     path = Path(audio_path)
-    data, sr = sf.read(str(path), dtype="float32", always_2d=True)
-    if data.size == 0 or sr <= 0:
-        return []
-
-    audio_2d = np.asarray(data, dtype=np.float64)
-    if not np.all(np.isfinite(audio_2d)):
-        audio_2d = np.nan_to_num(audio_2d, nan=0.0, posinf=1.0, neginf=-1.0)
-    mono = np.mean(audio_2d, axis=1)
-    win_samples = max(64, int(round(sr * bounded_window_s)))
-
     raw_spans: list[DefectSpan] = []
-    raw_spans.extend(_detect_clipping(audio_2d, sr, win_samples))
-    raw_spans.extend(_detect_clicks(audio_2d, sr, bounded_window_s))
-    raw_spans.extend(_detect_hum(mono, sr, win_samples))
-
-    spectral_rows = _analyze_spectral_windows(mono, sr, win_samples)
-    raw_spans.extend(_detect_hiss(spectral_rows, sr))
-    raw_spans.extend(_detect_level_drop(spectral_rows))
-    raw_spans.extend(_detect_noise_burst(spectral_rows))
+    with diagnostic_source(path) as decoded, sf.SoundFile(decoded) as audio:
+        sr = audio.samplerate
+        win_samples = max(64, round(sr * bounded_window_s))
+        offset = 0
+        for data in audio.blocks(blocksize=win_samples * 128, dtype="float64", always_2d=True):
+            np.nan_to_num(data, copy=False, nan=0.0, posinf=1.0, neginf=-1.0)
+            spans = [] if hiss_only else _detect_clipping(data, sr, win_samples)
+            if not hiss_only:
+                spans.extend(_detect_clicks(data, sr, bounded_window_s))
+            for channel in data.T:
+                rows = _analyze_spectral_windows(channel, sr, win_samples)
+                spans.extend(_detect_hiss(rows, sr))
+                if not hiss_only:
+                    spans.extend(_detect_hum(channel, sr, win_samples))
+                    spans.extend(_detect_level_drop(rows))
+                    spans.extend(_detect_noise_burst(rows))
+            raw_spans.extend(
+                replace(item, start_s=item.start_s + offset / sr, end_s=item.end_s + offset / sr)
+                for item in spans
+            )
+            offset += len(data)
 
     if include_aadd:
         raw_spans.extend(_run_optional_aadd_spans(path))
@@ -1077,51 +1125,86 @@ def build_defect_timeline(
 # ---------------------------------------------------------------------------
 
 
+def find_hiss_pause(path: Path, region: dict[str, float] | None = None) -> dict[str, float] | None:
+    """Prefer one quiet sustained broadband span with no detected voice or prominent tone."""
+    from hawavoclean.auto_voice import analyze_speech_activity
+
+    with diagnostic_source(path) as decoded, sf.SoundFile(decoded) as audio:
+        spans = build_defect_timeline(decoded, max_spans=128, hiss_only=True)
+        hiss = sorted(
+            (s for s in spans if s["kind"] == "hiss"),
+            key=lambda s: s["end_s"] - s["start_s"],
+            reverse=True,
+        )
+        sr = audio.samplerate
+        for span in hiss[:6]:
+            start = float(span["start_s"]) + 0.15
+            end = min(float(span["end_s"]) - 0.15, start + 8)
+            if region:
+                start = max(start, region["start_s"])
+                end = min(end, region["end_s"])
+            if end - start < 0.5:
+                continue
+            audio.seek(round(start * sr))
+            data = audio.read(round((end - start) * sr), dtype="float32", always_2d=True)
+            hop = max(1, sr // 20)
+            frames = data[: len(data) // hop * hop].reshape(-1, hop, audio.channels)
+            spectrum = abs(np.fft.rfft(frames * np.hanning(hop)[None, :, None], axis=1)) ** 2
+            total = spectrum.sum(axis=1)
+            if np.any(total <= 0) or np.any(spectrum.max(axis=1) > 0.07 * total):
+                continue
+            if np.any(np.mean(frames**2, axis=1) > 10 ** (-30 / 10)):
+                continue
+            speech = analyze_speech_activity(data.T, sr)
+            if speech["available"] and all(
+                c["high_activity_seconds"] == 0 for c in speech["channels"]
+            ):
+                return {"start_s": round(start, 3), "end_s": round(end, 3)}
+    return None
+
+
 def _select_clip_bounds(
-    mono: np.ndarray[Any, np.dtype[np.float32]],
-    sr: int,
+    audio: sf.SoundFile,
     *,
     region: tuple[float, float] | None,
     max_clip_s: float,
+    question: str,
 ) -> tuple[float, float]:
-    duration_s = mono.size / sr
-    if duration_s <= 0.0:
-        return (0.0, 0.0)
-    bounded_max = min(_MAX_CLIP_HARD_S, max(_MIN_CLIP_S, float(max_clip_s)))
-
+    sr = audio.samplerate
+    duration = len(audio) / sr
+    width = min(_MAX_CLIP_HARD_S, max(_MIN_CLIP_S, max_clip_s), duration)
     if region is not None:
-        raw_start, raw_end = region
-        if not (math.isfinite(raw_start) and math.isfinite(raw_end)):
-            raise ValueError("region bounds must be finite.")
-        start_s = min(duration_s, max(0.0, float(raw_start)))
-        end_s = min(duration_s, max(0.0, float(raw_end)))
-        if end_s <= start_s:
-            raise ValueError("region end_s must be greater than start_s.")
-        if end_s - start_s <= bounded_max:
-            return (start_s, end_s)
-        mid_s = 0.5 * (start_s + end_s)
-        half = 0.5 * bounded_max
-        clipped_start = max(0.0, min(duration_s - bounded_max, mid_s - half))
-        return (clipped_start, min(duration_s, clipped_start + bounded_max))
-
-    if duration_s <= bounded_max:
-        return (0.0, duration_s)
-
-    # Pick the highest-activity segment of length bounded_max using 0.5 s energy blocks.
-    block_s = 0.5
-    block_samples = max(1, int(round(sr * block_s)))
-    n_blocks = max(1, mono.size // block_samples)
-    trimmed = mono[: n_blocks * block_samples].reshape(n_blocks, block_samples)
-    energies = np.mean(trimmed.astype(np.float64) ** 2, axis=1)
-    win_blocks = max(1, min(n_blocks, int(round(bounded_max / block_s))))
-    if win_blocks >= n_blocks:
-        return (0.0, min(duration_s, bounded_max))
-    csum = np.concatenate(([0.0], np.cumsum(energies)))
-    window_sums = csum[win_blocks:] - csum[:-win_blocks]
-    best_block = int(np.argmax(window_sums))
-    start_s = best_block * block_s
-    end_s = min(duration_s, start_s + bounded_max)
-    return (start_s, end_s)
+        lo, hi = region
+        if not math.isfinite(lo) or not math.isfinite(hi):
+            raise ValueError("Invalid listening region.")
+        lo, hi = max(0.0, lo), min(duration, hi)
+        if hi <= lo:
+            raise ValueError("The listening region is outside the recording.")
+        width = min(width, hi - lo)
+        start = (lo + hi - width) / 2
+    elif duration <= width:
+        start = 0.0
+    else:
+        hop = max(1, sr // 2)
+        power = np.asarray(
+            [
+                np.mean(block**2, dtype=np.float64)
+                for block in audio.blocks(blocksize=hop, dtype="float32", always_2d=True)
+            ]
+        )
+        count = max(1, min(len(power), round(width * sr / hop)))
+        sums = np.convolve(power, np.ones(count), mode="valid")
+        start = int(np.argmax(sums)) * hop / sr
+        # End-of-phrase decay and noise floors are audible beside active speech.
+        if re.search(r"noise|hiss|echo|reverb|needs fixing|wrong|diagnos", question, re.I):
+            db = 10 * np.log10(np.maximum(power, 1e-12))
+            quiet = db[1:] > -85
+            active = db[:-1] >= np.percentile(db, 60)
+            contrast = np.where(quiet & active, db[:-1] - db[1:], 0)
+            if contrast.size and contrast.max() > 6:
+                start = (int(np.argmax(contrast)) + 1) * hop / sr - width / 2
+    start = min(max(0.0, start), max(0.0, duration - width))
+    return start, start + width
 
 
 def _build_listener_json_schema(target_sound: str | None) -> str:
@@ -1462,27 +1545,20 @@ def listen_to_audio_clip(
     clip_start_s = 0.0
     clip_end_s = 0.0
     try:
-        audio_data, sr = sf.read(str(Path(audio_path)), dtype="float32", always_2d=True)
-        if audio_data.size == 0 or sr <= 0:
-            return _fail_observation(
-                status="error",
-                reason="Input audio clip is empty or unreadable.",
-                target_queried=clean_target,
-                started_at=started,
+        with diagnostic_source(Path(audio_path)) as decoded, sf.SoundFile(decoded) as audio:
+            sr = audio.samplerate
+            clip_start_s, clip_end_s = _select_clip_bounds(
+                audio, region=region, max_clip_s=max_clip_s, question=question
             )
-        mono = np.mean(audio_data, axis=1, dtype=np.float32)
-        if not np.all(np.isfinite(mono)):
-            mono = np.nan_to_num(mono, nan=0.0, posinf=1.0, neginf=-1.0).astype(np.float32)
-
-        clip_start_s, clip_end_s = _select_clip_bounds(
-            mono,
-            sr,
-            region=region,
-            max_clip_s=max_clip_s,
-        )
-        start_idx = max(0, min(mono.size, int(round(clip_start_s * sr))))
-        end_idx = max(start_idx + 1, min(mono.size, int(round(clip_end_s * sr))))
-        slice_mono = mono[start_idx:end_idx]
+            start = round(clip_start_s * sr)
+            audio.seek(start)
+            excerpt = audio.read(round(clip_end_s * sr) - start, dtype="float32", always_2d=True)
+        slice_mono = np.mean(excerpt, axis=1, dtype=np.float32)
+        if excerpt.shape[1] == 2 and len(excerpt):
+            powers = np.mean(excerpt**2, axis=0)
+            if np.mean(slice_mono**2) < 0.1 * max(powers):
+                slice_mono = excerpt[:, int(np.argmax(powers))]
+        slice_mono = np.nan_to_num(slice_mono, nan=0.0, posinf=1.0, neginf=-1.0)
         if slice_mono.size == 0:
             return _fail_observation(
                 status="error",
