@@ -1,0 +1,281 @@
+{
+  "date": "2026-11-25",
+  "strategy_revision": "speech-multiwindow-2026-11-25",
+  "cloud_ai": false,
+  "reconstruction": false,
+  "existing_limits_unchanged": {
+    "input_mib": 20,
+    "seconds": 120,
+    "global_jobs": 1,
+    "automatic_timeout_seconds": 300,
+    "automatic_process_tree_limit_gib": 8
+  },
+  "backend_checks": 256,
+  "final_focused_checks": 113,
+  "style_passed": true,
+  "strict_typing_passed": true,
+  "frontend_checks": 46,
+  "final_functional_separation_check": {
+    "outcome": "processed",
+    "operation": "extract",
+    "seconds": 33.63861470899428,
+    "passed": true,
+    "provider": "mps",
+    "cloud_ai": false
+  },
+  "model_parameter_locks_changed": false,
+  "quality_guard_thresholds_changed": false,
+  "database_or_access_scope_changed": false,
+  "source_sha256": {
+    "src/hawavoclean/auto_clean.py": "5b4fb5bd855bbbe96c6ce952ce890837fd1620540637a6072ae5aa1a5df500ac",
+    "src/hawavoclean/auto_strategy.py": "0bf11b2ed71408e744baff7e590ed24fc9e35b4046e694b0c2485c1c7650cd64",
+    "src/hawavoclean/website_edit.py": "0aaaba05a5efa406f668d2b93d6b76ef86b6b5a87b4baf749f10db53ddc14b78",
+    "src/hawavoclean/website_worker.py": "3b4c6e7949e48e197f7d4854c8e174c16f42b625699052c1b9c0432cc11afabb",
+    "src/hawavoclean/enhancement/studio.py": "03745bd6ca575d93c25ffb53971f60d7713339aeb67ba79779ac6fe7fb3d9b67"
+  },
+  "pilot_source_binding": {
+    "src/hawavoclean/auto_clean.py": "592c1220e1d0c6aadb8d88b820ded97dcae1a55959724da23845bdcf4d8a07a9",
+    "src/hawavoclean/auto_strategy.py": "0bf11b2ed71408e744baff7e590ed24fc9e35b4046e694b0c2485c1c7650cd64",
+    "src/hawavoclean/enhancement/studio.py": "03745bd6ca575d93c25ffb53971f60d7713339aeb67ba79779ac6fe7fb3d9b67",
+    "src/hawavoclean/website_edit.py": "ae5869659e32aa1361e3bfa07ed00a083ae5477c762ca8a98e0cdb4b6f73e488",
+    "src/hawavoclean/website_worker.py": "3b4c6e7949e48e197f7d4854c8e174c16f42b625699052c1b9c0432cc11afabb"
+  },
+  "post_matrix_changes": [
+    "Refuse a Studio claim with zero rendered speech units.",
+    "Reject explicit sound-selection/cleanup intent mismatches.",
+    "Nonfunctional style normalization."
+  ],
+  "pilots": [
+    {
+      "case": "flute",
+      "seconds": 26.825,
+      "peak_tree_rss_kib": 3377120,
+      "returncode": 0,
+      "status": "completed",
+      "outcome": "processed",
+      "selected": "studio",
+      "declined": [
+        {
+          "candidate": "studio_pro",
+          "reason": "Preview met the experimental preference and technical checks."
+        }
+      ],
+      "audio": {
+        "frames": 4541440,
+        "sample_rate": 48000,
+        "channels": 1
+      }
+    },
+    {
+      "case": "25",
+      "seconds": 19.457,
+      "peak_tree_rss_kib": 1629760,
+      "returncode": 0,
+      "status": "completed",
+      "outcome": "preserved_original",
+      "selected": "preserve",
+      "declined": [
+        {
+          "candidate": "studio",
+          "reason": "No clear multi-axis quality improvement was measured."
+        },
+        {
+          "candidate": "studio_pro",
+          "reason": "No clear multi-axis quality improvement was measured."
+        }
+      ],
+      "audio": {
+        "frames": 3510272,
+        "sample_rate": 48000,
+        "channels": 1
+      }
+    },
+    {
+      "case": "april1",
+      "seconds": 23.669,
+      "peak_tree_rss_kib": 2036752,
+      "returncode": 0,
+      "status": "completed",
+      "outcome": "preserved_original",
+      "selected": "preserve",
+      "declined": [
+        {
+          "candidate": "studio",
+          "reason": "No clear multi-axis quality improvement was measured."
+        },
+        {
+          "candidate": "studio_pro",
+          "reason": "Full recording rejected: post-master artifact guard failed: spurious bursts or envelope divergence"
+        }
+      ],
+      "audio": {
+        "frames": 3732480,
+        "sample_rate": 48000,
+        "channels": 1
+      }
+    },
+    {
+      "case": "content01",
+      "seconds": 18.993,
+      "peak_tree_rss_kib": 1632080,
+      "returncode": 0,
+      "status": "completed",
+      "outcome": "preserved_original",
+      "selected": "preserve",
+      "declined": [
+        {
+          "candidate": "studio",
+          "reason": "No clear multi-axis quality improvement was measured."
+        },
+        {
+          "candidate": "studio_pro",
+          "reason": "No clear multi-axis quality improvement was measured."
+        }
+      ],
+      "audio": {
+        "frames": 4339712,
+        "sample_rate": 48000,
+        "channels": 1
+      }
+    },
+    {
+      "case": "ashtray12",
+      "seconds": 24.229,
+      "peak_tree_rss_kib": 2080656,
+      "returncode": 0,
+      "status": "completed",
+      "outcome": "processed",
+      "selected": "studio",
+      "declined": [
+        {
+          "candidate": "studio_pro",
+          "reason": "No clear multi-axis quality improvement was measured."
+        }
+      ],
+      "audio": {
+        "frames": 2227200,
+        "sample_rate": 48000,
+        "channels": 1
+      }
+    },
+    {
+      "case": "cleaned_b_control",
+      "seconds": 23.22,
+      "peak_tree_rss_kib": 1703344,
+      "returncode": 0,
+      "status": "completed",
+      "outcome": "preserved_original",
+      "selected": "preserve",
+      "declined": [
+        {
+          "candidate": "studio",
+          "reason": "No clear multi-axis quality improvement was measured."
+        },
+        {
+          "candidate": "dereverb",
+          "reason": "post-master artifact guard failed: spurious bursts or envelope divergence"
+        }
+      ],
+      "audio": {
+        "frames": 4541440,
+        "sample_rate": 48000,
+        "channels": 1
+      }
+    }
+  ],
+  "live_auto": {
+    "date": "2026-11-25",
+    "case": "live full Flute automatic cleanup",
+    "original_download_exact": true,
+    "result_matches_tested_local_render": true,
+    "result_sha256": "6f53d5d02c0e76377f0afd2a514f11e47e7f80ac56fefa59c57344c445605c90",
+    "sample_rate": 48000,
+    "frames": 4541440,
+    "channels": 1,
+    "duration_s": 94.61333333333333,
+    "subtype": "PCM_24",
+    "cloud_ai": false,
+    "reconstruction": false
+  },
+  "live_chat": {
+    "date": "2026-11-25",
+    "case": "live full natural-language cleanup",
+    "instruction": "Reduce the background hiss and keep the voice natural.",
+    "result_matches_automatic_and_local_render": true,
+    "result_sha256": "6f53d5d02c0e76377f0afd2a514f11e47e7f80ac56fefa59c57344c445605c90",
+    "sample_rate": 48000,
+    "frames": 4541440,
+    "channels": 1,
+    "cloud_ai": false,
+    "reconstruction": false
+  },
+  "silero_evaluation_only": {
+    "source_commit": "bfa5f8cef40abb5de2bd4a2f4c3f22778172dfec",
+    "model_sha256": "07b3e9d41c520f59db3ca3f38fb944eb87e641bc3108ba14254f062b3fd9b24a",
+    "limitations": "Uncalibrated model scores; not speaker separation, language verification or music absence proof.",
+    "cases": [
+      {
+        "case": "flute",
+        "seconds": 0.274,
+        "mean_speech_score": 0.7743814533987701,
+        "fraction_above_05": 0.7622590463307406,
+        "fraction_above_08": 0.7433209333784241,
+        "energy_unit_speech_fraction": 1.0,
+        "units": 5
+      },
+      {
+        "case": "25",
+        "seconds": 0.193,
+        "mean_speech_score": 0.7606943870835741,
+        "fraction_above_05": 0.7467191601049868,
+        "fraction_above_08": 0.7327209098862643,
+        "energy_unit_speech_fraction": 0.9846849474912486,
+        "units": 5
+      },
+      {
+        "case": "april1",
+        "seconds": 0.204,
+        "mean_speech_score": 0.7946629498061822,
+        "fraction_above_05": 0.7888888888888889,
+        "fraction_above_08": 0.7786008230452675,
+        "energy_unit_speech_fraction": 0.9867541152263375,
+        "units": 5
+      },
+      {
+        "case": "content01",
+        "seconds": 0.236,
+        "mean_speech_score": 0.7357707635126068,
+        "fraction_above_05": 0.7239915074309978,
+        "fraction_above_08": 0.7140835102618542,
+        "energy_unit_speech_fraction": 0.991365325625295,
+        "units": 6
+      },
+      {
+        "case": "ashtray12",
+        "seconds": 0.12,
+        "mean_speech_score": 0.8382565927097638,
+        "fraction_above_05": 0.8262068965517242,
+        "fraction_above_08": 0.8068965517241379,
+        "energy_unit_speech_fraction": 1.0,
+        "units": 2
+      },
+      {
+        "case": "cleaned_b_control",
+        "seconds": 0.245,
+        "mean_speech_score": 0.7642186221016134,
+        "fraction_above_05": 0.7571863375042273,
+        "fraction_above_08": 0.7456881974974636,
+        "energy_unit_speech_fraction": 0.9815741262683202,
+        "units": 7
+      }
+    ]
+  },
+  "limitations": [
+    "Experimental unqualified acoustic/quality selection; no word-identity or universal quality proof.",
+    "Five originals and one processed control are development pilots, not an independent held-out listening evaluation.",
+    "Three originals were preserved; useful improvement was not established, not proof that no better treatment exists.",
+    "No Waves/iZotope comparison was run."
+  ],
+  "private_worker_restored": true,
+  "website_commit": "6e5816c7"
+}

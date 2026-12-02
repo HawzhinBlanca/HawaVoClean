@@ -1,0 +1,12 @@
+{
+  "date": "2026-11-25",
+  "case": "live full natural-language cleanup",
+  "instruction": "Reduce the background hiss and keep the voice natural.",
+  "result_matches_automatic_and_local_render": true,
+  "result_sha256": "6f53d5d02c0e76377f0afd2a514f11e47e7f80ac56fefa59c57344c445605c90",
+  "sample_rate": 48000,
+  "frames": 4541440,
+  "channels": 1,
+  "cloud_ai": false,
+  "reconstruction": false
+}

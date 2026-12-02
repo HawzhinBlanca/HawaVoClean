@@ -1,0 +1,86 @@
+{
+  "date": "2026-11-24",
+  "case": "signed-in live Extract speech from approved Lamo crop",
+  "url": "https://hawzhin.app/audio-cleaner",
+  "request": "Keep the speech",
+  "operation": "extract",
+  "cloud_ai": false,
+  "reconstruction_applied": false,
+  "downloads": {
+    "result": {
+      "bytes": 864056,
+      "sha256": "ac06428ab3209d61ef1a358b8e8ea57f4991dc94fb3ca9747c97ddf7b683f350",
+      "frames": 288004,
+      "sample_rate": 48000,
+      "channels": 1,
+      "finite": true
+    },
+    "original": {
+      "bytes": 864114,
+      "sha256": "67efebe5ec91b7d0477b4fd261a1b7a8fade05bd7a221e30465a790f8bc94d01",
+      "frames": 288004,
+      "sample_rate": 48000,
+      "channels": 1,
+      "finite": true
+    },
+    "complement": {
+      "bytes": 864056,
+      "sha256": "82d47a20c0ee1796fb065ca007063f2d356543992fa40b525db7041a1f5fa7de",
+      "frames": 288004,
+      "sample_rate": 48000,
+      "channels": 1,
+      "finite": true
+    }
+  },
+  "source_sha256": "67efebe5ec91b7d0477b4fd261a1b7a8fade05bd7a221e30465a790f8bc94d01",
+  "original_unchanged": true,
+  "recovered_after_reload": true,
+  "server_manifest_matches_downloads": true,
+  "planner": {
+    "fallback_reason": null,
+    "provider": "ollama"
+  },
+  "provenance": {
+    "audio_codec_sha256": "93929d357aadba28365a643cf5513dbb49e059a3045d7e8c0729108efd964a49",
+    "chunks": 1,
+    "complement_stem": "residual",
+    "config_sha256": "b768c3b04e107a7afb3865d9126c6159d4b604b4d3279f99446f4f50b9f2c26d",
+    "device": "mps",
+    "engine": "audioghost-sam-audio-lite",
+    "model": "audioghostai/sam-audio-large",
+    "model_config_sha256": "b768c3b04e107a7afb3865d9126c6159d4b604b4d3279f99446f4f50b9f2c26d",
+    "model_format": "safetensors",
+    "model_sample_rate": 48000,
+    "model_sha256": "839c3ab9b9bdaa0b5403d8e87072748c7fce17774f1b0e3c8cf58503ccb8d914",
+    "model_size": "large",
+    "operation": "extract",
+    "precision": "fp32",
+    "provider": "mps",
+    "qualification": "experimental_unqualified",
+    "quality": "high",
+    "runtime_ms": 20615.311,
+    "runtime_resources": {
+      "load_seconds": 10.593,
+      "mps_allocator_limit_bytes": 25769803776,
+      "mps_recommended_max_bytes": 40200896512,
+      "process_peak_rss_bytes": 15211298816,
+      "sampled_peak_mps_driver_bytes": 16408625152
+    },
+    "runtime_versions": {
+      "huggingface_hub": "0.36.2",
+      "numpy": "1.26.4",
+      "scipy": "1.17.1",
+      "torch": "2.9.0",
+      "torchaudio": "2.9.0",
+      "transformers": "4.57.6"
+    },
+    "sam_audio_commit": "bb4c6999d2677c7402360e426afc01ddfad6dce0",
+    "seed": 0,
+    "selected_stem": "target",
+    "steps": 32,
+    "text_encoder_sha256": "a90903540cc02cbeb7ff9f823f1a80eb778c7e22426a0e620b01c77a5ec8f5b4",
+    "upstream_commit": "e1691a32dc595871079894efb296d42bfb985400"
+  },
+  "a_b_position_preserved_seconds": 5.9,
+  "playback_verified": true
+}

@@ -1,0 +1,21 @@
+{
+  "date": "2026-11-25",
+  "source_commit": "b4009223b9b29da1f0349e8b15d0138c23a3b133",
+  "url": "https://hawzhin.app/audio-cleaner",
+  "case": "Known quiet-middle control derived from owner-approved processed B",
+  "mode": "local_instruction",
+  "instruction": "Reduce the background hiss and keep the voice natural.",
+  "result_download_matches_local_candidate_bytes": true,
+  "result_sha256": "2096b8b7eccaa9af86cdae9c46ce850f9c4b968e9690d9a0428f293245cdd43c",
+  "observed_ui_treatments": [
+    "Measured audio finishing",
+    "Voice level balancing"
+  ],
+  "frames": 1152000,
+  "sample_rate": 48000,
+  "channels": 1,
+  "subtype": "PCM_24",
+  "cloud_ai": false,
+  "reconstruction_applied": false,
+  "limitation": "Synthetic development control; correct alternative selection is not independent naturalness or word-fidelity qualification."
+}

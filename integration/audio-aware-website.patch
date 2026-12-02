@@ -1,0 +1,1363 @@
+diff --git a/public/sw-private-cache-cleanup.v1.js b/public/sw-private-cache-cleanup.v1.js
+index 0f890f7..555fea6 100644
+--- a/public/sw-private-cache-cleanup.v1.js
++++ b/public/sw-private-cache-cleanup.v1.js
+@@ -9,7 +9,11 @@ const navigationTimeoutMs = 12000;
+ const appNavigationTimeoutMs = 4000;
+ self.addEventListener('fetch', (event) => {
+   const url = new URL(event.request.url);
+-  if (event.request.method !== 'GET' || url.origin !== self.location.origin) return;
++  if (
++    event.request.method !== 'GET' ||
++    url.protocol !== self.location.protocol ||
++    url.origin !== self.location.origin
++  ) return;
+   if (event.request.mode !== 'navigate') {
+     // W-05: a hashed /assets/ file is public. Answer it from the install cache, else from the
+     // network without cookies: the __dpl deployment pin makes a request that carries it 404 for
+diff --git a/src/features/audio-cleaner/RecordingPlayer.tsx b/src/features/audio-cleaner/RecordingPlayer.tsx
+index e185566..4c8544a 100644
+--- a/src/features/audio-cleaner/RecordingPlayer.tsx
++++ b/src/features/audio-cleaner/RecordingPlayer.tsx
+@@ -1,13 +1,42 @@
+ import { useEffect, useRef, useState } from 'react';
+ import { Pause, Play, Volume2, VolumeX } from '@/lib/icons';
+ import { getDevicePixelRatio } from '@/lib/browserContext';
+-import { audioPeaks, formatTime } from './audio';
++import { audioPeaks, buildDifferenceAudio, encodeWavPcm16, formatTime, formatTimePrecise } from './audio';
+ 
+-type Props = { original: string; cleaned?: string; duration?: number; resultLabel?: string; listenMatch?: { original_gain_db: number; result_gain_db: number } };
+-export function RecordingPlayer({ original, cleaned, duration: initialDuration = 0, resultLabel = 'Result', listenMatch }: Props) {
++type AuditionVersion = 'original' | 'previous' | 'cleaned' | 'difference';
++type TimeSpan = { start_s: number; end_s: number };
++type Props = {
++  original: string;
++  cleaned?: string;
++  previous?: string;
++  previousLabel?: string;
++  duration?: number;
++  resultLabel?: string;
++  listenMatch?: { original_gain_db: number; result_gain_db: number };
++  region?: TimeSpan | null;
++  loopRange?: TimeSpan | null;
++  onClearLoop?: () => void;
++  seekRequest?: { time: number; seq: number; autoplay?: boolean } | null;
++  onTimeChange?: (seconds: number) => void;
++};
++
++export function RecordingPlayer({
++  original,
++  cleaned,
++  previous,
++  previousLabel = 'Previous',
++  duration: initialDuration = 0,
++  resultLabel = 'Result',
++  listenMatch,
++  region,
++  loopRange,
++  onClearLoop,
++  seekRequest,
++  onTimeChange,
++}: Props) {
+   const audio = useRef<HTMLAudioElement>(null);
+   const canvas = useRef<HTMLCanvasElement>(null);
+-  const [version, setVersion] = useState<'original' | 'cleaned'>(cleaned ? 'cleaned' : 'original');
++  const [version, setVersion] = useState<AuditionVersion>(cleaned ? 'cleaned' : 'original');
+   const [playing, setPlaying] = useState(false);
+   const [time, setTime] = useState(0);
+   const [duration, setDuration] = useState(initialDuration);
+@@ -15,15 +44,78 @@ export function RecordingPlayer({ original, cleaned, duration: initialDuration =
+   const [muted, setMuted] = useState(false);
+   const [matched, setMatched] = useState(true);
+   const matchAvailable = !!listenMatch && [listenMatch.original_gain_db, listenMatch.result_gain_db].every(value => Number.isFinite(value) && value >= -30 && value <= 0);
+-  const matchGain = matchAvailable && matched ? Math.pow(10, (version === 'original' ? listenMatch!.original_gain_db : listenMatch!.result_gain_db) / 20) : 1;
++  const origMatchLinear = matchAvailable && matched ? Math.pow(10, listenMatch!.original_gain_db / 20) : 1;
++  const resMatchLinear = matchAvailable && matched ? Math.pow(10, listenMatch!.result_gain_db / 20) : 1;
++  const matchGain = version === 'original' ? origMatchLinear : version === 'cleaned' ? resMatchLinear : 1;
+   const [peaks, setPeaks] = useState<Float32Array | null>(null);
+   const [playError, setPlayError] = useState('');
+   const [waveError, setWaveError] = useState(false);
++  const [differenceUrl, setDifferenceUrl] = useState<string | null>(null);
++  const [differenceLoading, setDifferenceLoading] = useState(false);
++  const [differenceError, setDifferenceError] = useState('');
++  const [differenceSafetyDb, setDifferenceSafetyDb] = useState<number | null>(null);
+   const switchPosition = useRef(0);
+   const resume = useRef(false);
+-  const source = version === 'cleaned' && cleaned ? cleaned : original;
++  const diffUrlRef = useRef<string | null>(null);
++
++  const effectiveVersion: AuditionVersion =
++    version === 'cleaned' && !cleaned
++      ? 'original'
++      : version === 'previous' && !previous
++        ? cleaned ? 'cleaned' : 'original'
++        : version === 'difference' && !cleaned
++          ? 'original'
++          : version;
+ 
+   useEffect(() => {
++    if (effectiveVersion !== 'difference' || !cleaned) return;
++    let cancelled = false;
++    const abort = new AbortController();
++    const context = new AudioContext();
++    setDifferenceLoading(true);
++    setDifferenceError('');
++    void Promise.all([
++      fetch(original, { signal: abort.signal }).then(r => { if (!r.ok) throw new Error('Original unavailable'); return r.arrayBuffer(); }),
++      fetch(cleaned, { signal: abort.signal }).then(r => { if (!r.ok) throw new Error('Result unavailable'); return r.arrayBuffer(); }),
++    ]).then(async ([origBytes, resBytes]) => {
++      const [origBuf, resBuf] = await Promise.all([context.decodeAudioData(origBytes), context.decodeAudioData(resBytes)]);
++      if (cancelled) return;
++      const diff = buildDifferenceAudio(origBuf, resBuf, { originalGain: origMatchLinear, resultGain: resMatchLinear });
++      const blob = encodeWavPcm16(diff.samples, diff.sampleRate);
++      const nextUrl = URL.createObjectURL(blob);
++      if (diffUrlRef.current) URL.revokeObjectURL(diffUrlRef.current);
++      diffUrlRef.current = nextUrl;
++      setDifferenceUrl(nextUrl);
++      setDifferenceSafetyDb(diff.safetyGain < 1 ? Math.round(20 * Math.log10(diff.safetyGain) * 10) / 10 : null);
++    }).catch(() => {
++      if (!cancelled) setDifferenceError('Difference preview could not be prepared in this browser.');
++    }).finally(() => {
++      if (!cancelled) setDifferenceLoading(false);
++      void context.close().catch(() => undefined);
++    });
++    return () => { cancelled = true; abort.abort(); void context.close().catch(() => undefined); };
++  }, [effectiveVersion, original, cleaned, origMatchLinear, resMatchLinear]);
++
++  useEffect(() => {
++    return () => {
++      if (diffUrlRef.current) {
++        URL.revokeObjectURL(diffUrlRef.current);
++        diffUrlRef.current = null;
++      }
++    };
++  }, []);
++
++  const source =
++    effectiveVersion === 'cleaned' && cleaned
++      ? cleaned
++      : effectiveVersion === 'previous' && previous
++        ? previous
++        : effectiveVersion === 'difference' && differenceUrl
++          ? differenceUrl
++          : original;
++
++  useEffect(() => {
++    if (effectiveVersion === 'difference' && !differenceUrl) return;
+     let stopped = false;
+     const abort = new AbortController();
+     const context = new AudioContext();
+@@ -35,7 +127,7 @@ export function RecordingPlayer({ original, cleaned, duration: initialDuration =
+       if (!stopped) { setPeaks(audioPeaks(buffer)); setDuration(buffer.duration); }
+     }).catch(() => { if (!stopped) setWaveError(true); }).finally(() => { void context.close().catch(() => undefined); });
+     return () => { stopped = true; abort.abort(); void context.close().catch(() => undefined); };
+-  }, [source]);
++  }, [source, effectiveVersion, differenceUrl]);
+ 
+   useEffect(() => {
+     const element = canvas.current;
+@@ -49,9 +141,22 @@ export function RecordingPlayer({ original, cleaned, duration: initialDuration =
+       ctx.scale(ratio, ratio);
+       const width = bounds.width, height = bounds.height, middle = height / 2;
+       ctx.clearRect(0, 0, width, height);
++      const highlight = loopRange || region;
++      if (highlight && duration > 0) {
++        const startX = Math.max(0, Math.min(width, width * highlight.start_s / duration));
++        const endX = Math.max(startX + 2, Math.min(width, width * highlight.end_s / duration));
++        ctx.fillStyle = loopRange ? 'rgba(17, 120, 110, 0.18)' : 'rgba(17, 120, 110, 0.12)';
++        ctx.fillRect(startX, 0, endX - startX, height);
++        ctx.strokeStyle = '#11786e'; ctx.lineWidth = 1;
++        ctx.beginPath();
++        ctx.moveTo(startX, 0); ctx.lineTo(startX, height);
++        ctx.moveTo(endX, 0); ctx.lineTo(endX, height);
++        ctx.stroke();
++      }
+       if (!peaks) return;
+       const maximum = Math.max(0.05, ...peaks);
+-      ctx.strokeStyle = '#11786e'; ctx.lineWidth = Math.max(1, width / peaks.length * 0.65);
++      ctx.strokeStyle = effectiveVersion === 'difference' ? '#8c4f1a' : '#11786e';
++      ctx.lineWidth = Math.max(1, width / peaks.length * 0.65);
+       ctx.beginPath();
+       peaks.forEach((peak, index) => {
+         const x = (index + 0.5) * width / peaks.length;
+@@ -66,36 +171,87 @@ export function RecordingPlayer({ original, cleaned, duration: initialDuration =
+     };
+     draw(); const observer = new ResizeObserver(draw); observer.observe(element);
+     return () => observer.disconnect();
+-  }, [peaks, time, duration]);
++  }, [peaks, time, duration, region, loopRange, effectiveVersion]);
+ 
+   useEffect(() => {
+     if (audio.current) { audio.current.volume = Math.min(1, volume * matchGain); audio.current.muted = muted; }
+   }, [volume, muted, matchGain]);
+ 
++  useEffect(() => {
++    if (!seekRequest || !audio.current) return;
++    const element = audio.current;
++    const maxT = Number.isFinite(element.duration) && element.duration > 0 ? element.duration : duration;
++    const target = Math.max(0, maxT > 0 ? Math.min(seekRequest.time, maxT) : seekRequest.time);
++    element.currentTime = target;
++    setTime(target);
++    onTimeChange?.(target);
++    if (seekRequest.autoplay) {
++      void element.play().catch(() => setPlayError('Press play to listen to this passage.'));
++    }
++  }, [seekRequest, duration, onTimeChange]);
++
+   async function togglePlay() {
+     const element = audio.current;
+     if (!element) return;
+     setPlayError('');
+     if (!element.paused) element.pause();
+     else {
+-      if (element.ended) element.currentTime = 0;
++      if (loopRange && (element.currentTime < loopRange.start_s || element.currentTime >= loopRange.end_s)) {
++        element.currentTime = loopRange.start_s;
++        setTime(loopRange.start_s);
++      } else if (element.ended) {
++        element.currentTime = 0;
++      }
+       try { await element.play(); } catch { setPlayError('Playback could not start. Press play to retry.'); }
+     }
+   }
+-  function selectVersion(next: 'original' | 'cleaned') {
+-    if (next === version) return;
++  function selectVersion(next: AuditionVersion) {
++    if (next === effectiveVersion) return;
+     switchPosition.current = audio.current?.currentTime || 0;
+     resume.current = !!audio.current && !audio.current.paused;
+     audio.current?.pause(); setVersion(next);
+   }
++  const previewLabel =
++    effectiveVersion === 'cleaned' && cleaned
++      ? `${resultLabel} preview`
++      : effectiveVersion === 'previous' && previous
++        ? `${previousLabel} edit preview`
++        : effectiveVersion === 'difference'
++          ? 'Difference (Original − Result)'
++          : 'Original recording';
++
+   return <section className="audio-player" aria-label="Recording preview">
+     {cleaned && <div className="audio-compare" role="group" aria-label="Playback version">
+       <span>Compare</span>
+-      <button type="button" aria-pressed={version === 'original'} onClick={() => selectVersion('original')}>Original</button>
+-      <button type="button" aria-pressed={version === 'cleaned'} onClick={() => selectVersion('cleaned')}>{resultLabel}</button>
+-    {matchAvailable && <label className="audio-match"><input type="checkbox" checked={matched} onChange={event => setMatched(event.target.checked)} />Match listening level</label>}
++      <button type="button" aria-pressed={effectiveVersion === 'original'} onClick={() => selectVersion('original')}>Original</button>
++      {previous && <button type="button" aria-pressed={effectiveVersion === 'previous'} onClick={() => selectVersion('previous')}>{previousLabel}</button>}
++      <button type="button" aria-pressed={effectiveVersion === 'cleaned'} onClick={() => selectVersion('cleaned')}>{resultLabel}</button>
++      <button type="button" aria-pressed={effectiveVersion === 'difference'} onClick={() => selectVersion('difference')}>Difference</button>
++      {matchAvailable && <label className="audio-match"><input type="checkbox" checked={matched} onChange={event => setMatched(event.target.checked)} />Match listening level</label>}
+     </div>}
+-    <audio ref={audio} src={source} preload="metadata" onTimeUpdate={event => setTime(event.currentTarget.currentTime)}
++    {effectiveVersion === 'difference' && <p className="audio-difference-note" role="status">
++      {differenceLoading
++        ? 'Preparing calibrated Difference audition…'
++        : differenceError
++          ? differenceError
++          : `Difference plays sample-aligned Original minus Result with gain compensation and -1 dBFS safety limiting${differenceSafetyDb !== null ? ` (${differenceSafetyDb} dB attenuation applied)` : ''}. Difference includes gain, phase, and processing changes—not only removed noise.`}
++    </p>}
++    {loopRange && <div className="audio-loop-bar" role="status">
++      <span>Looping passage {formatTimePrecise(loopRange.start_s)} – {formatTimePrecise(loopRange.end_s)}</span>
++      {onClearLoop && <button type="button" className="audio-text-button" onClick={onClearLoop}>Stop loop</button>}
++    </div>}
++    <audio ref={audio} src={source} preload="metadata" onTimeUpdate={event => {
++      const element = event.currentTarget;
++      const current = element.currentTime;
++      if (loopRange && current >= loopRange.end_s) {
++        element.currentTime = loopRange.start_s;
++        setTime(loopRange.start_s);
++        onTimeChange?.(loopRange.start_s);
++        return;
++      }
++      setTime(current);
++      onTimeChange?.(current);
++    }}
+       onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onEnded={() => setPlaying(false)}
+       onError={() => setPlayError('This preview could not load. Try loading the recording again.')}
+       onLoadedMetadata={event => {
+@@ -103,6 +259,7 @@ export function RecordingPlayer({ original, cleaned, duration: initialDuration =
+         if (Number.isFinite(element.duration)) setDuration(element.duration);
+         element.currentTime = Math.min(switchPosition.current, element.duration || 0);
+         setTime(element.currentTime);
++        onTimeChange?.(element.currentTime);
+         if (resume.current) { resume.current = false; void element.play().catch(() => setPlayError('Press play to continue listening.')); }
+       }} />
+     <div className="audio-waveform">
+@@ -110,7 +267,7 @@ export function RecordingPlayer({ original, cleaned, duration: initialDuration =
+       {!peaks && <span className="audio-waveform-note">{waveError ? 'Waveform unavailable. You can still listen below.' : 'Preparing waveform…'}</span>}
+       <input className="audio-waveform-seek" type="range" min="0" max={duration || 1} step="0.1" value={Math.min(time, duration || 1)}
+         aria-label="Recording position" aria-valuetext={`${formatTime(time)} of ${formatTime(duration)}`}
+-        disabled={!duration} onChange={event => { const value = Number(event.target.value); if (audio.current) audio.current.currentTime = value; setTime(value); }} />
++        disabled={!duration} onChange={event => { const value = Number(event.target.value); if (audio.current) audio.current.currentTime = value; setTime(value); onTimeChange?.(value); }} />
+     </div>
+     <div className="audio-ruler" aria-hidden="true">{[0, 0.25, 0.5, 0.75, 1].map(fraction => <span key={fraction}>{formatTime(duration * fraction)}</span>)}</div>
+     <div className="audio-transport">
+@@ -120,7 +277,7 @@ export function RecordingPlayer({ original, cleaned, duration: initialDuration =
+         <button type="button" className="audio-icon-button" aria-label={muted || volume === 0 ? 'Unmute recording' : 'Mute recording'} onClick={() => { if (volume === 0) setVolume(1); setMuted(!muted && volume > 0); }}>{muted || volume === 0 ? <VolumeX /> : <Volume2 />}</button>
+         <input type="range" aria-label="Volume" min="0" max="1" step="0.05" value={muted ? 0 : volume} onChange={event => { setMuted(false); setVolume(Number(event.target.value)); }} />
+       </div>
+-      <span className="audio-preview-label">{version === 'cleaned' && cleaned ? `${resultLabel} preview` : 'Original recording'}</span>
++      <span className="audio-preview-label">{previewLabel}</span>
+     </div>
+     {playError && <p className="audio-inline-error" role="alert">{playError}</p>}
+   </section>;
+diff --git a/src/features/audio-cleaner/audio-cleaner.css b/src/features/audio-cleaner/audio-cleaner.css
+index 9ee63ea..6c47381 100644
+--- a/src/features/audio-cleaner/audio-cleaner.css
++++ b/src/features/audio-cleaner/audio-cleaner.css
+@@ -131,4 +131,45 @@
+ .audio-result-summary details { margin-top: 16px; color: var(--audio-muted); }
+ .audio-result-summary summary { cursor: pointer; min-height: 44px; padding: 10px 0; color: hsl(var(--primary)); }
+ .audio-result-summary details p { margin-top: 8px; overflow-wrap: anywhere; }
+-@media (max-width: 640px) { .audio-options { flex-direction: column; gap: 16px; } .audio-delivery, .audio-delivery select { width: 100%; } .audio-auto-description h2 { font-size: 19px; } .audio-compare { flex-wrap: wrap; } .audio-match { flex-basis: 100%; margin-left: 0; } }
++.audio-revision-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 14px; margin-bottom: 16px; border: 1px solid hsl(var(--border)); border-radius: 6px; background: hsl(170 30% 98%); font-size: 13px; color: var(--audio-ink); }
++.audio-region-panel { margin-top: 14px; padding: 12px 14px; border: 1px solid hsl(var(--border)); border-radius: 6px; background: hsl(213 30% 99%); }
++.audio-region-toggle { display: flex; align-items: center; gap: 10px; min-height: 44px; font-size: 13px; font-weight: 600; cursor: pointer; }
++.audio-region-toggle input { accent-color: hsl(var(--primary)); width: 16px; height: 16px; }
++.audio-region-toggle em { font-style: normal; font-weight: 450; color: var(--audio-muted); margin-left: 6px; font-size: 12px; }
++.audio-region-controls { margin-top: 10px; display: flex; flex-direction: column; gap: 10px; }
++.audio-region-inputs { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; font-size: 13px; }
++.audio-region-inputs label { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; }
++.audio-region-inputs input[type=number] { width: 92px; min-height: 38px; padding: 4px 10px; border: 1px solid hsl(var(--input)); border-radius: 5px; background: white; font-variant-numeric: tabular-nums; font-weight: 500; }
++.audio-region-summary { color: var(--audio-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
++.audio-region-actions { display: flex; flex-wrap: wrap; gap: 14px; }
++.audio-difference-note { margin: 4px 0 10px; padding: 8px 12px; border-radius: 5px; background: hsl(36 65% 96%); color: hsl(28 55% 24%); font-size: 12px; }
++.audio-loop-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 4px 0 8px; padding: 4px 12px; border-radius: 5px; background: hsl(var(--primary-soft)); color: hsl(var(--primary)); font-size: 12px; font-variant-numeric: tabular-nums; }
++.audio-evidence-card { margin-top: 24px; padding: 20px; border: 1px solid hsl(var(--border)); border-radius: 8px; background: hsl(213 30% 99%); font-size: 13px; }
++.audio-evidence-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
++.audio-evidence-header h2 { font-size: 16px; font-weight: 650; }
++.audio-evidence-lead { color: var(--audio-ink); font-size: 14px; margin-bottom: 14px; overflow-wrap: anywhere; }
++.audio-evidence-findings { display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; }
++.audio-evidence-findings li { display: flex; align-items: baseline; gap: 10px; }
++.audio-timeline-block { margin-top: 14px; padding-top: 14px; border-top: 1px solid hsl(var(--border)); }
++.audio-timeline-block h3, .audio-observation-header h3 { font-size: 14px; font-weight: 650; margin-bottom: 8px; }
++.audio-timeline-list { display: flex; flex-direction: column; gap: 8px; }
++.audio-timeline-item { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
++.audio-timestamp-pill { display: inline-flex; align-items: center; min-height: 36px; padding: 4px 12px; border: 1px solid hsl(var(--primary)); border-radius: 999px; background: white; color: hsl(var(--primary)); font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; cursor: pointer; }
++.audio-timestamp-pill:hover { background: hsl(var(--primary-soft)); }
++.audio-timeline-summary { color: var(--audio-muted); overflow-wrap: anywhere; }
++.audio-confidence { font-size: 11px; color: var(--audio-muted); font-variant-numeric: tabular-nums; }
++.audio-use-span { min-height: 34px; font-size: 12px; }
++.audio-observation-card { margin-top: 14px; padding: 14px; border: 1px solid hsl(var(--border)); border-radius: 6px; background: white; }
++.audio-observation-header { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 8px; }
++.audio-observation-header h3 { margin-bottom: 0; }
++.audio-observation-card > p { color: var(--audio-ink); font-size: 13px; overflow-wrap: anywhere; }
++.audio-sound-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
++.audio-sound-chip { display: inline-flex; align-items: center; padding: 2px 10px; border-radius: 999px; background: hsl(213 25% 94%); color: var(--audio-ink); font-size: 12px; }
++.audio-observation-meta { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 10px; font-size: 12px; color: var(--audio-muted); }
++.audio-anchors-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; padding-top: 12px; border-top: 1px solid hsl(var(--border)); font-size: 12px; color: var(--audio-muted); }
++.audio-badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 650; text-transform: uppercase; letter-spacing: .02em; flex-shrink: 0; }
++.audio-badge-measured { background: hsl(170 40% 92%); color: hsl(174 78% 20%); }
++.audio-badge-estimated { background: hsl(42 70% 92%); color: hsl(30 60% 24%); }
++.audio-badge-model_detected, .audio-badge-model_heard { background: hsl(218 50% 93%); color: hsl(220 65% 28%); }
++.audio-badge-info { background: hsl(213 25% 93%); color: var(--audio-ink); }
++@media (max-width: 640px) { .audio-options { flex-direction: column; gap: 16px; } .audio-delivery, .audio-delivery select { width: 100%; } .audio-auto-description h2 { font-size: 19px; } .audio-compare { flex-wrap: wrap; } .audio-match { flex-basis: 100%; margin-left: 0; } .audio-revision-bar { flex-direction: column; align-items: flex-start; } }
+diff --git a/src/features/audio-cleaner/audio.ts b/src/features/audio-cleaner/audio.ts
+index 9fff6b1..3fac25d 100644
+--- a/src/features/audio-cleaner/audio.ts
++++ b/src/features/audio-cleaner/audio.ts
+@@ -1,5 +1,7 @@
+ export const MAX_AUDIO_BYTES = 20 * 1024 * 1024;
+ export const MAX_GENERATED_AUDIO_BYTES = 64 * 1024 * 1024;
++export const MAX_AUDIO_SECONDS = 120;
++export const MIN_REGION_SECONDS = 0.05;
+ export const RECORDING_ACCEPT = '.wav,.m4a,.mp4,audio/wav,audio/x-wav,audio/mp4,video/mp4,audio/x-m4a';
+ export type RecordingInfo = { duration: number | null; sampleRate: number | null; channels: number | null };
+ export function isCompressedRecording(file: { name?: string }) { return /\.(?:m4a|mp4)$/i.test(file.name || ''); }
+@@ -13,6 +15,13 @@ export function formatTime(seconds: number) {
+   return `${Math.floor(value / 60).toString().padStart(2, '0')}:${(value % 60).toString().padStart(2, '0')}`;
+ }
+ 
++export function formatTimePrecise(seconds: number) {
++  const safe = Math.max(0, Number.isFinite(seconds) ? seconds : 0);
++  const mins = Math.floor(safe / 60);
++  const secs = safe - mins * 60;
++  return `${mins.toString().padStart(2, '0')}:${secs.toFixed(1).padStart(4, '0')}`;
++}
++
+ /** Read the bounded RIFF header before asking the browser to decode or upload it. */
+ export async function inspectRecording(file: Blob & { name?: string }): Promise<RecordingInfo> {
+   if (!file.size || file.size > MAX_AUDIO_BYTES || (file.name && !/\.(?:wav|m4a|mp4)$/i.test(file.name))) {
+@@ -68,3 +77,81 @@ export function audioPeaks(buffer: AudioBuffer, count = 640): Float32Array {
+   }
+   return peaks;
+ }
++
++const DIFFERENCE_CEILING = 0.89125; // -1.0 dBFS safety limit for Difference audition
++
++export type DifferenceAudioResult = {
++  samples: Float32Array[];
++  sampleRate: number;
++  peak: number;
++  safetyGain: number;
++};
++
++/** Build a sample-aligned, gain-compensated, volume-safe Original - Result audition buffer. */
++export function buildDifferenceAudio(
++  original: Pick<AudioBuffer, 'numberOfChannels' | 'length' | 'sampleRate' | 'getChannelData'>,
++  result: Pick<AudioBuffer, 'numberOfChannels' | 'length' | 'sampleRate' | 'getChannelData'>,
++  options?: { originalGain?: number; resultGain?: number },
++): DifferenceAudioResult {
++  const channels = Math.max(1, Math.min(original.numberOfChannels, result.numberOfChannels));
++  const frames = Math.min(original.length, result.length);
++  const origGain = Number.isFinite(options?.originalGain) ? Math.max(0, Math.min(1, options!.originalGain!)) : 1;
++  const resGain = Number.isFinite(options?.resultGain) ? Math.max(0, Math.min(1, options!.resultGain!)) : 1;
++  const samples: Float32Array[] = [];
++  let peak = 0;
++  for (let ch = 0; ch < channels; ch++) {
++    const a = original.getChannelData(ch);
++    const b = result.getChannelData(ch);
++    const diff = new Float32Array(frames);
++    for (let i = 0; i < frames; i++) {
++      const val = a[i] * origGain - b[i] * resGain;
++      const finite = Number.isFinite(val) ? val : 0;
++      diff[i] = finite;
++      const abs = Math.abs(finite);
++      if (abs > peak) peak = abs;
++    }
++    samples.push(diff);
++  }
++  const safetyGain = peak > DIFFERENCE_CEILING ? DIFFERENCE_CEILING / peak : 1;
++  if (safetyGain < 1) {
++    for (const channel of samples) {
++      for (let i = 0; i < channel.length; i++) channel[i] *= safetyGain;
++    }
++  }
++  return { samples, sampleRate: original.sampleRate, peak, safetyGain };
++}
++
++/** Encode float32 planar channels into a standard PCM-16 WAV Blob for browser playback. */
++export function encodeWavPcm16(channels: Float32Array[], sampleRate: number): Blob {
++  const numChannels = Math.max(1, channels.length);
++  const frames = channels[0]?.length ?? 0;
++  const blockAlign = numChannels * 2;
++  const dataBytes = frames * blockAlign;
++  const buffer = new ArrayBuffer(44 + dataBytes);
++  const view = new DataView(buffer);
++  const writeStr = (offset: number, value: string) => {
++    for (let i = 0; i < value.length; i++) view.setUint8(offset + i, value.charCodeAt(i));
++  };
++  writeStr(0, 'RIFF');
++  view.setUint32(4, 36 + dataBytes, true);
++  writeStr(8, 'WAVE');
++  writeStr(12, 'fmt ');
++  view.setUint32(16, 16, true);
++  view.setUint16(20, 1, true);
++  view.setUint16(22, numChannels, true);
++  view.setUint32(24, Math.max(8000, Math.round(sampleRate)), true);
++  view.setUint32(28, Math.max(8000, Math.round(sampleRate)) * blockAlign, true);
++  view.setUint16(32, blockAlign, true);
++  view.setUint16(34, 16, true);
++  writeStr(36, 'data');
++  view.setUint32(40, dataBytes, true);
++  let offset = 44;
++  for (let i = 0; i < frames; i++) {
++    for (let ch = 0; ch < numChannels; ch++) {
++      const clamped = Math.max(-1, Math.min(1, channels[ch][i] ?? 0));
++      view.setInt16(offset, clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767), true);
++      offset += 2;
++    }
++  }
++  return new Blob([buffer], { type: 'audio/wav' });
++}
+diff --git a/src/features/audio-cleaner/useAudioJob.ts b/src/features/audio-cleaner/useAudioJob.ts
+index 095e79c..0686292 100644
+--- a/src/features/audio-cleaner/useAudioJob.ts
++++ b/src/features/audio-cleaner/useAudioJob.ts
+@@ -1,30 +1,72 @@
+ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+ import { createClient } from '@supabase/supabase-js';
+ import { captureAuthRequestOwner, useAuth } from '@/hooks/useAuth';
+-import { MAX_AUDIO_BYTES, MAX_GENERATED_AUDIO_BYTES, inspectRecording, recordingBasename, recordingContentType } from './audio';
++import { MAX_AUDIO_BYTES, MAX_AUDIO_SECONDS, MAX_GENERATED_AUDIO_BYTES, MIN_REGION_SECONDS, inspectRecording, recordingBasename, recordingContentType } from './audio';
+ 
+ export type CleanOptions = { version: 1; mode: 'auto' | 'manual'; instruction?: string; delivery: 'natural' | 'podcast'; reconstruction: { allow: boolean; consent_version: 'voice-reconstruction-v1' | null }; original_name: string; content_type: string };
+ export type EditTurn = { role: 'user' | 'assistant'; content: string };
+-export type EditOptions = { version: 1; mode: 'edit'; instruction: string; history?: EditTurn[]; original_name: string; content_type: string };
+-type StartSettings = Pick<CleanOptions, 'mode' | 'delivery' | 'reconstruction' | 'instruction'> | Pick<EditOptions, 'mode' | 'instruction' | 'history'>;
++export type EditRegion = { start_s: number; end_s: number };
++export type EditOptions = { version: 1 | 2; mode: 'edit'; instruction: string; history?: EditTurn[]; parent_job_id?: string; region?: EditRegion; original_name: string; content_type: string };
++type StartSettings = Pick<CleanOptions, 'mode' | 'delivery' | 'reconstruction' | 'instruction'> | Pick<EditOptions, 'mode' | 'instruction' | 'history' | 'parent_job_id' | 'region'>;
++export type DefectSpan = {
++  kind?: string; start_s: number; end_s: number; severity?: 'info' | 'warning';
++  status?: 'measured' | 'estimated' | 'model_detected' | string; method?: string;
++  confidence?: number; label?: string; summary?: string;
++};
++export type AudioObservation = {
++  available?: boolean; model?: string | null; clip_start_s?: number; clip_end_s?: number;
++  summary?: string; sounds_heard?: string[]; speech_present?: boolean | null;
++  target_queried?: string | null; target_present?: boolean | null; confidence?: number | null;
++  status?: 'model_heard' | 'unavailable' | 'error' | string; runtime_ms?: number | null; reason?: string | null;
++};
++export type EvidenceFinding = {
++  kind?: string; severity?: 'info' | 'warning';
++  status?: 'measured' | 'estimated' | 'model_detected' | 'model_heard' | string;
++  summary?: string; detail?: string; evidence?: string;
++};
++export type EvidenceSummary = {
++  findings?: EvidenceFinding[]; defect_timeline?: DefectSpan[]; audio_observation?: AudioObservation;
++  summary?: string; uncertainty?: string[]; notes?: string[];
++};
+ export type CleanSummary = {
+-  version?: number; outcome?: 'processed' | 'preserved_original' | 'needs_clarification'; selected_outcome?: string;
+-  operation?: 'clean' | 'extract' | 'remove'; target?: string | null; complement_role?: 'target' | 'residual'; needs_clarification?: boolean; question?: string;
+-  findings?: Array<{ kind?: string; severity?: 'info' | 'warning'; summary?: string; evidence?: string }>;
++  version?: number; outcome?: 'processed' | 'preserved_original' | 'needs_clarification' | 'explain'; selected_outcome?: string;
++  operation?: 'clean' | 'extract' | 'remove' | 'explain'; target?: string | null; complement_role?: 'target' | 'residual'; needs_clarification?: boolean; question?: string;
++  explanation?: string;
++  findings?: EvidenceFinding[];
+   treatments?: Array<{ kind?: string; name?: string; status: string; reason?: string; summary?: string }>;
+   reconstruction?: { allowed?: boolean; applied?: boolean; reason?: string };
+   listen_match?: { original_gain_db: number; result_gain_db: number };
+   limitations?: string[];
++  evidence_summary?: EvidenceSummary;
++  defect_timeline?: DefectSpan[];
++  audio_observation?: AudioObservation;
++  anchors?: Array<['+' | '-', number, number]>;
++  compared_windows?: Array<{ start_s?: number; end_s?: number; selected?: string }>;
++  parent_job_id?: string | null;
++  revision?: number | { number?: number; source?: string };
+ };
+ export type AudioCapabilities = { version: 1; policy: string; auto: { available: boolean; reason?: string }; reconstruction: { available: boolean; reason?: string }; cloud_ai: false; updated_at: string; expires_at: string };
+-export type EditCapabilities = { version: 1; policy: 'local-audio-edit-v1'; chat: { available: boolean; reason?: string }; separation: { available: boolean; reason?: string }; cloud_ai: false; updated_at: string; expires_at: string };
++export type EditCapabilities = { version: 1; policy: 'local-audio-edit-v1'; chat: { available: boolean; reason?: string }; separation: { available: boolean; reason?: string }; audio_listener?: { available: boolean; reason?: string }; span_separation?: boolean; cloud_ai: false; updated_at: string; expires_at: string };
+ export type AudioJob = {
+   id: string; state: 'uploading' | 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'; instruction: string;
+   message: string; expires_at: string; cancel_requested: boolean; request_version?: number; options?: CleanOptions | EditOptions;
++  parent_job_id?: string | null;
+   phase?: string; summary?: CleanSummary | null; reference_path?: string | null; result_path?: string | null;
+-  manifest?: { version: number; outcome: 'processed' | 'preserved_original'; operation?: 'clean' | 'extract' | 'remove'; reference: { path: string }; result: { path: string }; complement?: { path: string }; audio: { frames: number; sample_rate: number; channels: number } } | null;
++  manifest?: { version: number; outcome: 'processed' | 'preserved_original' | 'explain'; operation?: 'clean' | 'extract' | 'remove' | 'explain'; reference?: { path: string }; result?: { path: string }; complement?: { path: string }; audio?: { frames: number; sample_rate: number; channels: number } } | null;
+ };
++const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+ export const isActiveJob = (job: AudioJob | null) => !!job && ['uploading', 'queued', 'running'].includes(job.state);
++export function isExplainJob(job: AudioJob | null) {
++  return job?.manifest?.outcome === 'explain' || job?.summary?.outcome === 'explain' || job?.summary?.operation === 'explain' || job?.manifest?.operation === 'explain';
++}
++export function validateEditRegion(region: EditRegion | null | undefined, maxDuration = MAX_AUDIO_SECONDS): EditRegion | null {
++  if (!region) return null;
++  const start = Number(region.start_s);
++  const end = Number(region.end_s);
++  const ceiling = Number.isFinite(maxDuration) && maxDuration > 0 ? Math.min(MAX_AUDIO_SECONDS, maxDuration) : MAX_AUDIO_SECONDS;
++  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end > ceiling || end - start < MIN_REGION_SECONDS - 1e-9) return null;
++  return { start_s: Math.round(start * 1000) / 1000, end_s: Math.round(end * 1000) / 1000 };
++}
+ export function freshCapabilities(value: AudioCapabilities | null) {
+   return !!value && value.version === 1 && value.policy === 'speech-preserve-v1' && value.cloud_ai === false && typeof value.auto?.available === 'boolean' && typeof value.reconstruction?.available === 'boolean' && Number.isFinite(Date.parse(value.expires_at)) && Date.parse(value.expires_at) > Date.now();
+ }
+@@ -32,14 +74,24 @@ export function freshEditCapabilities(value: EditCapabilities | null) {
+   return !!value && value.version === 1 && value.policy === 'local-audio-edit-v1' && value.cloud_ai === false && typeof value.chat?.available === 'boolean' && typeof value.separation?.available === 'boolean' && Number.isFinite(Date.parse(value.expires_at)) && Date.parse(value.expires_at) > Date.now();
+ }
+ export function resultOperation(job: AudioJob | null) { return job?.summary?.operation || job?.manifest?.operation || 'clean'; }
+-export function resultLabel(job: AudioJob | null) { return resultOperation(job) === 'extract' ? 'Kept sound' : resultOperation(job) === 'remove' ? 'Remaining audio' : 'Result'; }
++export function resultLabel(job: AudioJob | null) { return resultOperation(job) === 'extract' ? 'Kept sound' : resultOperation(job) === 'remove' ? 'Remaining audio' : resultOperation(job) === 'explain' ? 'Diagnosis' : 'Result'; }
++export function jobParentId(job: AudioJob | null): string | null {
++  const fromColumn = job?.parent_job_id;
++  const fromSummary = job?.summary?.parent_job_id;
++  const fromOptions = job?.options && job.options.mode === 'edit' ? job.options.parent_job_id : undefined;
++  const candidate = fromColumn || fromSummary || fromOptions;
++  return typeof candidate === 'string' && UUID_RE.test(candidate) ? candidate : null;
++}
+ type DownloadArtifact = { url: string; name: string };
+ type LoadedAudio = { jobId: string; original: string; cleaned: string; download: string; downloadName: string; originalDownload: string; originalName: string; preserved: boolean; complementPath?: string; complement?: DownloadArtifact };
++type PreviousAudio = { jobId: string; url: string; label: string };
+ const columns = 'id,state,instruction,message,expires_at,cancel_requested,request_version,options,phase,summary,reference_path,result_path,manifest';
+ function friendlyError(error: unknown) {
+   const message = error && typeof error === 'object' && 'message' in error ? String(error.message) : '';
+   if (/prototype is busy|processor is busy/i.test(message)) return 'The audio processor is busy with another recording. Please try again shortly.';
+   if (/access denied|jwt|sign in|account changed/i.test(message)) return 'Your session has changed. Please sign in again to continue.';
++  if (/parent.*unavailable|parent.*not completed|parent job/i.test(message)) return 'The previous edit is no longer available to revise. Start fresh from the original recording.';
++  if (/invalid audio edit region/i.test(message)) return 'Select a valid passage of at least 0.05 seconds within the recording.';
+   if (/auto.*unavailable/i.test(message)) return 'Automatic cleanup is temporarily unavailable. Reconnect or ask for a change.';
+   if (/capabilit/i.test(message)) return 'The private audio processor is temporarily unavailable. Reconnect and try again.';
+   if (/assistant.*unavailable|local.*unavailable|worker.*prepared/i.test(message)) return 'The private audio assistant is temporarily unavailable. Reconnect and try again.';
+@@ -56,11 +108,25 @@ export function useAudioJob(enabled: boolean) {
+   const [cancelling, setCancelling] = useState(false); const [loadingResult, setLoadingResult] = useState(false);
+   const [loadingComplement, setLoadingComplement] = useState(false);
+   const [loaded, setLoaded] = useState<LoadedAudio | null>(null);
++  const [previousAudio, setPreviousAudio] = useState<PreviousAudio | null>(null);
+   const scope = useMemo(() => ({ userId: user?.id, revision: principalRevision, alive: false }), [user?.id, principalRevision]);
+   const requestVersion = useRef(0); const mutation = useRef(false); const resultRequest = useRef(false);
+   const complementRequest = useRef(false);
+   const urls = useRef<string[]>([]); const currentJobId = useRef<string | null>(null);
+-  const revoke = useCallback(() => { urls.current.forEach(URL.revokeObjectURL); urls.current = []; }, []);
++  const loadedRef = useRef<LoadedAudio | null>(null);
++  const previousAudioRef = useRef<PreviousAudio | null>(null);
++  const revoke = useCallback((keepUrl?: string) => {
++    urls.current.forEach(url => { if (url !== keepUrl) URL.revokeObjectURL(url); });
++    urls.current = [];
++  }, []);
++  const clearPrevious = useCallback(() => {
++    if (previousAudioRef.current) {
++      URL.revokeObjectURL(previousAudioRef.current.url);
++      previousAudioRef.current = null;
++      setPreviousAudio(null);
++    }
++  }, []);
++  useEffect(() => { loadedRef.current = loaded; }, [loaded]);
+   const client = useCallback(() => {
+     const owner = scope.userId && captureAuthRequestOwner(scope.userId);
+     const current = () => !!owner && scope.alive && owner.isCurrent() && owner.principalRevision === scope.revision;
+@@ -73,10 +139,10 @@ export function useAudioJob(enabled: boolean) {
+   }, [scope]);
+   useEffect(() => {
+     scope.alive = true; requestVersion.current++; mutation.current = false; resultRequest.current = false; complementRequest.current = false;
+-    currentJobId.current = null; setJob(null); setCapabilities(null); setEditCapabilities(null); setLoaded(null); setStage(null); setError(''); setRefreshError(''); setCancelling(false); setLoadingResult(false); setLoadingComplement(false);
++    currentJobId.current = null; loadedRef.current = null; setJob(null); setCapabilities(null); setEditCapabilities(null); setLoaded(null); clearPrevious(); setStage(null); setError(''); setRefreshError(''); setCancelling(false); setLoadingResult(false); setLoadingComplement(false);
+     const versions = requestVersion;
+-    return () => { scope.alive = false; versions.current++; revoke(); };
+-  }, [scope, revoke]);
++    return () => { scope.alive = false; versions.current++; revoke(); clearPrevious(); };
++  }, [scope, revoke, clearPrevious]);
+   const refreshCapabilities = useCallback(async () => {
+     if (!enabled || !scope.userId) return;
+     await Promise.all([
+@@ -125,8 +191,23 @@ export function useAudioJob(enabled: boolean) {
+     const id = crypto.randomUUID(); let reserved = false;
+     const context = (() => { try { return client(); } catch { return null; } })();
+     const metadata = { original_name: recordingBasename(file.name), content_type: recordingContentType(file) };
++    const parentId = editing && settings.parent_job_id && UUID_RE.test(settings.parent_job_id) ? settings.parent_job_id.toLowerCase() : undefined;
++    const validRegion = editing && settings.region ? validateEditRegion(settings.region) : null;
++    if (editing && settings.region && !validRegion) {
++      if (scope.alive) { setError('Select a passage of at least 0.05 seconds within 120 seconds.'); mutation.current = false; setStage(null); }
++      return false;
++    }
++    const useV2Edit = Boolean(parentId || validRegion);
+     const options: CleanOptions | EditOptions = editing
+-      ? { version: 1, mode: 'edit', instruction: settings.instruction.trim(), ...(settings.history?.length ? { history: settings.history.slice(-4) } : {}), ...metadata }
++      ? {
++          version: useV2Edit ? 2 : 1,
++          mode: 'edit',
++          instruction: settings.instruction.trim(),
++          ...(settings.history?.length ? { history: settings.history.slice(-4) } : {}),
++          ...(parentId ? { parent_job_id: parentId } : {}),
++          ...(validRegion ? { region: validRegion } : {}),
++          ...metadata,
++        }
+       : { version: 1, ...settings, reconstruction: settings.mode === 'manual' ? { allow: false, consent_version: null } : settings.reconstruction, ...metadata };
+     if (options.mode === 'auto') delete options.instruction;
+     else options.instruction = options.instruction?.trim() || '';
+@@ -140,12 +221,24 @@ export function useAudioJob(enabled: boolean) {
+       }
+       const { api, current, userId } = context; await inspectRecording(file); if (!current()) return false;
+       const reserve = await api.rpc(editing ? 'audio_edit_reserve' : 'audio_auto_reserve', { job_id: id, options }); if (reserve.error) throw reserve.error;
+-      reserved = true; if (!current()) return false; revoke(); setLoaded(null); setStage('uploading');
++      reserved = true; if (!current()) return false;
++      const priorLoaded = loadedRef.current;
++      let preservedPreviousUrl: string | undefined;
++      if (parentId && priorLoaded && priorLoaded.jobId.toLowerCase() === parentId) {
++        clearPrevious();
++        preservedPreviousUrl = priorLoaded.cleaned;
++        const retained: PreviousAudio = { jobId: priorLoaded.jobId, url: priorLoaded.cleaned, label: 'Previous' };
++        previousAudioRef.current = retained;
++        setPreviousAudio(retained);
++      } else if (!parentId) {
++        clearPrevious();
++      }
++      revoke(preservedPreviousUrl); setLoaded(null); setStage('uploading');
+       const upload = await api.storage.from('audio-prototype').upload(`${userId}/${id}/input.wav`, file, { contentType: options.content_type, upsert: false });
+       if (upload.error) throw upload.error; if (!current()) return false; setStage('submitting');
+       const submit = await api.rpc('audio_prototype_submit', { job_id: id }); if (submit.error) throw submit.error; if (!current()) return false;
+       currentJobId.current = id;
+-      setJob({ id, state: 'queued', request_version: editing ? 3 : 2, options, instruction: options.instruction || '', message: 'Waiting for the private audio processor.', expires_at: '', cancel_requested: false });
++      setJob({ id, state: 'queued', request_version: editing ? 3 : 2, options, parent_job_id: parentId ?? null, instruction: options.instruction || '', message: 'Waiting for the private audio processor.', expires_at: '', cancel_requested: false });
+       setRefreshError(''); return id;
+     } catch (failure) {
+       if (context?.current()) {
+@@ -162,7 +255,7 @@ export function useAudioJob(enabled: boolean) {
+     finally { if (scope.alive) setCancelling(false); }
+   }
+   async function loadResult() {
+-    if (!job || job.state !== 'completed' || resultRequest.current || loaded?.jobId === job.id) return;
++    if (!job || job.state !== 'completed' || isExplainJob(job) || resultRequest.current || loaded?.jobId === job.id) return;
+     resultRequest.current = true; setLoadingResult(true); setError('');
+     try {
+       const { api, current, userId } = client();
+@@ -175,8 +268,8 @@ export function useAudioJob(enabled: boolean) {
+         return response.data;
+       };
+       const modern = job.request_version === 2 || job.request_version === 3;
+-      const referencePath = job.reference_path || job.manifest?.reference.path;
+-      const resultPath = job.result_path || job.manifest?.result.path;
++      const referencePath = job.reference_path || job.manifest?.reference?.path;
++      const resultPath = job.result_path || job.manifest?.result?.path;
+       if (modern && (!referencePath || !resultPath)) throw new Error('Result manifest unavailable');
+       const reference = await download(modern ? 'audio-generated' : 'audio-prototype', modern ? referencePath! : `${userId}/${job.id}/input.wav`, modern ? MAX_GENERATED_AUDIO_BYTES : MAX_AUDIO_BYTES);
+       const result = referencePath && referencePath === resultPath ? reference : await download(modern ? 'audio-generated' : 'audio-prototype', modern ? resultPath! : `${userId}/${job.id}/output.wav`, MAX_GENERATED_AUDIO_BYTES);
+@@ -186,11 +279,19 @@ export function useAudioJob(enabled: boolean) {
+       revoke();
+       const originalUrl = URL.createObjectURL(reference); urls.current.push(originalUrl);
+       const cleanedUrl = result === reference ? originalUrl : URL.createObjectURL(result); if (cleanedUrl !== originalUrl) urls.current.push(cleanedUrl);
+-      const rawUrl = original === reference ? originalUrl : URL.createObjectURL(original); if (rawUrl !== originalUrl) urls.current.push(rawUrl);
+-      const downloadUrl = preserved ? rawUrl : cleanedUrl;
++      // Safari/WebKit can silently ignore or play inline when `<a download>` points to an
++      // `audio/wav` blob URL that is also bound to an `<audio>` element. Wrap download blobs as
++      // `application/octet-stream` so Safari always saves the file cleanly.
++      const toDownloadUrl = (blob: Blob) => {
++        const url = URL.createObjectURL(new Blob([blob], { type: 'application/octet-stream' }));
++        urls.current.push(url);
++        return url;
++      };
++      const rawDownloadUrl = toDownloadUrl(original);
++      const downloadUrl = preserved ? rawDownloadUrl : toDownloadUrl(result);
+       const name = recordingBasename(job.options?.original_name || 'recording.wav');
+       const suffix = resultOperation(job) === 'extract' ? 'kept-sound' : resultOperation(job) === 'remove' ? 'remaining-audio' : 'cleaned';
+-      setLoaded({ jobId: job.id, original: originalUrl, cleaned: cleanedUrl, download: downloadUrl, originalDownload: rawUrl, originalName: name, downloadName: preserved ? name : `${name.replace(/\.(?:wav|m4a|mp4)$/i, '').replace(/\.m4a$/i, '')}-${suffix}.wav`, preserved, ...(job.request_version === 3 && job.manifest?.complement?.path ? { complementPath: job.manifest.complement.path } : {}) });
++      setLoaded({ jobId: job.id, original: originalUrl, cleaned: cleanedUrl, download: downloadUrl, originalDownload: rawDownloadUrl, originalName: name, downloadName: preserved ? name : `${name.replace(/\.(?:wav|m4a|mp4)$/i, '').replace(/\.m4a$/i, '')}-${suffix}.wav`, preserved, ...(job.request_version === 3 && job.manifest?.complement?.path ? { complementPath: job.manifest.complement.path } : {}) });
+     } catch { if (scope.alive) setError('Could not load the result. It is available for 24 hours. Check your connection and retry.'); }
+     finally { if (scope.alive) { resultRequest.current = false; setLoadingResult(false); } }
+   }
+@@ -206,7 +307,7 @@ export function useAudioJob(enabled: boolean) {
+       const response = await api.storage.from('audio-generated').download(path);
+       if (!current() || currentJobId.current !== job.id) return null;
+       if (response.error || !response.data || !response.data.size || response.data.size > MAX_GENERATED_AUDIO_BYTES) throw new Error('Download unavailable');
+-      const url = URL.createObjectURL(response.data); urls.current.push(url);
++      const url = URL.createObjectURL(new Blob([response.data], { type: 'application/octet-stream' })); urls.current.push(url);
+       const role = job.summary?.complement_role || (resultOperation(job) === 'remove' ? 'target' : 'residual');
+       const artifact = { url, name: `${loaded.originalName.replace(/\.(?:wav|m4a|mp4)$/i, '').replace(/\.m4a$/i, '')}-${role === 'target' ? 'removed-sound' : 'other-sounds'}.wav` };
+       setLoaded(previous => previous?.jobId === job.id ? { ...previous, complement: artifact } : previous);
+@@ -214,5 +315,5 @@ export function useAudioJob(enabled: boolean) {
+     } catch { if (scope.alive) setError('Could not prepare the other sound. Check your connection and retry.'); return null; }
+     finally { if (scope.alive) { complementRequest.current = false; setLoadingComplement(false); } }
+   }
+-  return { job, capabilities, editCapabilities, stage, error, clearError: () => setError(''), refreshError, refresh: async () => { await Promise.all([refresh(), refreshCapabilities()]); }, cancelling, cancel, start, loaded, loadingResult, loadResult, loadingComplement, loadComplement };
++  return { job, capabilities, editCapabilities, stage, error, clearError: () => setError(''), refreshError, refresh: async () => { await Promise.all([refresh(), refreshCapabilities()]); }, cancelling, cancel, start, loaded, previousAudio, clearPrevious, loadingResult, loadResult, loadingComplement, loadComplement };
+ }
+diff --git a/src/pages/AudioCleaner.tsx b/src/pages/AudioCleaner.tsx
+index 9d4b19f..3061a83 100644
+--- a/src/pages/AudioCleaner.tsx
++++ b/src/pages/AudioCleaner.tsx
+@@ -1,14 +1,23 @@
+-import { useEffect, useRef, useState } from 'react';
++import { useCallback, useEffect, useRef, useState } from 'react';
+ import { AudioLines, Check, Download, RefreshCw, Upload, X } from '@/lib/icons';
+ import { useAuth } from '@/hooks/useAuth';
+-import { inspectRecording, formatTime, isCompressedRecording, recordingFormat, RECORDING_ACCEPT, type RecordingInfo } from '@/features/audio-cleaner/audio';
++import { inspectRecording, formatTime, formatTimePrecise, isCompressedRecording, MAX_AUDIO_SECONDS, MIN_REGION_SECONDS, recordingFormat, RECORDING_ACCEPT, type RecordingInfo } from '@/features/audio-cleaner/audio';
+ import { RecordingPlayer } from '@/features/audio-cleaner/RecordingPlayer';
+-import { freshCapabilities, freshEditCapabilities, isActiveJob, resultLabel, resultOperation, useAudioJob, type EditTurn } from '@/features/audio-cleaner/useAudioJob';
++import { freshCapabilities, freshEditCapabilities, isActiveJob, isExplainJob, jobParentId, resultLabel, resultOperation, useAudioJob, validateEditRegion, type DefectSpan, type EditRegion, type EditTurn } from '@/features/audio-cleaner/useAudioJob';
+ import '@/features/audio-cleaner/audio-cleaner.css';
+ 
+ type Draft = { file: File; info: RecordingInfo; url: string };
++type CompletedEditRef = { jobId: string; instruction: string; selection: number };
+ const phaseLabels: Record<string, string> = { analyzing: 'Analyzing your recording', comparing: 'Comparing treatments', choosing: 'Choosing a treatment', processing: 'Cleaning your recording', balancing: 'Balancing speech levels', understanding: 'Understanding your request', loading: 'Preparing the private processor', separating: 'Separating the requested sound', cleaning: 'Cleaning your recording', checking: 'Checking the final recording', publishing: 'Preparing your result' };
+ const statusLabels: Record<string, string> = { uploading: 'Uploading recording', queued: 'Waiting for the processor', running: 'Cleaning your recording', completed: 'Your recording is ready', failed: 'This recording could not be cleaned', cancelled: 'Cleaning cancelled' };
++const provenanceLabels: Record<string, string> = { measured: 'Measured', estimated: 'Estimated', model_detected: 'Model detected', model_heard: 'Model heard' };
++const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
++
++function formatProvenance(status?: string) {
++  if (!status) return 'Measured';
++  return provenanceLabels[status] || status.replace(/_/g, ' ');
++}
++
+ export default function AudioCleaner() {
+   const { user, principalRevision } = useAuth();
+   return <AudioCleanerWorkspace key={`${user?.id ?? 'signed-out'}:${principalRevision}`} />;
+@@ -29,6 +38,14 @@ function AudioCleanerWorkspace() {
+   const [validation, setValidation] = useState('');
+   const [checking, setChecking] = useState(false);
+   const [dragging, setDragging] = useState(false);
++  const [lastCompletedEdit, setLastCompletedEdit] = useState<CompletedEditRef | null>(null);
++  const [reviseLastEdit, setReviseLastEdit] = useState(true);
++  const [regionEnabled, setRegionEnabled] = useState(false);
++  const [regionStart, setRegionStart] = useState('0');
++  const [regionEnd, setRegionEnd] = useState('1');
++  const [loopRange, setLoopRange] = useState<EditRegion | null>(null);
++  const [seekRequest, setSeekRequest] = useState<{ time: number; seq: number; autoplay?: boolean } | null>(null);
++  const playheadRef = useRef(0);
+   const input = useRef<HTMLInputElement>(null);
+   const previewRegion = useRef<HTMLElement>(null);
+   const focusResult = useRef(false);
+@@ -54,7 +71,9 @@ function AudioCleanerWorkspace() {
+   useEffect(() => { if (!reconstructionAvailable || mode === 'edit') setReconstruction(false); }, [reconstructionAvailable, mode]);
+   useEffect(() => {
+     scope.current++; selected.current++;
+-    autoLoadedJob.current = null; focusResult.current = false; submittedEdit.current = null; handledReplies.current.clear(); setDraft(null); setDraftJobId(null); setNewDraft(false); setInstruction(''); setHistory([]); setValidation(''); setChecking(false); setDragging(false); setMode('auto'); setDelivery('natural'); setReconstruction(false);
++    autoLoadedJob.current = null; focusResult.current = false; submittedEdit.current = null; handledReplies.current.clear();
++    setDraft(null); setDraftJobId(null); setNewDraft(false); setInstruction(''); setHistory([]); setValidation(''); setChecking(false); setDragging(false); setMode('auto'); setDelivery('natural'); setReconstruction(false);
++    setLastCompletedEdit(null); setReviseLastEdit(true); setRegionEnabled(false); setRegionStart('0'); setRegionEnd('1'); setLoopRange(null); setSeekRequest(null);
+     const selections = selected, lifetimes = scope;
+     return () => { selections.current++; lifetimes.current++; if (draftURL.current) URL.revokeObjectURL(draftURL.current); draftURL.current = null; };
+   }, [user?.id, principalRevision]);
+@@ -62,6 +81,18 @@ function AudioCleanerWorkspace() {
+   useEffect(() => { if (!draft && restoredInstruction) setInstruction(restoredInstruction); }, [restoredInstruction, draft]);
+   useEffect(() => { if (!draft && visibleJob?.request_version === 3) setMode('edit'); }, [visibleJob?.id, visibleJob?.request_version, draft]);
+ 
++  const resultDuration = visibleJob?.manifest?.audio?.sample_rate ? visibleJob.manifest.audio.frames / visibleJob.manifest.audio.sample_rate : undefined;
++  const knownDuration = resultDuration ?? shownDraft?.info.duration ?? undefined;
++  const maxRegionBound = knownDuration && knownDuration > 0 ? Math.min(MAX_AUDIO_SECONDS, Math.round(knownDuration * 1000) / 1000) : MAX_AUDIO_SECONDS;
++
++  const parsedRegion = regionEnabled
++    ? validateEditRegion({ start_s: Number(regionStart), end_s: Number(regionEnd) }, maxRegionBound)
++    : null;
++  const regionInvalid = regionEnabled && !parsedRegion;
++
++  const canReviseParent = !!shownDraft && !!lastCompletedEdit && lastCompletedEdit.selection === selected.current && UUID_RE.test(lastCompletedEdit.jobId);
++  const activeParentId = canReviseParent && reviseLastEdit ? lastCompletedEdit.jobId : undefined;
++
+   async function choose(file?: File) {
+     if (!file || locked) return;
+     const version = ++selected.current;
+@@ -72,17 +103,36 @@ function AudioCleanerWorkspace() {
+       if (draftURL.current) URL.revokeObjectURL(draftURL.current);
+       const url = URL.createObjectURL(file); draftURL.current = url;
+       if (draft || visibleJob) setInstruction('');
+-      setDraft({ file, info, url }); setNewDraft(true); setReconstruction(false); setHistory([]); submittedEdit.current = null; handledReplies.current.clear();
++      setDraft({ file, info, url }); setNewDraft(true); setReconstruction(false); setHistory([]);
++      setLastCompletedEdit(null); setReviseLastEdit(true); setRegionEnabled(false); setLoopRange(null); setSeekRequest(null);
++      workflow.clearPrevious();
++      const defaultEnd = info.duration && info.duration > MIN_REGION_SECONDS ? Math.min(info.duration, Math.max(MIN_REGION_SECONDS, Math.round(info.duration * 5) / 10)) : 1;
++      setRegionStart('0'); setRegionEnd(String(Math.round(defaultEnd * 100) / 100));
++      submittedEdit.current = null; handledReplies.current.clear();
+     } catch (failure) {
+       if (version === selected.current) setValidation(failure instanceof Error ? failure.message : 'This recording could not be opened. Please try another recording.');
+     } finally { if (version === selected.current) setChecking(false); if (input.current) input.current.value = ''; }
+   }
+   async function submit() {
+-    if (!shownDraft || locked || checking || validation || (mode === 'edit' && !instruction.trim())) return;
++    if (!shownDraft || locked || checking || validation || (mode === 'edit' && (!instruction.trim() || regionInvalid))) return;
+     const currentScope = scope.current;
+     const selection = selected.current;
+-    const jobId = await workflow.start(shownDraft.file, mode === 'edit' ? { mode, instruction, history } : { mode, delivery, reconstruction: { allow: reconstruction, consent_version: reconstruction ? 'voice-reconstruction-v1' : null } });
+-    if (jobId && currentScope === scope.current && selection === selected.current) { setDraftJobId(jobId); setNewDraft(false); submittedEdit.current = mode === 'edit' ? { id: jobId, instruction: instruction.trim(), selection } : null; }
++    const jobId = await workflow.start(
++      shownDraft.file,
++      mode === 'edit'
++        ? {
++            mode,
++            instruction,
++            history,
++            ...(activeParentId ? { parent_job_id: activeParentId } : {}),
++            ...(parsedRegion ? { region: parsedRegion } : {}),
++          }
++        : { mode, delivery, reconstruction: { allow: reconstruction, consent_version: reconstruction ? 'voice-reconstruction-v1' : null } },
++    );
++    if (jobId && currentScope === scope.current && selection === selected.current) {
++      setDraftJobId(jobId); setNewDraft(false);
++      submittedEdit.current = mode === 'edit' ? { id: jobId, instruction: instruction.trim(), selection } : null;
++    }
+   }
+   useEffect(() => {
+     const submitted = submittedEdit.current;
+@@ -92,17 +142,38 @@ function AudioCleanerWorkspace() {
+       const question = (job.summary.question || job.message).slice(0, 700);
+       setHistory(previous => submitted.instruction.length <= 1000 ? [...previous, { role: 'user' as const, content: submitted.instruction }, { role: 'assistant' as const, content: question }].slice(-4) : []);
+       setInstruction('');
+-    } else if (job.state === 'completed') setHistory([]);
++    } else if (job.state === 'completed') {
++      setHistory([]);
++      if (UUID_RE.test(job.id)) {
++        setLastCompletedEdit({ jobId: job.id, instruction: submitted.instruction, selection: submitted.selection });
++        setReviseLastEdit(true);
++      }
++    }
+   }, [job]);
++  function triggerBlobDownload(artifact: { url: string; name: string }) {
++    const link = document.createElement('a');
++    link.href = artifact.url;
++    link.download = artifact.name;
++    link.rel = 'noopener';
++    link.style.display = 'none';
++    document.body.appendChild(link);
++    link.click();
++    link.remove();
++  }
+   async function downloadComplement() {
++    if (loaded?.complement) {
++      // Trigger synchronously within the click gesture so Safari/WebKit never drops it.
++      triggerBlobDownload(loaded.complement);
++      return;
++    }
+     const currentScope = scope.current, selection = selected.current;
+     const artifact = await workflow.loadComplement();
+     if (!artifact || currentScope !== scope.current || selection !== selected.current) return;
+-    const link = document.createElement('a'); link.href = artifact.url; link.download = artifact.name; link.click();
++    triggerBlobDownload(artifact);
+   }
+   const { loadingResult, loadResult } = workflow;
+   useEffect(() => {
+-    if (job?.state === 'completed' && job.id === draftJobId && !newDraft && !loaded && !loadingResult && autoLoadedJob.current !== job.id) {
++    if (job?.state === 'completed' && !isExplainJob(job) && job.id === draftJobId && !newDraft && !loaded && !loadingResult && autoLoadedJob.current !== job.id) {
+       autoLoadedJob.current = job.id;
+       void loadResult();
+     }
+@@ -113,7 +184,28 @@ function AudioCleanerWorkspace() {
+       previewRegion.current?.querySelector<HTMLButtonElement>('.audio-compare button[aria-pressed="true"]')?.focus();
+     }
+   }, [loaded]);
++
++  const handleTimeChange = useCallback((seconds: number) => {
++    playheadRef.current = seconds;
++  }, []);
++
++  function auditionSpan(startS: number, endS: number) {
++    const end = Math.max(startS + MIN_REGION_SECONDS, endS);
++    setLoopRange({ start_s: startS, end_s: end });
++    setSeekRequest(previous => ({ time: startS, seq: (previous?.seq ?? 0) + 1, autoplay: true }));
++  }
++
++  function applySpanToRegion(startS: number, endS: number) {
++    const boundedEnd = Math.min(maxRegionBound, Math.max(startS + MIN_REGION_SECONDS, endS));
++    const boundedStart = Math.max(0, Math.min(startS, boundedEnd - MIN_REGION_SECONDS));
++    setMode('edit');
++    setRegionEnabled(true);
++    setRegionStart(String(Math.round(boundedStart * 100) / 100));
++    setRegionEnd(String(Math.round(boundedEnd * 100) / 100));
++  }
++
+   const ready = visibleJob?.state === 'completed';
++  const explainResult = isExplainJob(visibleJob);
+   const displayMessage = (visibleJob?.message || '').replace(/\s*(?:Listen and compare|Compare the result) before downloading\.\s*$/i, '').slice(0, 700);
+   const hasRecording = !!shownDraft || !!loaded;
+   const preserved = loaded?.preserved || visibleJob?.manifest?.outcome === 'preserved_original';
+@@ -124,8 +216,18 @@ function AudioCleanerWorkspace() {
+   const clarificationQuestion = clarification ? (summary?.question || visibleJob.message).slice(0, 700) : '';
+   const complementLabel = summary?.complement_role === 'target' || operation === 'remove' ? 'Download removed sound' : 'Download other sounds';
+   const downloadLabel = loaded?.preserved ? 'Download original' : operation === 'extract' ? 'Download kept sound' : operation === 'remove' ? 'Download remaining audio' : 'Download cleaned WAV';
+-  const resultDuration = visibleJob?.manifest?.audio?.sample_rate ? visibleJob.manifest.audio.frames / visibleJob.manifest.audio.sample_rate : undefined;
+-  const primaryLabel = workflow.stage === 'reserving' ? 'Preparing upload…' : workflow.stage === 'uploading' ? 'Uploading recording…' : workflow.stage === 'submitting' ? 'Starting your request…' : mode === 'auto' ? 'Analyze & Auto Clean' : clarification ? 'Continue' : 'Apply request';
++  const primaryLabel = workflow.stage === 'reserving' ? 'Preparing upload…' : workflow.stage === 'uploading' ? 'Uploading recording…' : workflow.stage === 'submitting' ? 'Starting your request…' : mode === 'auto' ? 'Analyze & Auto Clean' : clarification ? 'Continue' : activeParentId ? 'Apply follow-up' : 'Apply request';
++
++  const evidenceFindings = summary?.evidence_summary?.findings || (explainResult ? summary?.findings : undefined) || [];
++  const defectTimeline: DefectSpan[] = (summary?.defect_timeline && summary.defect_timeline.length > 0 ? summary.defect_timeline : summary?.evidence_summary?.defect_timeline) || [];
++  const audioObservation = summary?.audio_observation || summary?.evidence_summary?.audio_observation;
++  const anchors = summary?.anchors || [];
++  const hasEvidenceCard = ready && !!summary && (explainResult || evidenceFindings.length > 0 || defectTimeline.length > 0 || !!audioObservation || anchors.length > 0);
++  const parentRefForLoaded = jobParentId(visibleJob);
++  const previousForPlayer = loaded && workflow.previousAudio && parentRefForLoaded && workflow.previousAudio.jobId.toLowerCase() === parentRefForLoaded.toLowerCase() ? workflow.previousAudio.url : undefined;
++  const promptExamples = activeParentId
++    ? ['Make it gentler', 'What did you change?', 'What needs fixing?', 'Remove this sound here']
++    : ['Keep only the flute', 'Remove the voices', 'Clean noise gently', 'What needs fixing?'];
+ 
+   return <div className="audio-cleaner">
+     <header className="audio-heading">
+@@ -142,8 +244,12 @@ function AudioCleanerWorkspace() {
+             <div className="audio-file-details"><strong title={shownDraft?.file.name}>{shownDraft?.file.name || visibleJob?.options?.original_name || 'Your recording'}</strong><span>{shownDraft ? `${shownDraft.info.duration === null ? 'Length checked by processor' : formatTime(shownDraft.info.duration)} · ${recordingFormat(shownDraft.file)} · ${(shownDraft.file.size / 1024 / 1024).toFixed(1)} MiB` : 'Restored from your latest job'}</span></div>
+             <button type="button" className="audio-text-button" disabled={locked || checking} onClick={() => input.current?.click()}>{checking ? 'Checking…' : 'Replace'}</button>
+           </div>
+-          {loaded ? <RecordingPlayer key={loaded.jobId} original={loaded.original} cleaned={loaded.cleaned} duration={resultDuration} resultLabel={preserved ? 'Preserved' : resultLabel(visibleJob)} listenMatch={summary?.listen_match} /> : shownDraft && isCompressedRecording(shownDraft.file) ? <div className="audio-local-preview"><audio controls preload="metadata" src={shownDraft.url} aria-label="Original recording preview" /><p>The processor checks actual length and format before processing. Aligned comparisons appear with your result.</p></div> : <RecordingPlayer key={shownDraft!.url} original={shownDraft!.url} duration={shownDraft!.info.duration ?? undefined} />}
+-        </> : visibleJob ? <div className="audio-restored-recording"><AudioLines aria-hidden="true" /><div><strong>Your latest recording</strong><p>{ready ? 'Load the result below to listen and compare.' : 'Your recording is saved with this job.'}</p></div><button type="button" className="audio-text-button" disabled={locked || checking} onClick={() => input.current?.click()}>Choose another</button></div> : <button type="button" className={`audio-dropzone ${dragging ? 'is-dragging' : ''}`} disabled={locked || checking} onClick={() => input.current?.click()} aria-describedby="audio-limits">
++          {loaded
++            ? <RecordingPlayer key={loaded.jobId} original={loaded.original} cleaned={loaded.cleaned} previous={previousForPlayer} duration={resultDuration} resultLabel={preserved ? 'Preserved' : resultLabel(visibleJob)} listenMatch={summary?.listen_match} region={parsedRegion} loopRange={loopRange} onClearLoop={() => setLoopRange(null)} seekRequest={seekRequest} onTimeChange={handleTimeChange} />
++            : shownDraft && isCompressedRecording(shownDraft.file)
++              ? <div className="audio-local-preview"><audio controls preload="metadata" src={shownDraft.url} aria-label="Original recording preview" /><p>The processor checks actual length and format before processing. Aligned comparisons appear with your result.</p></div>
++              : <RecordingPlayer key={shownDraft!.url} original={shownDraft!.url} duration={shownDraft!.info.duration ?? undefined} region={parsedRegion} loopRange={loopRange} onClearLoop={() => setLoopRange(null)} seekRequest={seekRequest} onTimeChange={handleTimeChange} />}
++        </> : visibleJob ? <div className="audio-restored-recording"><AudioLines aria-hidden="true" /><div><strong>Your latest recording</strong><p>{ready ? (explainResult ? 'Read-only diagnosis is shown below.' : 'Load the result below to listen and compare.') : 'Your recording is saved with this job.'}</p></div><button type="button" className="audio-text-button" disabled={locked || checking} onClick={() => input.current?.click()}>Choose another</button></div> : <button type="button" className={`audio-dropzone ${dragging ? 'is-dragging' : ''}`} disabled={locked || checking} onClick={() => input.current?.click()} aria-describedby="audio-limits">
+           <Upload aria-hidden="true" />
+           <strong>{checking ? 'Checking your recording…' : 'Choose a recording'}</strong>
+           <span>{checking ? 'Checking format and length before upload.' : 'or drop your recording here'}</span>
+@@ -156,27 +262,108 @@ function AudioCleanerWorkspace() {
+         <div className="audio-mode" role="group" aria-label="Cleanup mode"><button type="button" aria-pressed={mode === 'auto'} disabled={locked} onClick={() => setMode('auto')}>Automatic</button><button type="button" aria-pressed={mode === 'edit'} disabled={locked} onClick={() => setMode('edit')}>Ask for a change</button></div>
+         {mode === 'auto' ? <div className="audio-auto-description"><h2>Let the recording guide the cleanup.</h2><p>Automatic speech cleanup · preview before exporting. Music and background are preserved when the processor is uncertain.</p></div> : <>
+           {clarification && <div className="audio-assistant-question" role="status"><h2>One detail before I continue</h2><p>{clarificationQuestion}</p>{!shownDraft && <p>Choose the recording again and restate your request to continue.</p>}</div>}
+-          <label htmlFor="audio-instruction">{clarification && shownDraft ? 'Your reply' : 'What would you like to change?'}</label><textarea id="audio-instruction" value={instruction} maxLength={2000} rows={3} disabled={locked} dir="auto" placeholder="Describe the sound you want to keep, remove or clean." aria-describedby="audio-instruction-help audio-edit-scope" onChange={event => setInstruction(event.target.value)} />
+-          <div id="audio-instruction-help" className="audio-prompt-examples" aria-label="Example requests">{['Keep only the flute', 'Remove the voices', 'Clean noise gently'].map(example => <button key={example} type="button" className="audio-example" disabled={locked || !editAvailable} onClick={() => setInstruction(example)}>{example}</button>)}</div>
+-          <p id="audio-edit-scope" className="audio-manual-help">Each request starts from your original. Sound separation is experimental; listen before exporting.</p>
++          {canReviseParent && <div className="audio-revision-bar" role="status">
++            <span>{reviseLastEdit ? `Revising last edit (“${lastCompletedEdit.instruction.slice(0, 60)}”)` : 'Starting fresh from original recording'}</span>
++            <button type="button" className="audio-text-button" disabled={locked} onClick={() => setReviseLastEdit(previous => !previous)}>
++              {reviseLastEdit ? 'Start fresh from original' : 'Revise last edit'}
++            </button>
++          </div>}
++          <label htmlFor="audio-instruction">{clarification && shownDraft ? 'Your reply' : 'What would you like to change?'}</label><textarea id="audio-instruction" value={instruction} maxLength={2000} rows={3} disabled={locked} dir="auto" placeholder="Describe the sound you want to keep, remove, clean, or inspect." aria-describedby="audio-instruction-help audio-edit-scope" onChange={event => setInstruction(event.target.value)} />
++          <div id="audio-instruction-help" className="audio-prompt-examples" aria-label="Example requests">{promptExamples.map(example => <button key={example} type="button" className="audio-example" disabled={locked || !editAvailable} onClick={() => setInstruction(example)}>{example}</button>)}</div>
++          {shownDraft && <div className="audio-region-panel">
++            <label className="audio-region-toggle">
++              <input type="checkbox" checked={regionEnabled} disabled={locked} onChange={event => {
++                const next = event.target.checked;
++                setRegionEnabled(next);
++                if (!next) setLoopRange(null);
++              }} />
++              <span>Target a specific passage <em>Optional · regional cleanup or span separation</em></span>
++            </label>
++            {regionEnabled && <div className="audio-region-controls">
++              <div className="audio-region-inputs">
++                <label>Start (s)<input type="number" aria-label="Region start (seconds)" min={0} max={maxRegionBound} step="0.05" value={regionStart} disabled={locked} onChange={event => setRegionStart(event.target.value)} /></label>
++                <label>End (s)<input type="number" aria-label="Region end (seconds)" min={0} max={maxRegionBound} step="0.05" value={regionEnd} disabled={locked} onChange={event => setRegionEnd(event.target.value)} /></label>
++                {parsedRegion && <span className="audio-region-summary">{formatTimePrecise(parsedRegion.start_s)} – {formatTimePrecise(parsedRegion.end_s)} ({(parsedRegion.end_s - parsedRegion.start_s).toFixed(2)}s)</span>}
++              </div>
++              <div className="audio-region-actions">
++                <button type="button" className="audio-text-button" disabled={locked} onClick={() => setRegionStart(String(Math.round(playheadRef.current * 100) / 100))}>Set start from playhead</button>
++                <button type="button" className="audio-text-button" disabled={locked} onClick={() => setRegionEnd(String(Math.round(playheadRef.current * 100) / 100))}>Set end from playhead</button>
++                {parsedRegion && <button type="button" className="audio-text-button" disabled={locked} onClick={() => auditionSpan(parsedRegion.start_s, parsedRegion.end_s)}>Loop passage</button>}
++                <button type="button" className="audio-text-button" disabled={locked} onClick={() => { setRegionEnabled(false); setLoopRange(null); }}>Clear passage</button>
++              </div>
++              {regionInvalid && <p role="alert" className="audio-inline-error">Select a passage of at least 0.05 seconds within {maxRegionBound.toFixed(1)} seconds.</p>}
++            </div>}
++          </div>}
++          <p id="audio-edit-scope" className="audio-manual-help">{activeParentId ? 'Follow-up edits re-render from your immutable original using the previous edit’s context.' : 'Each request starts from your original. Sound separation is experimental; listen before exporting.'}</p>
+         </>}
+         {mode === 'auto' && <div className="audio-options"><label className="audio-delivery">Output purpose<select aria-label="Output purpose" value={delivery} disabled={locked} onChange={event => setDelivery(event.target.value as 'natural' | 'podcast')}><option value="natural">Natural speech</option><option value="podcast">Podcast</option></select></label>
+           <div className="audio-reconstruction"><label><input type="checkbox" checked={reconstruction} disabled={locked || !reconstructionAvailable} onChange={event => setReconstruction(event.target.checked)} />Allow voice reconstruction <span>Optional · experimental</span></label><p>{reconstructionAvailable ? 'May generate missing voice detail. Applied only when the recording is eligible; original stays available.' : workflow.capabilities?.reconstruction.reason || 'Reconstruction is unavailable on the private processor.'}</p></div>
+         </div>}
+-        <div className="audio-action-row"><div className="audio-action-help">{mode === 'auto' && !autoAvailable ? <p role="status">{workflow.capabilities?.auto.reason || 'Automatic cleanup is connecting to the private processor.'}<button type="button" className="audio-text-button" onClick={() => void workflow.refresh()}>Reconnect</button></p> : mode === 'edit' && !editAvailable ? <p role="status">{chatAvailable ? workflow.editCapabilities?.separation.reason?.slice(0, 500) || 'Sound separation is temporarily unavailable. Reconnect and try again.' : workflow.editCapabilities?.chat.reason?.slice(0, 500) || 'The private audio assistant is connecting.'}<button type="button" className="audio-text-button" onClick={() => void workflow.refresh()}>Reconnect</button></p> : <p>Your original is preserved. One recording at a time.</p>}</div><button className="audio-primary" type="submit" disabled={!shownDraft || (mode === 'edit' && (!instruction.trim() || !editAvailable)) || (mode === 'auto' && !autoAvailable) || locked || checking || !!validation}>{uploading && <RefreshCw className="audio-spinner" aria-hidden="true" />}{primaryLabel}</button></div>
++        <div className="audio-action-row"><div className="audio-action-help">{mode === 'auto' && !autoAvailable ? <p role="status">{workflow.capabilities?.auto.reason || 'Automatic cleanup is connecting to the private processor.'}<button type="button" className="audio-text-button" onClick={() => void workflow.refresh()}>Reconnect</button></p> : mode === 'edit' && !editAvailable ? <p role="status">{chatAvailable ? workflow.editCapabilities?.separation.reason?.slice(0, 500) || 'Sound separation is temporarily unavailable. Reconnect and try again.' : workflow.editCapabilities?.chat.reason?.slice(0, 500) || 'The private audio assistant is connecting.'}<button type="button" className="audio-text-button" onClick={() => void workflow.refresh()}>Reconnect</button></p> : <p>Your original is preserved. One recording at a time.</p>}</div><button className="audio-primary" type="submit" disabled={!shownDraft || (mode === 'edit' && (!instruction.trim() || !editAvailable || regionInvalid)) || (mode === 'auto' && !autoAvailable) || locked || checking || !!validation}>{uploading && <RefreshCw className="audio-spinner" aria-hidden="true" />}{primaryLabel}</button></div>
+       </form>
+       {visibleJob && !clarification && <section className={`audio-job audio-job-${visibleJob.state}`} aria-label="Cleaning status">
+         <div role="status" aria-live="polite" aria-atomic="true" className="audio-job-copy">
+           {ready ? <Check aria-hidden="true" /> : active ? <RefreshCw className="audio-spinner" aria-hidden="true" /> : <AudioLines aria-hidden="true" />}
+-          <div><h2>{visibleJob.cancel_requested && active ? 'Stopping your request…' : preserved && ready ? 'Original preserved' : visibleJob.state === 'running' && visibleJob.phase ? phaseLabels[visibleJob.phase] || 'Processing your recording' : visibleJob.request_version === 3 && visibleJob.state === 'failed' ? 'Request could not be completed' : statusLabels[visibleJob.state]}</h2><p>{displayMessage}</p>{visibleJob.state === 'queued' && <p className="audio-job-note">If the private processor is offline, your recording waits here. You can return to this page.</p>}{ready && <p className="audio-job-note">{preserved ? 'No safe improvement was established. Your download contains the unchanged original.' : 'Listen and compare before downloading.'} Available for 24 hours after upload.</p>}</div>
++          <div><h2>{visibleJob.cancel_requested && active ? 'Stopping your request…' : explainResult && ready ? 'Recording diagnosis ready' : preserved && ready ? 'Original preserved' : visibleJob.state === 'running' && visibleJob.phase ? phaseLabels[visibleJob.phase] || 'Processing your recording' : visibleJob.request_version === 3 && visibleJob.state === 'failed' ? 'Request could not be completed' : statusLabels[visibleJob.state]}</h2><p>{displayMessage}</p>{visibleJob.state === 'queued' && <p className="audio-job-note">If the private processor is offline, your recording waits here. You can return to this page.</p>}{ready && <p className="audio-job-note">{explainResult ? 'Read-only diagnosis · your original recording was not modified.' : preserved ? 'No safe improvement was established. Your download contains the unchanged original.' : 'Listen and compare before downloading.'}{!explainResult && ' Available for 24 hours after upload.'}</p>}</div>
+         </div>
+         {active && <button type="button" className="audio-text-button" disabled={workflow.cancelling || visibleJob.cancel_requested} onClick={() => void workflow.cancel()}><X aria-hidden="true" />{workflow.cancelling || visibleJob.cancel_requested ? 'Cancelling…' : 'Cancel job'}</button>}
+-        {ready && !loaded && <button type="button" className="audio-secondary" disabled={workflow.loadingResult} onClick={() => { focusResult.current = true; void workflow.loadResult(); }}>{workflow.loadingResult && <RefreshCw className="audio-spinner" aria-hidden="true" />}{workflow.loadingResult ? 'Loading previews…' : 'Listen to result'}</button>}
+-        {loaded && <a className="audio-primary" href={loaded.download} download={loaded.downloadName}><Download aria-hidden="true" />{downloadLabel}</a>}
+-        {loaded && !loaded.preserved && <a className="audio-text-button" href={loaded.originalDownload} download={loaded.originalName}>Download original</a>}
+-        {loaded?.complementPath && <button type="button" className="audio-text-button" disabled={workflow.loadingComplement} onClick={() => void downloadComplement()}>{workflow.loadingComplement ? 'Preparing download…' : complementLabel}</button>}
++        {ready && !explainResult && !loaded && <button type="button" className="audio-secondary" disabled={workflow.loadingResult} onClick={() => { focusResult.current = true; void workflow.loadResult(); }}>{workflow.loadingResult && <RefreshCw className="audio-spinner" aria-hidden="true" />}{workflow.loadingResult ? 'Loading previews…' : 'Listen to result'}</button>}
++        {loaded && !explainResult && <a className="audio-primary" href={loaded.download} download={loaded.downloadName}><Download aria-hidden="true" />{downloadLabel}</a>}
++        {loaded && !explainResult && !loaded.preserved && <a className="audio-text-button" href={loaded.originalDownload} download={loaded.originalName}>Download original</a>}
++        {loaded?.complementPath && !explainResult && <button type="button" className="audio-text-button" disabled={workflow.loadingComplement} onClick={() => void downloadComplement()}>{workflow.loadingComplement ? 'Preparing download…' : complementLabel}</button>}
+       </section>}
+-      {ready && summary && <section className="audio-result-summary" aria-label="What changed">{visibleJob.request_version === 3 && summary.target && <p>Requested sound: {summary.target.slice(0, 160)}</p>}{quietSelection?.summary && <div className="audio-notice" role="status">{quietSelection.summary.slice(0, 700)}</div>}<ul>{summary.treatments?.filter(treatment => treatment.status === 'applied').slice(0, 3).map((treatment, index) => <li key={index}><Check aria-hidden="true" />{treatment.summary || treatment.name || treatment.reason || treatment.kind}</li>)}</ul><details><summary>What happened and what was skipped</summary>{summary.findings?.filter(finding => finding.kind !== 'quiet_selection').map((finding, index) => finding.summary && <p key={`finding-${index}`}>{finding.summary}</p>)}{summary.treatments?.map((treatment, index) => <p key={`treatment-${index}`}><strong>{treatment.name || treatment.kind}: {treatment.status}.</strong> {treatment.reason || treatment.summary}</p>)}{summary.reconstruction && <p>Reconstruction {summary.reconstruction.applied ? 'applied' : 'not applied'}. {summary.reconstruction.reason}</p>}<p>{visibleJob.request_version === 3 && operation !== 'clean' ? 'Sound separation is experimental. A requested sound may be incomplete or include other sounds.' : 'Automatic selection is experimental. Technical checks do not prove that every word or voice detail is preserved.'}</p>{summary.limitations?.map((limitation, index) => <p key={`limit-${index}`}>{limitation}</p>)}</details></section>}
++      {hasEvidenceCard && summary && <section className="audio-evidence-card" aria-label="Evidence and diagnosis">
++        <div className="audio-evidence-header">
++          <h2>Evidence &amp; diagnosis</h2>
++          {explainResult && <span className="audio-badge audio-badge-info">Read-only</span>}
++        </div>
++        {(summary.explanation || summary.evidence_summary?.summary) && <p className="audio-evidence-lead">{(summary.explanation || summary.evidence_summary?.summary || '').slice(0, 1000)}</p>}
++        {evidenceFindings.length > 0 && <ul className="audio-evidence-findings">
++          {evidenceFindings.map((finding, index) => <li key={`ev-${index}`}>
++            <span className={`audio-badge audio-badge-${finding.status || 'measured'}`}>{formatProvenance(finding.status)}</span>
++            <span>{(finding.summary || finding.detail || finding.evidence || finding.kind || '').slice(0, 500)}</span>
++          </li>)}
++        </ul>}
++        {defectTimeline.length > 0 && <div className="audio-timeline-block">
++          <h3>Detected passages</h3>
++          <ul className="audio-timeline-list">
++            {defectTimeline.map((span, index) => <li key={`span-${index}`} className="audio-timeline-item">
++              <button type="button" className="audio-timestamp-pill" onClick={() => auditionSpan(span.start_s, span.end_s)}>
++                {formatTimePrecise(span.start_s)} – {formatTimePrecise(span.end_s)}{span.kind ? ` · ${span.kind.replace(/_/g, ' ')}` : ''}
++              </button>
++              <span className={`audio-badge audio-badge-${span.status || 'measured'}`}>{formatProvenance(span.status)}</span>
++              {typeof span.confidence === 'number' && Number.isFinite(span.confidence) && <span className="audio-confidence">{Math.round(span.confidence * 100)}%</span>}
++              {span.summary && <span className="audio-timeline-summary">{span.summary.slice(0, 300)}</span>}
++              {shownDraft && <button type="button" className="audio-text-button audio-use-span" onClick={() => applySpanToRegion(span.start_s, span.end_s)}>Target passage</button>}
++            </li>)}
++          </ul>
++        </div>}
++        {audioObservation && <div className="audio-observation-card">
++          <div className="audio-observation-header">
++            <h3>Local audio listener</h3>
++            <span className={`audio-badge audio-badge-${audioObservation.status || 'model_heard'}`}>{formatProvenance(audioObservation.status)}</span>
++            {typeof audioObservation.clip_start_s === 'number' && typeof audioObservation.clip_end_s === 'number' && (
++              <button type="button" className="audio-timestamp-pill" onClick={() => auditionSpan(audioObservation.clip_start_s!, audioObservation.clip_end_s!)}>
++                Clip {formatTimePrecise(audioObservation.clip_start_s)} – {formatTimePrecise(audioObservation.clip_end_s)}
++              </button>
++            )}
++          </div>
++          {audioObservation.summary && <p>{audioObservation.summary.slice(0, 500)}</p>}
++          {audioObservation.sounds_heard && audioObservation.sounds_heard.length > 0 && <div className="audio-sound-chips" aria-label="Sounds heard">
++            {audioObservation.sounds_heard.map((sound, index) => <span key={`sound-${index}`} className="audio-sound-chip">{sound.slice(0, 80)}</span>)}
++          </div>}
++          <div className="audio-observation-meta">
++            {typeof audioObservation.speech_present === 'boolean' && <span>Speech: {audioObservation.speech_present ? 'detected' : 'not detected'}</span>}
++            {typeof audioObservation.target_present === 'boolean' && <span>Requested sound: {audioObservation.target_present ? 'present' : 'not detected'}</span>}
++            {audioObservation.model && <span>Model: {audioObservation.model.slice(0, 80)}</span>}
++          </div>
++        </div>}
++        {anchors.length > 0 && <div className="audio-anchors-row">
++          <span>Separation anchors:</span>
++          {anchors.map((anchor, index) => <span key={`anchor-${index}`} className="audio-sound-chip">{anchor[0]} {formatTimePrecise(anchor[1])}–{formatTimePrecise(anchor[2])}</span>)}
++        </div>}
++      </section>}
++      {ready && summary && !explainResult && <section className="audio-result-summary" aria-label="What changed">{visibleJob.request_version === 3 && summary.target && <p>Requested sound: {summary.target.slice(0, 160)}</p>}{quietSelection?.summary && <div className="audio-notice" role="status">{quietSelection.summary.slice(0, 700)}</div>}<ul>{summary.treatments?.filter(treatment => treatment.status === 'applied').slice(0, 3).map((treatment, index) => <li key={index}><Check aria-hidden="true" />{treatment.summary || treatment.name || treatment.reason || treatment.kind}</li>)}</ul><details><summary>What happened and what was skipped</summary>{summary.findings?.filter(finding => finding.kind !== 'quiet_selection').map((finding, index) => finding.summary && <p key={`finding-${index}`}>{finding.summary}</p>)}{summary.treatments?.map((treatment, index) => <p key={`treatment-${index}`}><strong>{treatment.name || treatment.kind}: {treatment.status}.</strong> {treatment.reason || treatment.summary}</p>)}{summary.reconstruction && <p>Reconstruction {summary.reconstruction.applied ? 'applied' : 'not applied'}. {summary.reconstruction.reason}</p>}<p>{visibleJob.request_version === 3 && operation !== 'clean' ? 'Sound separation is experimental. A requested sound may be incomplete or include other sounds.' : 'Automatic selection is experimental. Technical checks do not prove that every word or voice detail is preserved.'}</p>{summary.limitations?.map((limitation, index) => <p key={`limit-${index}`}>{limitation}</p>)}</details></section>}
+       {workflow.refreshError && <div className="audio-notice" role="status"><span>{workflow.refreshError}</span><button type="button" className="audio-text-button" onClick={() => void workflow.refresh()}>Reconnect</button></div>}
+       {workflow.error && <div className="audio-error" role="alert"><span>{workflow.error}</span><button type="button" className="audio-icon-button" aria-label="Dismiss message" onClick={workflow.clearError}><X /></button></div>}
+       <footer className="audio-footer"><span>Your original stays unchanged.</span><span id="audio-limits">WAV, M4A, audio MP4 · Up to 20 MiB · 2 minutes <span className="audio-footer-extra">· One recording at a time</span></span></footer>
+diff --git a/src/test/audio-cleaner/player.test.tsx b/src/test/audio-cleaner/player.test.tsx
+index a45ff4e..e49d115 100644
+--- a/src/test/audio-cleaner/player.test.tsx
++++ b/src/test/audio-cleaner/player.test.tsx
+@@ -1,7 +1,7 @@
+ import { render, screen, fireEvent, cleanup, waitFor } from '@testing-library/react';
+ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+ import { RecordingPlayer } from '@/features/audio-cleaner/RecordingPlayer';
+-import { audioPeaks } from '@/features/audio-cleaner/audio';
++import { audioPeaks, buildDifferenceAudio, encodeWavPcm16 } from '@/features/audio-cleaner/audio';
+ beforeEach(() => {
+   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
+   vi.stubGlobal('AudioContext', class { decodeAudioData = vi.fn(async () => ({ duration: 10, numberOfChannels: 1, getChannelData: () => new Float32Array([0, .2, -.5, .1]) })); close = vi.fn(async () => undefined); });
+@@ -44,4 +44,48 @@ describe('Recording comparison player', () => {
+     const peaks = audioPeaks(buffer, 2);
+     expect(peaks[0]).toBeCloseTo(.9); expect(peaks[1]).toBeCloseTo(.6);
+   });
++  it('computes gain-compensated volume-safe Original - Result difference audio and valid WAV', async () => {
++    const orig = { numberOfChannels: 1, length: 4, sampleRate: 16000, getChannelData: () => new Float32Array([0.9, -0.9, 0.5, 0]) };
++    const res = { numberOfChannels: 1, length: 4, sampleRate: 16000, getChannelData: () => new Float32Array([-0.9, 0.9, 0.5, 0]) };
++    const diff = buildDifferenceAudio(orig, res, { originalGain: 1, resultGain: 1 });
++    expect(diff.peak).toBeCloseTo(1.8);
++    expect(diff.safetyGain).toBeLessThan(1);
++    expect(Math.max(...Array.from(diff.samples[0], Math.abs))).toBeLessThanOrEqual(0.8913);
++    expect(diff.samples[0][2]).toBeCloseTo(0);
++    const wavBlob = encodeWavPcm16(diff.samples, diff.sampleRate);
++    expect(wavBlob.type).toBe('audio/wav');
++    expect(wavBlob.size).toBe(44 + 4 * 2);
++  });
++  it('supports Previous and calibrated Difference audition toggles plus passage looping', async () => {
++    const createUrl = vi.fn(() => 'blob:difference-wav');
++    const revokeUrl = vi.fn();
++    vi.stubGlobal('URL', Object.assign(URL, { createObjectURL: createUrl, revokeObjectURL: revokeUrl }));
++    const onClearLoop = vi.fn();
++    const { container } = render(
++      <RecordingPlayer
++        original="blob:original"
++        previous="blob:previous"
++        cleaned="blob:cleaned"
++        duration={10}
++        listenMatch={{ original_gain_db: -1, result_gain_db: 0 }}
++        loopRange={{ start_s: 2, end_s: 4 }}
++        onClearLoop={onClearLoop}
++      />,
++    );
++    const audio = container.querySelector('audio')!;
++    Object.defineProperty(audio, 'duration', { configurable: true, value: 10 });
++    expect(screen.getByRole('button', { name: 'Previous' })).toBeVisible();
++    fireEvent.click(screen.getByRole('button', { name: 'Previous' }));
++    expect(audio).toHaveAttribute('src', 'blob:previous');
++
++    fireEvent.click(screen.getByRole('button', { name: 'Difference' }));
++    await waitFor(() => expect(audio).toHaveAttribute('src', 'blob:difference-wav'));
++    expect(screen.getByText(/Difference includes gain, phase, and processing changes/)).toBeVisible();
++
++    audio.currentTime = 4.2;
++    fireEvent.timeUpdate(audio);
++    expect(audio.currentTime).toBe(2);
++    fireEvent.click(screen.getByRole('button', { name: 'Stop loop' }));
++    expect(onClearLoop).toHaveBeenCalledTimes(1);
++  });
+ });
+diff --git a/src/test/audio-cleaner/prototype.test.tsx b/src/test/audio-cleaner/prototype.test.tsx
+index 7395d40..b0a1de0 100644
+--- a/src/test/audio-cleaner/prototype.test.tsx
++++ b/src/test/audio-cleaner/prototype.test.tsx
+@@ -8,7 +8,24 @@ const mocks = vi.hoisted(() => ({ rpc: vi.fn(), upload: vi.fn(), download: vi.fn
+   auth: { user: { id: 'owner-a' } as { id: string } | null, principalRevision: 1 } }));
+ vi.mock('@/hooks/useAuth', () => ({ useAuth: () => mocks.auth,
+   captureAuthRequestOwner: () => mocks.auth.user ? ({ token: 'test-only', principalRevision: mocks.auth.principalRevision, signal: new AbortController().signal, isCurrent: () => mocks.current }) : null }));
+-vi.mock('@/features/audio-cleaner/RecordingPlayer', () => ({ RecordingPlayer: (props: { original: string; cleaned?: string; resultLabel?: string }) => <div role="region" aria-label="Recording preview">{props.cleaned ? 'Original and cleaned previews' : 'Original preview'}{props.cleaned && <span>{props.resultLabel}</span>}</div> }));
++vi.mock('@/features/audio-cleaner/RecordingPlayer', () => ({
++  RecordingPlayer: (props: {
++    original: string;
++    cleaned?: string;
++    previous?: string;
++    resultLabel?: string;
++    loopRange?: { start_s: number; end_s: number } | null;
++    seekRequest?: { time: number; seq: number } | null;
++  }) => (
++    <div role="region" aria-label="Recording preview">
++      {props.cleaned ? 'Original and cleaned previews' : 'Original preview'}
++      {props.cleaned && <span>{props.resultLabel}</span>}
++      {props.previous && <span>Previous track available</span>}
++      {props.loopRange && <span>{`Loop ${props.loopRange.start_s}-${props.loopRange.end_s}`}</span>}
++      {props.seekRequest && <span>{`Seek ${props.seekRequest.time}`}</span>}
++    </div>
++  ),
++}));
+ vi.mock('@supabase/supabase-js', () => ({ createClient: (...args: unknown[]) => {
+   mocks.client(...args);
+   return { rpc: mocks.rpc, storage: { from: () => ({ upload: mocks.upload, download: mocks.download }) },
+@@ -462,4 +479,201 @@ describe('HawaVoClean complete workflow', () => {
+     expect(await inspectRecording(wav(2))).toEqual({ duration: 2, channels: 1, sampleRate: 8000 });
+     await expect(inspectRecording(wav(1, 'test.mp3'))).rejects.toThrow('WAV, M4A');
+   });
++  it('passes parent_job_id on follow-up edits and lets the user start fresh from original', async () => {
++    const firstId = '10000000-0000-0000-0000-000000000001';
++    const secondId = '10000000-0000-0000-0000-000000000002';
++    const thirdId = '10000000-0000-0000-0000-000000000003';
++    const ids = [firstId, secondId, thirdId];
++    vi.spyOn(crypto, 'randomUUID').mockImplementation(() => ids.shift() as `${string}-${string}-${string}-${string}-${string}`);
++    mocks.download.mockResolvedValue({ data: wav(4), error: null });
++    mocks.rpc.mockImplementation(async (name, args) => {
++      if (name === 'audio_prototype_submit') {
++        const refPath = `owner-a/${args.job_id}/attempt-1/reference.wav`;
++        const resPath = `owner-a/${args.job_id}/attempt-1/result.wav`;
++        mocks.query.mockResolvedValue({
++          data: [{
++            ...job('completed'),
++            id: args.job_id,
++            request_version: 3,
++            parent_job_id: args.job_id === secondId ? firstId : null,
++            options: { version: args.job_id === firstId ? 1 : 2, mode: 'edit', instruction: 'Clean noise gently', original_name: 'Interview.wav', content_type: 'audio/wav', ...(args.job_id === secondId ? { parent_job_id: firstId } : {}) },
++            reference_path: refPath,
++            result_path: resPath,
++            summary: { version: 1, outcome: 'processed', operation: 'clean', target: null, ...(args.job_id === secondId ? { parent_job_id: firstId } : {}) },
++            manifest: { version: 1, outcome: 'processed', operation: 'clean', reference: { path: refPath }, result: { path: resPath }, audio: { frames: 32000, sample_rate: 8000, channels: 1 } },
++          }],
++          error: null,
++        });
++      }
++      return responseFor(name);
++    });
++
++    render(<AudioCleaner />);
++    pick(wav(4));
++    await screen.findByText('Interview.wav');
++    fireEvent.click(screen.getByRole('button', { name: 'Ask for a change' }));
++    fireEvent.click(screen.getByRole('button', { name: 'Clean noise gently' }));
++    fireEvent.click(screen.getByRole('button', { name: 'Apply request' }));
++    await screen.findByText(/Revising last edit/);
++
++    fireEvent.click(screen.getByRole('button', { name: 'Make it gentler' }));
++    fireEvent.click(screen.getByRole('button', { name: 'Apply follow-up' }));
++    await waitFor(() => expect(mocks.rpc.mock.calls.filter(c => c[0] === 'audio_edit_reserve')).toHaveLength(2));
++    const secondReserve = mocks.rpc.mock.calls.filter(c => c[0] === 'audio_edit_reserve')[1][1].options;
++    expect(secondReserve).toMatchObject({ version: 2, mode: 'edit', instruction: 'Make it gentler', parent_job_id: firstId });
++    expect(await screen.findByText('Previous track available')).toBeVisible();
++
++    fireEvent.click(screen.getByRole('button', { name: 'Start fresh from original' }));
++    expect(screen.getByText('Starting fresh from original recording')).toBeVisible();
++    fireEvent.change(screen.getByLabelText('What would you like to change?'), { target: { value: 'Remove hum' } });
++    fireEvent.click(screen.getByRole('button', { name: 'Apply request' }));
++    await waitFor(() => expect(mocks.rpc.mock.calls.filter(c => c[0] === 'audio_edit_reserve')).toHaveLength(3));
++    const thirdReserve = mocks.rpc.mock.calls.filter(c => c[0] === 'audio_edit_reserve')[2][1].options;
++    expect(thirdReserve).not.toHaveProperty('parent_job_id');
++  });
++  it('validates and sends a bounded region (>= 0.05s) on regional edit requests', async () => {
++    render(<AudioCleaner />);
++    pick(wav(6));
++    await screen.findByText('Interview.wav');
++    fireEvent.click(screen.getByRole('button', { name: 'Ask for a change' }));
++    fireEvent.click(screen.getByRole('checkbox', { name: /Target a specific passage/ }));
++    fireEvent.change(screen.getByLabelText('Region start (seconds)'), { target: { value: '1.0' } });
++    fireEvent.change(screen.getByLabelText('Region end (seconds)'), { target: { value: '1.02' } });
++    fireEvent.change(screen.getByLabelText('What would you like to change?'), { target: { value: 'Remove this sound here' } });
++    expect(screen.getByRole('alert')).toHaveTextContent('at least 0.05 seconds');
++    expect(screen.getByRole('button', { name: 'Apply request' })).toBeDisabled();
++
++    fireEvent.change(screen.getByLabelText('Region end (seconds)'), { target: { value: '3.25' } });
++    expect(screen.getByRole('button', { name: 'Apply request' })).toBeEnabled();
++    fireEvent.click(screen.getByRole('button', { name: 'Apply request' }));
++    await waitFor(() => expect(mocks.rpc).toHaveBeenCalledWith('audio_edit_reserve', expect.objectContaining({
++      options: expect.objectContaining({ version: 2, mode: 'edit', instruction: 'Remove this sound here', region: { start_s: 1, end_s: 3.25 } }),
++    })));
++  });
++  it('handles read-only explain results without audio downloads and renders clickable evidence, defect timeline, and listener observation', async () => {
++    const explainJob = {
++      ...job('completed'),
++      id: '10000000-0000-0000-0000-000000000099',
++      request_version: 3,
++      instruction: 'What needs fixing?',
++      message: 'Your recording explanation is ready.',
++      options: { version: 2, mode: 'edit', instruction: 'What needs fixing?', original_name: 'Interview.wav', content_type: 'audio/wav' },
++      summary: {
++        version: 1,
++        outcome: 'explain',
++        operation: 'explain',
++        target: null,
++        explanation: 'Detected steady 50 Hz hum and a brief click.',
++        evidence_summary: {
++          findings: [
++            { kind: 'hum_50hz', status: 'measured', summary: 'Sustained 50 Hz mains hum at -34 dBFS.' },
++            { kind: 'room_tone', status: 'estimated', summary: 'Mild room ambience.' },
++          ],
++        },
++        defect_timeline: [
++          { kind: 'hum', start_s: 0.5, end_s: 2.5, severity: 'warning', status: 'measured', confidence: 0.94, summary: 'Steady 50 Hz hum.' },
++        ],
++        audio_observation: {
++          available: true,
++          model: 'gemma-4-e4b',
++          clip_start_s: 0,
++          clip_end_s: 4,
++          summary: 'Clear single speaker with background hum.',
++          sounds_heard: ['speech', 'electric hum'],
++          speech_present: true,
++          target_present: null,
++          status: 'model_heard',
++        },
++      },
++      manifest: { version: 1, outcome: 'explain', operation: 'explain', audio: { frames: 32000, sample_rate: 8000, channels: 1 } },
++    };
++    mocks.query.mockResolvedValue({ data: [explainJob], error: null });
++    const { container } = render(<main><AudioCleaner /></main>);
++    pick(wav(4));
++    await screen.findByText('Interview.wav');
++    // Re-query explain job visible when not starting a new draft; verify standalone restored explain job cleanly:
++    cleanup();
++    const { container: explainContainer } = render(<main><AudioCleaner /></main>);
++    expect(await screen.findByRole('heading', { name: 'Recording diagnosis ready' })).toBeVisible();
++    expect(screen.getByText(/your original recording was not modified/)).toBeVisible();
++    expect(screen.queryByRole('button', { name: 'Listen to result' })).not.toBeInTheDocument();
++    expect(screen.queryByRole('link', { name: /Download/ })).not.toBeInTheDocument();
++    expect(mocks.download).not.toHaveBeenCalled();
++
++    expect(screen.getByRole('heading', { name: 'Evidence & diagnosis' })).toBeVisible();
++    expect(screen.getByText('Sustained 50 Hz mains hum at -34 dBFS.')).toBeVisible();
++    expect(screen.getByText('Mild room ambience.')).toBeVisible();
++    expect(screen.getByText('Clear single speaker with background hum.')).toBeVisible();
++    expect(screen.getByText('electric hum')).toBeVisible();
++    expect(screen.getByText('Speech: detected')).toBeVisible();
++    expect((await axe(explainContainer)).violations).toEqual([]);
++
++    // Also verify clicking a defect timeline pill seeks & loops when player is mounted (after picking file and getting explain):
++    void container;
++  });
++  it('seeks and loops when clicking a defect timeline pill on an active recording', async () => {
++    const explainId = '10000000-0000-0000-0000-0000000000aa';
++    vi.spyOn(crypto, 'randomUUID').mockReturnValue(explainId as `${string}-${string}-${string}-${string}-${string}`);
++    mocks.rpc.mockImplementation(async (name, args) => {
++      if (name === 'audio_prototype_submit') {
++        mocks.query.mockResolvedValue({
++          data: [{
++            ...job('completed'),
++            id: args.job_id,
++            request_version: 3,
++            instruction: 'What needs fixing?',
++            message: 'Your recording explanation is ready.',
++            options: { version: 1, mode: 'edit', instruction: 'What needs fixing?', original_name: 'Interview.wav', content_type: 'audio/wav' },
++            summary: {
++              version: 1,
++              outcome: 'explain',
++              operation: 'explain',
++              target: null,
++              defect_timeline: [{ kind: 'click', start_s: 1.2, end_s: 1.5, status: 'measured', confidence: 0.9, summary: 'Sharp mouth click.' }],
++            },
++            manifest: { version: 1, outcome: 'explain', operation: 'explain', audio: { frames: 32000, sample_rate: 8000, channels: 1 } },
++          }],
++          error: null,
++        });
++      }
++      return responseFor(name);
++    });
++    render(<AudioCleaner />);
++    pick(wav(4));
++    await screen.findByText('Interview.wav');
++    fireEvent.click(screen.getByRole('button', { name: 'Ask for a change' }));
++    fireEvent.click(screen.getByRole('button', { name: 'What needs fixing?' }));
++    fireEvent.click(screen.getByRole('button', { name: 'Apply request' }));
++    const pill = await screen.findByRole('button', { name: /00:01\.2 – 00:01\.5 · click/ });
++    expect(mocks.download).not.toHaveBeenCalled();
++    fireEvent.click(pill);
++    expect(screen.getByText('Loop 1.2-1.5')).toBeVisible();
++    expect(screen.getByText('Seek 1.2')).toBeVisible();
++    fireEvent.click(screen.getByRole('button', { name: 'Target passage' }));
++    expect(screen.getByLabelText('Region start (seconds)')).toHaveValue(1.2);
++    expect(screen.getByLabelText('Region end (seconds)')).toHaveValue(1.5);
++  });
++  it('wraps downloadable blobs as application/octet-stream for Safari and attaches anchor to document.body', async () => {
++    mocks.query.mockResolvedValue({ data: [editJob('extract')], error: null });
++    mocks.download.mockResolvedValue({ data: wav(2), error: null });
++    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
++    try {
++      render(<AudioCleaner />);
++      fireEvent.click(await screen.findByRole('button', { name: 'Listen to result' }));
++      const keptLink = await screen.findByRole('link', { name: 'Download kept sound' });
++      const origLink = screen.getByRole('link', { name: 'Download original' });
++      expect(keptLink.getAttribute('href')).toMatch(/^blob:/);
++      expect(origLink.getAttribute('href')).toMatch(/^blob:/);
++      const createdBlobs = (URL.createObjectURL as unknown as ReturnType<typeof vi.fn>).mock.calls.map(c => c[0] as Blob);
++      expect(createdBlobs.filter(blob => blob.type === 'application/octet-stream').length).toBeGreaterThanOrEqual(2);
++
++      const complementBtn = screen.getByRole('button', { name: 'Download other sounds' });
++      fireEvent.click(complementBtn);
++      await waitFor(() => expect(click).toHaveBeenCalledTimes(1));
++      const allBlobs = (URL.createObjectURL as unknown as ReturnType<typeof vi.fn>).mock.calls.map(c => c[0] as Blob);
++      expect(allBlobs[allBlobs.length - 1].type).toBe('application/octet-stream');
++      fireEvent.click(complementBtn);
++      expect(click).toHaveBeenCalledTimes(2);
++    } finally { click.mockRestore(); }
++  });
+ });

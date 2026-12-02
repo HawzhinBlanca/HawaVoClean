@@ -1,0 +1,30 @@
+{
+  "date": "2026-11-24",
+  "case": "live manual Natural May3 first20seconds",
+  "transport": "signed-in hawzhin.app upload; hosted job; private worker; authenticated A/B and browser download",
+  "audio": {
+    "sample_rate": 48000,
+    "frames": 960000,
+    "channels": 1,
+    "subtype": "PCM_24"
+  },
+  "bytes": 2880044,
+  "finite": true,
+  "changed_samples": true,
+  "timeline_preserved": true,
+  "source_sha256": "84525d0d749dc045093e166118889dd034d995969eafa9b84f5a2c9f3b1ff953",
+  "result_sha256": "0b0ba7edfbe1643ca346a08a95eb986710de2e78ac1752041895e82f9c6b8e0b",
+  "result_lufs": -23.71888274325112,
+  "result_true_peak_dbtp": -1.051603919309508,
+  "cloud_ai": false,
+  "reconstruction_applied": false,
+  "playback_checked": true,
+  "ab_position_preserved_seconds": 8.1,
+  "listening_level_match_checked": true,
+  "quality_limit": "Technical/playback verification; no blind listening quality or vendor superiority claim.",
+  "policy": "manual-clean-v1",
+  "selected_candidate": "production",
+  "core_id": "wiener-dd-48k-v1",
+  "provider": "cpu",
+  "hosted_manifest_digest_matches": true
+}

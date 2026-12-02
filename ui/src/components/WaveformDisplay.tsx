@@ -15,7 +15,13 @@ import { chooseStep, formatSeconds, formatTime, tickLabel, timeTicksIn } from '.
 import { waveView } from '../render/viewWindow';
 import type { WaveKind } from '../render/waveformProtocol';
 import '../render/waveZoom.css';
-import { seekTo } from '../state/actions';
+import {
+  clearSelectionRange,
+  markSelectionEnd,
+  markSelectionStart,
+  seekTo,
+} from '../state/actions';
+import { useI18n } from '../state/i18n';
 import { channelName, reportChannels } from '../state/selection';
 import { getState, useStore } from '../state/store';
 import { VerdictStrip } from './VerdictStrip';
@@ -75,6 +81,9 @@ interface DetailKey {
 }
 
 export function WaveformDisplay() {
+  const { t } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const displayRef = useRef<HTMLDivElement | null>(null);
@@ -90,8 +99,13 @@ export function WaveformDisplay() {
   const ovCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const ovWinRef = useRef<HTMLDivElement | null>(null);
   const ovRef = useRef<HTMLDivElement | null>(null);
+  const selOverlayRef = useRef<HTMLDivElement | null>(null);
 
-  const dragging = useRef(false);
+  const dragRef = useRef<
+    | { readonly mode: 'idle' }
+    | { readonly mode: 'seeking'; readonly pointerId: number }
+    | { readonly mode: 'selecting'; readonly pointerId: number; readonly anchorS: number }
+  >({ mode: 'idle' });
   const panBase = useRef<{ x: number; start: number; end: number } | null>(null);
   const ovGrab = useRef<{ offset: number } | null>(null);
   const bucketsRef = useRef(1200);
@@ -111,6 +125,7 @@ export function WaveformDisplay() {
   const highlight = useStore((s) => s.highlightRange);
   const analyzing = useStore((s) => s.analyzing);
   const source = useStore((s) => s.source);
+  const selectionRange = useStore((s) => s.selectionRange);
   const setError = useStore((s) => s.setError);
 
   // A7/B4 · which channels this report decided on. A split-speakers run emits
@@ -244,12 +259,13 @@ export function WaveformDisplay() {
         win.style.display = 'none';
       }
     }
+    const tr = tRef.current;
     const range = rangeRef.current;
     if (range) {
       range.textContent =
         dur > 0
-          ? `${formatSeconds(v.start, span)} – ${formatSeconds(v.end, span)} of ${dur.toFixed(1)} s`
-          : 'No clip';
+          ? `${formatSeconds(v.start, span)} – ${formatSeconds(v.end, span)} ${tr.uiOf} ${dur.toFixed(1)} s`
+          : tr.noClip;
     }
     const mag = magRef.current;
     if (mag) {
@@ -265,15 +281,13 @@ export function WaveformDisplay() {
       panel.dataset.duration = dur.toFixed(6);
       panel.dataset.maxZoom = String(waveView.isMaxZoom);
     }
-    // D1 · the region's name *is* the readout. Written imperatively for the
-    // same reason the ruler is: a zoom must not cost a React render.
     const wrap = wrapRef.current;
     if (wrap) {
       wrap.setAttribute(
         'aria-label',
         dur > 0
-          ? `Waveform, showing ${formatSeconds(v.start, span)} to ${formatSeconds(v.end, span)} of ${dur.toFixed(1)} seconds`
-          : 'Waveform, no clip loaded',
+          ? `${tr.waveformLabel}, ${tr.wfShowing} ${formatSeconds(v.start, span)} ${tr.aaRangeTo} ${formatSeconds(v.end, span)} ${tr.uiOf} ${dur.toFixed(1)} ${tr.wfSecondsWord}`
+          : tr.wfNoClipAria,
       );
     }
     const ov = ovRef.current;
@@ -284,26 +298,39 @@ export function WaveformDisplay() {
         ov.setAttribute('aria-valuenow', v.start.toFixed(3));
         ov.setAttribute(
           'aria-valuetext',
-          `${formatSeconds(v.start, span)} to ${formatSeconds(v.end, span)}`,
+          `${formatSeconds(v.start, span)} ${tr.aaRangeTo} ${formatSeconds(v.end, span)}`,
         );
         ov.removeAttribute('aria-disabled');
       } else {
-        // The `else` is the half that matters: this is the only thing that
-        // clears the *previous* clip's seconds-based range after
-        // `resetForNewSource()`. Without it the element kept announcing a
-        // position in a clip that is no longer loaded — and on first paint it
-        // declared itself a scrollbar at value 0 against ARIA's implied 0-100
-        // range, a position in a scale that does not exist. Its key handler
-        // bails while there is no clip, so it was also a tab stop that did
-        // nothing and said nothing about why.
         ov.setAttribute('aria-valuemin', '0');
         ov.setAttribute('aria-valuemax', '0');
         ov.setAttribute('aria-valuenow', '0');
-        ov.setAttribute('aria-valuetext', 'No clip loaded');
+        ov.setAttribute('aria-valuetext', tr.ssNoClipLoaded);
         ov.setAttribute('aria-disabled', 'true');
       }
     }
     syncSelTag();
+
+    // D2: position selection overlay
+    const selOv = selOverlayRef.current;
+    if (selOv) {
+      const sel = getState().selectionRange;
+      if (sel && sel.end > sel.start && dur > 0 && span > 0) {
+        const left = ((sel.start - v.start) / span) * 100;
+        const right = ((sel.end - v.start) / span) * 100;
+        if (right <= 0 || left >= 100) {
+          selOv.style.display = 'none';
+        } else {
+          const clampedLeft = Math.max(0, left);
+          const clampedRight = Math.min(100, right);
+          selOv.style.display = '';
+          selOv.style.left = `${clampedLeft}%`;
+          selOv.style.width = `${Math.max(0, clampedRight - clampedLeft)}%`;
+        }
+      } else {
+        selOv.style.display = 'none';
+      }
+    }
   }, [syncSelTag]);
 
   // ------------------------------------------------------------ detail fetch
@@ -396,7 +423,7 @@ export function WaveformDisplay() {
           if (panelEl) panelEl.dataset.peaksSupported = String(peaksSupported());
           // A failed detail query is cosmetic: the base envelope still draws.
           getState().setStatus(
-            `Zoom detail unavailable: ${e instanceof Error ? e.message : String(e)}`,
+            `${tRef.current.wfZoomDetailUnavail} ${e instanceof Error ? e.message : String(e)}`,
           );
         });
     }
@@ -423,7 +450,7 @@ export function WaveformDisplay() {
       onReady: (ok) => setGlOk(ok),
       // The label is the source, not a prefix inside the sentence: this one
       // is the renderer in this page, not the engine.
-      onError: (m) => setError(m, 'Waveform renderer'),
+      onError: (m) => setError(m, tRef.current.wfRendererLabel),
       // C1 · the renderer's own cost, on the panel next to the view state, so
       // "60 fps interaction" can be read off the running app instead of
       // inferred from a profiler trace taken once.
@@ -580,6 +607,11 @@ export function WaveformDisplay() {
     host.setUnits(arr);
   }, [report]);
 
+  // D2: re-sync selection overlay & localized chrome when range or locale changes
+  useEffect(() => {
+    updateChrome();
+  }, [selectionRange, t, updateChrome]);
+
   // Width changes move the deepest useful zoom (one bucket per device column).
   //
   // This used to be a `useEffect` on a `width` useState that the JSX never
@@ -662,16 +694,25 @@ export function WaveformDisplay() {
     return () => el.removeEventListener('wheel', onWheel);
   }, []);
 
+  // D2 · Shift-drag starts/extends a selection range instead of seeking.
+  const setSelectionRange = useStore((s) => s.setSelectionRange);
+
   const onPointerDown = useCallback(
     (e: PointerEvent<HTMLDivElement>) => {
       if (e.button !== 0) return;
       const t = timeAt(e.clientX);
       if (t === null) return;
-      dragging.current = true;
       capture(e.currentTarget, e.pointerId);
-      seekTo(t);
+
+      if (e.shiftKey) {
+        dragRef.current = { mode: 'selecting', pointerId: e.pointerId, anchorS: t };
+        setSelectionRange({ start: t, end: t });
+      } else {
+        dragRef.current = { mode: 'seeking', pointerId: e.pointerId };
+        seekTo(t);
+      }
     },
-    [timeAt],
+    [timeAt, setSelectionRange],
   );
 
   const onPointerMove = useCallback(
@@ -682,20 +723,36 @@ export function WaveformDisplay() {
       const x = e.clientX - r.left;
       if (x >= 0 && x <= r.width) hostRef.current?.setHover(x);
       else hostRef.current?.setHover(null);
-      if (dragging.current) {
-        const t = timeAt(e.clientX);
-        if (t !== null) seekTo(t);
+
+      const drag = dragRef.current;
+      if (drag.mode === 'idle' || drag.pointerId !== e.pointerId) return;
+      const t = timeAt(e.clientX);
+      if (t === null) return;
+
+      if (drag.mode === 'selecting') {
+        setSelectionRange({ start: Math.min(drag.anchorS, t), end: Math.max(drag.anchorS, t) });
+      } else {
+        seekTo(t);
       }
     },
-    [timeAt],
+    [timeAt, setSelectionRange],
   );
 
-  const onPointerUp = useCallback((e: PointerEvent<HTMLDivElement>) => {
-    if (dragging.current) {
-      dragging.current = false;
+  const onPointerUp = useCallback(
+    (e: PointerEvent<HTMLDivElement>) => {
+      const drag = dragRef.current;
+      if (drag.mode === 'idle' || drag.pointerId !== e.pointerId) return;
+      dragRef.current = { mode: 'idle' };
+      if (drag.mode === 'selecting') {
+        const sel = getState().selectionRange;
+        if (sel && sel.end - sel.start < 0.05) {
+          setSelectionRange(null);
+        }
+      }
       release(e.currentTarget, e.pointerId);
-    }
-  }, []);
+    },
+    [setSelectionRange],
+  );
 
   const onPointerLeave = useCallback(() => {
     hostRef.current?.setHover(null);
@@ -749,6 +806,22 @@ export function WaveformDisplay() {
           break;
         case 'PageDown':
           panBy(1);
+          break;
+        case 'Escape':
+          // D2: clear selection range only when one is active; otherwise let
+          // the global keyboard map handle Escape (e.g. cancelling a running job).
+          if (!getState().selectionRange) return;
+          clearSelectionRange();
+          break;
+        case 'i':
+        case 'I':
+          // D2: NLE in-point — set selection start to live playhead time
+          markSelectionStart();
+          break;
+        case 'o':
+        case 'O':
+          // D2: NLE out-point — set selection end to live playhead time
+          markSelectionEnd();
           break;
         default:
           return;
@@ -871,50 +944,103 @@ export function WaveformDisplay() {
   }, []);
 
   const hasData = Boolean(original);
+  const hasSelection = Boolean(selectionRange && selectionRange.end > selectionRange.start);
 
   return (
-    <section className="panel wavepanel" ref={panelRef} aria-label="Waveform">
+    <section className="panel wavepanel" ref={panelRef} aria-label={t.waveformLabel}>
       <p className="sr-only" id="wave-view-help">
-        Plus and minus zoom about the centre, zero fits the whole clip, Page Up
-        and Page Down move one windowful, Home and End go to the start and the
-        end. Left and right arrows seek the transport.
+        {t.wfViewHelp}
       </p>
       <div className="panel-head">
         <h2 className="panel-title">
-          <span>Waveform</span>
-          {source ? <span className="sub">· {source.name}</span> : null}
+          <span>{t.waveformLabel}</span>
+          {source ? <span className="sub" dir="ltr">· {source.name}</span> : null}
         </h2>
         <div className="wave-legend-head">
+          <span className="wave-region" role="group" aria-label={t.wfRegionPickerAria}>
+            <button
+              type="button"
+              className="wave-fit wave-mark"
+              onClick={markSelectionStart}
+              disabled={!hasData}
+              aria-label={`${t.markStart} — ${t.wfMarkStartAriaSuffix}`}
+              title={t.wfMarkStartTitle}
+            >
+              {t.markStart}
+            </button>
+            <button
+              type="button"
+              className="wave-fit wave-mark"
+              onClick={markSelectionEnd}
+              disabled={!hasData}
+              aria-label={`${t.markEnd} — ${t.wfMarkEndAriaSuffix}`}
+              title={t.wfMarkEndTitle}
+            >
+              {t.markEnd}
+            </button>
+            {hasSelection ? (
+              <button
+                type="button"
+                className="wave-fit wave-mark-clear"
+                onClick={clearSelectionRange}
+                aria-label={`${t.clearRegion} ${t.wfSelectedRegionSuffix}`}
+                title={t.wfClearRegionTitle}
+              >
+                {t.clearRegion}
+              </button>
+            ) : null}
+          </span>
           <span className="wave-zoom">
-            <span className="range" ref={rangeRef} data-testid="zoom-range">
-              No clip
+            <span className="range" ref={rangeRef} data-testid="zoom-range" dir="ltr">
+              {t.noClip}
             </span>
-            <span className="mag" ref={magRef} data-testid="zoom-mag">
+            <span className="mag" ref={magRef} data-testid="zoom-mag" dir="ltr">
               1.0×
             </span>
+            <button
+              type="button"
+              className="wave-fit wave-zoom-btn"
+              onClick={() => {
+                if (!(waveView.duration > 0)) return;
+                waveView.zoomAt(waveView.start_s + waveView.span / 2, 1 / 1.6);
+              }}
+              disabled={!hasData}
+              aria-label={t.wfZoomOutAria}
+              title={t.wfZoomOutTitle}
+            >
+              −
+            </button>
+            <button
+              type="button"
+              className="wave-fit wave-zoom-btn"
+              onClick={() => {
+                if (!(waveView.duration > 0)) return;
+                waveView.zoomAt(waveView.start_s + waveView.span / 2, 1.6);
+              }}
+              disabled={!hasData}
+              aria-label={t.wfZoomInAria}
+              title={t.wfZoomInTitle}
+            >
+              +
+            </button>
             <button
               type="button"
               className="wave-fit"
               onClick={resetView}
               disabled={!hasData}
-              title="Reset zoom to the whole clip (or double-click the waveform)"
+              title={t.wfFitTitle}
             >
-              FIT
+              {t.wfFitBtn}
             </button>
           </span>
-          {/* The renderer backend is a build detail, not a readout: shipping
-              `WebGL2 · worker` in the panel head is the single most
-              debug-build-looking thing on the screen, and it was also what
-              pushed the head into an ellipsis at 960px. Only the *failure* is
-              user-facing information, so only the failure is shown. */}
-          {glOk ? null : <span className="caps warn">Renderer unavailable</span>}
+          {glOk ? null : <span className="caps warn">{t.wfRendererUnavail}</span>}
         </div>
       </div>
       <div className="wave-body">
         <div className="display wave-display" ref={displayRef} onDoubleClick={resetView}>
           <div
             className="ruler"
-            title="Drag to pan · wheel to zoom · double-click to fit"
+            title={t.wfRulerTitle}
             onPointerDown={onRulerDown}
             onPointerMove={onRulerMove}
             onPointerUp={onRulerUp}
@@ -926,15 +1052,9 @@ export function WaveformDisplay() {
             ref={wrapRef}
             id="wave-canvas-wrap"
             className="wave-canvas-wrap"
-            // D1 · the display is an interactive region, not a picture: it
-            // seeks on click, zooms on wheel and pans on drag. It therefore
-            // gets a focus stop, a role that says "a thing with controls in
-            // it", and a label that is re-written on every view change with
-            // the window it is currently showing — so the answer to "what am I
-            // looking at" is in the accessibility tree, not only in the pixels.
             role="group"
             tabIndex={0}
-            aria-label="Waveform display"
+            aria-label={t.wfDisplayAria}
             aria-describedby="wave-view-help"
             onKeyDown={onViewKey}
             onPointerDown={onPointerDown}
@@ -948,15 +1068,14 @@ export function WaveformDisplay() {
                 <span ref={timeRef} className="wave-time">
                   00:00.000
                 </span>
+                {/* D2: selection range overlay */}
+                <div
+                  ref={selOverlayRef}
+                  className="wave-sel-overlay"
+                  style={{ display: 'none' }}
+                  aria-hidden="true"
+                />
                 {selName ? (
-                  /* A7/B4 · the selection band is channel-scoped on a
-                     multi-channel report, and this is what says so in words.
-                     It rides at the vertical centre of the band's own lane and
-                     at the band's left edge, and it is pointer-events: none,
-                     so it never takes a click from the display underneath. The
-                     waveform itself stays one mixed envelope — see the note in
-                     the worker — so this labels the *decision*, not the
-                     picture. */
                   <span
                     ref={selTagRef}
                     className="wave-selchan"
@@ -973,20 +1092,20 @@ export function WaveformDisplay() {
                 ) : null}
                 <div className="wave-legend" aria-hidden="true">
                   <span className={`orig${cleaned && abMode !== 'original' ? ' off' : ''}`}>
-                    <i /> Original
+                    <i /> {t.original}
                   </span>
                   <span className={`clean${!cleaned || abMode !== 'cleaned' ? ' off' : ''}`}>
-                    <i /> Cleaned
+                    <i /> {t.cleaned}
                   </span>
                 </div>
               </>
             ) : (
               <div className="wave-empty">
-                <span className="big">{analyzing ? 'Analyzing clip' : 'No clip loaded'}</span>
+                <span className="big">
+                  {analyzing ? t.wfAnalyzingClip : t.ssNoClipLoaded}
+                </span>
                 <span>
-                  {analyzing
-                    ? 'Decoding and measuring peaks, spectrum and loudness'
-                    : 'Open a file or drop one above to begin'}
+                  {analyzing ? t.wfAnalyzingSub : t.wfEmptySub}
                 </span>
               </div>
             )}
@@ -997,18 +1116,15 @@ export function WaveformDisplay() {
           ref={ovRef}
           role="scrollbar"
           tabIndex={0}
-          aria-label="Visible waveform window"
+          aria-label={t.wfOverviewAria}
           aria-controls="wave-canvas-wrap"
           aria-orientation="horizontal"
-          // Coherent on the first paint, before updateChrome has run. With
-          // valuenow alone the implied range is 0-100, so the very first frame
-          // announced a position on a scale the element does not have.
           aria-valuemin={0}
           aria-valuemax={0}
           aria-valuenow={0}
           aria-disabled
-          aria-valuetext="No clip loaded"
-          title="Drag to scroll the visible window · arrows and page keys when focused"
+          aria-valuetext={t.ssNoClipLoaded}
+          title={t.wfOverviewTitle}
           onKeyDown={onOverviewKey}
           onPointerDown={onOvDown}
           onPointerMove={onOvMove}
@@ -1017,7 +1133,7 @@ export function WaveformDisplay() {
         >
           <canvas className="wave-overview-canvas" ref={ovCanvasRef} aria-hidden="true" />
           <div className="wave-overview-win full" ref={ovWinRef} />
-          {hasData ? null : <div className="wave-overview-hint">Overview</div>}
+          {hasData ? null : <div className="wave-overview-hint">{t.wfOverviewHint}</div>}
         </div>
         <VerdictStrip />
       </div>

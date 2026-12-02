@@ -22,6 +22,9 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import { updateRackSettings } from '../state/actions';
+import { setLocale } from '../state/i18n';
+import { DEFAULT_STUDIO_RACK_SETTINGS } from '../state/presets';
 import { useStore, getState } from '../state/store';
 import { Header } from './Header';
 
@@ -37,6 +40,7 @@ let host: HTMLElement;
 let root: Root;
 
 beforeEach(() => {
+  setLocale('en');
   useStore.setState(pristine, true);
   host = document.createElement('div');
   document.body.appendChild(host);
@@ -48,6 +52,7 @@ afterEach(async () => {
     root.unmount();
   });
   host.remove();
+  setLocale('en');
 });
 
 async function render(): Promise<void> {
@@ -81,5 +86,101 @@ describe('Header wordmark version', () => {
     await render();
     expect(host.querySelector('.wordmark .ver')?.textContent).toBe(`v${__UI_VERSION__}`);
     expect(host.querySelector('.engine .ver')?.textContent).toBe('v9.9.9');
+  });
+});
+
+describe('Header i18n and language toggle', () => {
+  it('renders language toggle button and switches between EN and Kurdish', async () => {
+    await render();
+    const btn = host.querySelector<HTMLButtonElement>('.lang-toggle');
+    expect(btn).not.toBeNull();
+    expect(btn?.textContent).toBe('کوردی');
+    expect(document.documentElement.dir).toBe('ltr');
+
+    // Click language toggle
+    await act(async () => {
+      btn?.click();
+    });
+
+    expect(btn?.textContent).toBe('English');
+    expect(document.documentElement.dir).toBe('rtl');
+    expect(document.documentElement.lang).toBe('ckb');
+
+    // HeaderNow should render Kurdish label
+    const nowState = host.querySelector<HTMLElement>('.hn-state');
+    expect(nowState?.textContent).toBe('هیچ کلیپێک نییە');
+  });
+
+  it('renders engine status in Kurdish when locale is ckb', async () => {
+    await act(async () => {
+      getState().setEngine('ready', null, '3.3.0');
+    });
+    await render();
+
+    const btn = host.querySelector<HTMLButtonElement>('.lang-toggle');
+    await act(async () => {
+      btn?.click();
+    });
+
+    const engineTxt = host.querySelector<HTMLElement>('.engine .txt .in');
+    expect(engineTxt?.textContent).toBe('بزوێنەر ئامادەیە');
+  });
+
+  it('marks the engine lamp BUSY during upload and pre-SSE job submission windows', async () => {
+    await act(async () => {
+      getState().setEngine('ready', null, '3.3.0');
+      getState().setUpload({ name: 'clip.wav', loaded: 50, total: 100, phase: 'sending' });
+    });
+    await render();
+    expect(host.querySelector<HTMLElement>('.engine .txt .in')?.textContent).toBe('ENGINE BUSY');
+
+    await act(async () => {
+      getState().setUpload(null);
+      getState().setJob({
+        id: 'job-pre-sse',
+        outputPath: '/out.wav',
+        reportPath: '/out.json',
+        status: null,
+        streamConnected: false,
+      });
+    });
+    expect(host.querySelector<HTMLElement>('.engine .txt .in')?.textContent).toBe('ENGINE BUSY');
+  });
+
+  it('renders inline AI command pill and History Drawer button with edit count badge', async () => {
+    await render();
+
+    const cmdPill = host.querySelector<HTMLButtonElement>('button.hdr-cmd-pill');
+    expect(cmdPill).not.toBeNull();
+    expect(cmdPill?.textContent).toContain('⌘K');
+    await act(async () => {
+      cmdPill!.click();
+    });
+    expect(getState().assistantDrawerOpen).toBe(true);
+
+    const historyBtn = host.querySelector<HTMLButtonElement>('button.hdr-history-btn');
+    expect(historyBtn).not.toBeNull();
+    expect(historyBtn?.getAttribute('aria-expanded')).toBe('false');
+    expect(host.querySelector('.hdr-history-count')).toBeNull();
+
+    await act(async () => {
+      updateRackSettings({ ...DEFAULT_STUDIO_RACK_SETTINGS, hpfCutoffHz: 95 });
+    });
+    expect(host.querySelector('.hdr-history-count')?.textContent).toBe('1');
+
+    await act(async () => {
+      historyBtn!.click();
+    });
+    expect(getState().historyDrawerOpen).toBe(true);
+    expect(getState().assistantDrawerOpen).toBe(false);
+    expect(historyBtn?.getAttribute('aria-expanded')).toBe('true');
+
+    // Kurdish localization for History button aria-label and host badge
+    await act(async () => {
+      getState().setHost('electron');
+      setLocale('ckb');
+    });
+    expect(historyBtn?.getAttribute('aria-label')).toBe('مێژووی دەستکاری');
+    expect(host.querySelector('.header-mid .badge')?.textContent).toBe('دێسکتۆپ');
   });
 });

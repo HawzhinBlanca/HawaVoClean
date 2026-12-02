@@ -1,0 +1,102 @@
+{
+  "date": "2026-11-24",
+  "cases": {
+    "flute6-mps-high-v2": {
+      "exit_code": 0,
+      "elapsed_seconds": 52.312,
+      "peak_tree_rss_kib": 12173984,
+      "device": "mps",
+      "cloud_ai": false,
+      "operation": "extract",
+      "target": "flute",
+      "audio": {
+        "channels": 1,
+        "frames": 288004,
+        "operation": "extract",
+        "outcome": "processed",
+        "reconstruction_applied": false,
+        "sample_rate": 48000,
+        "version": 1
+      },
+      "runtime_resources": {
+        "load_seconds": 21.364,
+        "mps_recommended_max_bytes": 40200896512,
+        "process_peak_rss_bytes": 12908232704,
+        "sampled_peak_mps_driver_bytes": 16408625152
+      }
+    },
+    "flute6-cpu-high": {
+      "exit_code": 0,
+      "elapsed_seconds": 70.467,
+      "peak_tree_rss_kib": 19434704,
+      "device": "cpu",
+      "cloud_ai": false,
+      "operation": "extract",
+      "target": "flute",
+      "audio": {
+        "channels": 1,
+        "frames": 288004,
+        "operation": "extract",
+        "outcome": "processed",
+        "reconstruction_applied": false,
+        "sample_rate": 48000,
+        "version": 1
+      },
+      "runtime_resources": {
+        "load_seconds": 3.465,
+        "process_peak_rss_bytes": 19732185088
+      }
+    },
+    "flute94-mps-high": {
+      "exit_code": 0,
+      "elapsed_seconds": 150.952,
+      "peak_tree_rss_kib": 19455184,
+      "device": "mps",
+      "cloud_ai": false,
+      "operation": "extract",
+      "target": "flute",
+      "audio": {
+        "channels": 1,
+        "frames": 4541440,
+        "operation": "extract",
+        "outcome": "processed",
+        "reconstruction_applied": false,
+        "sample_rate": 48000,
+        "version": 1
+      },
+      "runtime_resources": {
+        "load_seconds": 5.839,
+        "mps_allocator_limit_bytes": 25769803776,
+        "mps_recommended_max_bytes": 40200896512,
+        "process_peak_rss_bytes": 20108804096,
+        "sampled_peak_mps_driver_bytes": 19622248448
+      }
+    },
+    "flute6-speech-final": {
+      "exit_code": 0,
+      "elapsed_seconds": 31.734,
+      "peak_tree_rss_kib": 17032736,
+      "device": "mps",
+      "cloud_ai": false,
+      "operation": "extract",
+      "target": "speech",
+      "audio": {
+        "channels": 1,
+        "frames": 288004,
+        "operation": "extract",
+        "outcome": "processed",
+        "reconstruction_applied": false,
+        "sample_rate": 48000,
+        "version": 1
+      },
+      "runtime_resources": {
+        "load_seconds": 6.326,
+        "mps_allocator_limit_bytes": 25769803776,
+        "mps_recommended_max_bytes": 40200896512,
+        "process_peak_rss_bytes": 19895533568,
+        "sampled_peak_mps_driver_bytes": 16408625152
+      }
+    }
+  },
+  "scope": "Signal/native-timeline and capacity checks only; no perceptual superiority qualification."
+}

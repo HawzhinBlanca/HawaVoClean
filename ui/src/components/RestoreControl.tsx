@@ -1,115 +1,132 @@
 import { useState } from 'react';
 import type { JobMode } from '../api/types';
-import { useStore, jobInFlight } from '../state/store';
+import { useI18n } from '../state/i18n';
+import { getRouteBlockedReason, isRouteBlocked, jobInFlight, useStore } from '../state/store';
 import { Segmented } from './Segmented';
 
-/**
- * Restore mode (docs/ui-contract.md, Addendum 2). The control exists only
- * when the engine's health answer says restore is available — an engine with
- * no speaker profiles cannot run a restore job, and a control for it would be
- * a promise the run cannot keep, so the whole block stays out of the tree
- * rather than rendering disabled.
- *
- * Natural is the default and is byte-identical to a revision-1 run; Restore
- * adds a speaker (required by the engine) and an optional manual cutoff.
- * The store guarantees a speaker is selected whenever the engine offers any
- * (`setCapabilities`), so switching to Restore is always submittable.
- */
 export function RestoreControl() {
+  const { t } = useI18n();
   const available = useStore((s) => s.restoreAvailable);
+  const capabilities = useStore((s) => s.capabilities);
+  const reconstructionConsent = useStore((s) => s.reconstructionConsent);
+  const setReconstructionConsent = useStore((s) => s.setReconstructionConsent);
   const speakers = useStore((s) => s.speakers);
   const mode = useStore((s) => s.mode);
   const speakerId = useStore((s) => s.speakerId);
   const cutoffHz = useStore((s) => s.cutoffHz);
+  const original = useStore((s) => s.original);
   const setMode = useStore((s) => s.setMode);
   const setSpeakerId = useStore((s) => s.setSpeakerId);
   const setCutoffHz = useStore((s) => s.setCutoffHz);
-  // `jobInFlight`: the window between the engine accepting a job and its first
-  // status reads as idle under a hand-written state check.
   const running = useStore((s) => jobInFlight(s.job));
-  // The field shows what was typed, the store holds what will be sent: only a
-  // positive finite number becomes a manual cutoff, anything else (empty, a
-  // half-typed value, zero) means auto-detect. A store-driven value would snap
-  // the text back mid-keystroke; local text with a parsed shadow does not.
   const [cutoffText, setCutoffText] = useState(cutoffHz === null ? '' : String(cutoffHz));
   if (!available) return null;
 
+  const restoreCapId = speakerId ? 'restore_enrolled' : 'restore_source';
+  const blocked = isRouteBlocked(capabilities, restoreCapId);
+  const blockedReason = getRouteBlockedReason(capabilities, restoreCapId);
+
+  const maxCutoffHz = original ? Math.floor(original.sample_rate / 2) - 1 : null;
+  const rateKHz = original ? Math.round(original.sample_rate / 1000) : null;
+  const inRange = (v: number): boolean =>
+    Number.isFinite(v) && v > 0 && (maxCutoffHz === null || v <= maxCutoffHz);
+
+  const typed = Number.parseFloat(cutoffText);
   const cutoffInvalid = cutoffText.trim() !== '' && cutoffHz === null;
+  const outOfRange = cutoffText.trim() !== '' && Number.isFinite(typed) && !inRange(typed);
   const sub =
     mode === 'restore'
-      ? cutoffHz !== null
-        ? `HawaRestore-KD above ${cutoffHz} Hz (manual cutoff)`
-        : 'HawaRestore-KD above the auto-detected cutoff'
-      : 'Clean only — no spectral content is invented';
+      ? blocked
+        ? blockedReason ?? t.rcBlockedSub
+        : outOfRange && maxCutoffHz !== null
+          ? `${Math.round(typed)} Hz ${t.rcOutOfRangeMid} ${rateKHz} kHz ${t.rcOutOfRangeSuffix} ${maxCutoffHz} Hz)`
+          : cutoffHz !== null
+            ? `${t.rcManualCutoffPrefix} ${cutoffHz} Hz ${t.rcManualCutoffSuffix}`
+            : t.rcAutoCutoffSub
+      : t.rcNaturalDesc;
 
   return (
     <div className="restorectl">
       <div className="pc-row">
-        <span className="caps">Mode</span>
+        <span className="caps">{t.rcModeLabel}</span>
         <Segmented<JobMode>
-          ariaLabel="Mode"
+          ariaLabel={t.rcModeLabel}
           value={mode}
           disabled={running}
-          disabledReason="The mode is part of the run — cancel it to change this."
+          disabledReason={t.rcModeDisabledReason}
           onChange={setMode}
-          // Static per option, not the live `sub` below: the difference
-          // between "clean only" and "invent spectral content above a cutoff"
-          // is the most consequential choice on this panel, and a listener
-          // arrowing onto Restore should hear what it does *before* choosing
-          // it. The visible sub-line stays the sighted equivalent.
           options={[
             {
               value: 'natural',
-              label: 'Natural',
-              description: 'Clean only — no spectral content is invented',
+              label: t.rcModeNatural,
+              description: t.rcNaturalDesc,
             },
             {
               value: 'restore',
-              label: 'Restore',
-              description:
-                'HawaRestore-KD rebuilds content above the cutoff, so the output contains audio the source never captured',
+              label: t.rcModeRestore,
+              description: t.rcRestoreDesc,
             },
           ]}
         />
       </div>
       {mode === 'restore' ? (
-        <div className="rc-fields">
-          <label className="rc-field">
-            <span className="caps">Speaker</span>
-            <select
-              value={speakerId ?? ''}
-              disabled={running}
-              onChange={(e) => setSpeakerId(e.target.value || null)}
-            >
-              {speakers.map((id) => (
-                <option key={id} value={id}>
-                  {id}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="rc-field">
-            <span className="caps">Cutoff</span>
+        <>
+          {blocked ? (
+            <div className="rc-blocked-warning" role="alert">
+              <span className="rc-badge blocked">{t.rcBlockedBadge}</span>
+              <span className="rc-blocked-text">
+                {blockedReason ?? t.rcBlockedFallback}
+              </span>
+            </div>
+          ) : null}
+          <div className="rc-fields">
+            <label className="rc-field">
+              <span className="caps">{t.rcSpeakerLabel}</span>
+              <select
+                value={speakerId ?? ''}
+                disabled={running}
+                onChange={(e) => setSpeakerId(e.target.value || null)}
+              >
+                {speakers.map((id) => (
+                  <option key={id} value={id}>
+                    {id}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="rc-field">
+              <span className="caps">{t.restRowCutoff}</span>
+              <input
+                type="number"
+                inputMode="decimal"
+                min={1}
+                step="any"
+                {...(maxCutoffHz !== null ? { max: maxCutoffHz } : {})}
+                placeholder={t.rcCutoffAutoPlaceholder}
+                value={cutoffText}
+                disabled={running}
+                aria-invalid={cutoffInvalid ? 'true' : undefined}
+                title={t.rcCutoffTitle}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setCutoffText(raw);
+                  const v = Number.parseFloat(raw);
+                  setCutoffHz(inRange(v) ? v : null);
+                }}
+              />
+              <span className="rc-unit">Hz</span>
+            </label>
+          </div>
+          <label className="rc-consent">
             <input
-              type="number"
-              inputMode="decimal"
-              min={1}
-              step={100}
-              placeholder="auto"
-              value={cutoffText}
+              type="checkbox"
+              checked={reconstructionConsent}
               disabled={running}
-              aria-invalid={cutoffInvalid ? 'true' : undefined}
-              title="Restoration boundary in Hz; leave empty to auto-detect"
-              onChange={(e) => {
-                const raw = e.target.value;
-                setCutoffText(raw);
-                const v = Number.parseFloat(raw);
-                setCutoffHz(Number.isFinite(v) && v > 0 ? v : null);
-              }}
+              onChange={(e) => setReconstructionConsent(e.target.checked)}
             />
-            <span className="rc-unit">Hz</span>
+            <span className="rc-consent-text">{t.rcConsentText}</span>
           </label>
-        </div>
+        </>
       ) : null}
       <span className="pc-sub">{sub}</span>
     </div>

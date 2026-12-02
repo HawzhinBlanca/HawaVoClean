@@ -1,0 +1,189 @@
+{
+  "captured_at_utc": "2026-11-24T11:28:11.240784+00:00",
+  "source": "existing local Hawa watchdog log; only public-uptime categories parsed",
+  "start_filter_utc": "2026-11-17T00:00:00Z",
+  "first_line": "2026-11-17T00:01:46Z",
+  "last_line": "2026-11-24T11:26:11Z",
+  "daily_line_counts": {
+    "2026-11-17": {
+      "all_public_reachable": 280,
+      "public_problem": 7
+    },
+    "2026-11-18": {
+      "all_public_reachable": 269,
+      "public_problem": 39,
+      "notification_failure": 13
+    },
+    "2026-11-19": {
+      "all_public_reachable": 281,
+      "public_problem": 9,
+      "notification_failure": 2
+    },
+    "2026-11-20": {
+      "all_public_reachable": 284
+    },
+    "2026-11-21": {
+      "all_public_reachable": 285
+    },
+    "2026-11-22": {
+      "all_public_reachable": 283,
+      "public_problem": 2
+    },
+    "2026-11-23": {
+      "all_public_reachable": 272,
+      "public_problem": 31,
+      "notification_failure": 8
+    },
+    "2026-11-24": {
+      "all_public_reachable": 134,
+      "public_problem": 5
+    }
+  },
+  "problem_categories": [
+    {
+      "date": "2026-11-17",
+      "target": "customer_api",
+      "http_codes": "530",
+      "count": 1
+    },
+    {
+      "date": "2026-11-17",
+      "target": "website",
+      "http_codes": "000",
+      "count": 1
+    },
+    {
+      "date": "2026-11-17",
+      "target": "customer_api",
+      "http_codes": "000",
+      "count": 2
+    },
+    {
+      "date": "2026-11-17",
+      "target": "desk",
+      "http_codes": "000",
+      "count": 2
+    },
+    {
+      "date": "2026-11-17",
+      "target": "website",
+      "http_codes": "500",
+      "count": 1
+    },
+    {
+      "date": "2026-11-18",
+      "target": "customer_api",
+      "http_codes": "502",
+      "count": 1
+    },
+    {
+      "date": "2026-11-18",
+      "target": "desk",
+      "http_codes": "502",
+      "count": 1
+    },
+    {
+      "date": "2026-11-18",
+      "target": "website",
+      "http_codes": "000",
+      "count": 13
+    },
+    {
+      "date": "2026-11-18",
+      "target": "customer_api",
+      "http_codes": "000",
+      "count": 12
+    },
+    {
+      "date": "2026-11-18",
+      "target": "desk",
+      "http_codes": "000",
+      "count": 12
+    },
+    {
+      "date": "2026-11-19",
+      "target": "website",
+      "http_codes": "000",
+      "count": 3
+    },
+    {
+      "date": "2026-11-19",
+      "target": "customer_api",
+      "http_codes": "000",
+      "count": 3
+    },
+    {
+      "date": "2026-11-19",
+      "target": "desk",
+      "http_codes": "000",
+      "count": 3
+    },
+    {
+      "date": "2026-11-22",
+      "target": "website",
+      "http_codes": "000",
+      "count": 1
+    },
+    {
+      "date": "2026-11-22",
+      "target": "customer_api",
+      "http_codes": "000",
+      "count": 1
+    },
+    {
+      "date": "2026-11-23",
+      "target": "website",
+      "http_codes": "000",
+      "count": 10
+    },
+    {
+      "date": "2026-11-23",
+      "target": "customer_api",
+      "http_codes": "000",
+      "count": 10
+    },
+    {
+      "date": "2026-11-23",
+      "target": "desk",
+      "http_codes": "000",
+      "count": 11
+    },
+    {
+      "date": "2026-11-24",
+      "target": "website",
+      "http_codes": "000",
+      "count": 1
+    },
+    {
+      "date": "2026-11-24",
+      "target": "customer_api",
+      "http_codes": "000",
+      "count": 1
+    },
+    {
+      "date": "2026-11-24",
+      "target": "desk",
+      "http_codes": "000",
+      "count": 1
+    },
+    {
+      "date": "2026-11-24",
+      "target": "customer_api",
+      "http_codes": "530",
+      "count": 1
+    },
+    {
+      "date": "2026-11-24",
+      "target": "desk",
+      "http_codes": "530",
+      "count": 1
+    }
+  ],
+  "gaps_over_15m": [],
+  "limitations": [
+    "Counts are log lines, not independent observation slots; a pass may emit several problem lines.",
+    "This monitor runs on the backend host; network errors do not prove a website-origin failure.",
+    "No SLA or customer-success percentage is inferred.",
+    "No watchdog/collector/notification was executed and no source log was modified."
+  ]
+}

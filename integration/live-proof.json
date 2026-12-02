@@ -1,0 +1,23 @@
+{
+  "date": "2026-11-24",
+  "website": "https://hawzhin.app/audio-cleaner",
+  "release": "c14115d85ccf",
+  "source_bytes": 1152044,
+  "output_bytes": 1728044,
+  "source_sha256": "bc1aeb4e44a7ae783e3dedded2b39a502e882903924a1cdb4e3ff6d6610c251a",
+  "output_sha256": "0df32bf21acea3351176db2829f2233f8e36b0f76946a21c564651ae204dd374",
+  "input_frames": 576000,
+  "output_frames": 576000,
+  "input_sample_rate": 48000,
+  "output_sample_rate": 48000,
+  "output_subtype": "PCM_24",
+  "all_samples_finite": true,
+  "changed_audio": true,
+  "browser_status": "completed",
+  "browser_download": "Done",
+  "cloud_ai": "disabled; local rules and native CPU processing",
+  "limitations": [
+    "Synthetic signal demonstrates integration, not perceptual speech quality.",
+    "Prototype supports bounded WAV cleanup, not arbitrary sound separation."
+  ]
+}

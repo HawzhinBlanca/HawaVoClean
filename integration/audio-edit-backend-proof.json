@@ -1,0 +1,22 @@
+{
+  "checked_at": "2026-11-24T19:43:28.654303+00:00",
+  "migration": "202611240003_audio_edit.sql",
+  "migration_sha256": "b1f2f2656832b7a51dd85dd3a8b7890f36145237a95764e5c5d925ecf8d7c04a",
+  "editor_exact_copy_verified": true,
+  "owner_approved_at_action_time": true,
+  "observed_result": "Query succeeded",
+  "preflight": {
+    "active_jobs": 0,
+    "database_bytes": 77393043,
+    "v3_installed": false
+  },
+  "cloud_ai": false,
+  "postflight": {
+    "active_jobs": 0,
+    "capability_private": true,
+    "cloud_ai": false,
+    "v3_installed": true
+  },
+  "anonymous_capabilities_status": 401,
+  "scoped_worker_publisher_verified": true
+}

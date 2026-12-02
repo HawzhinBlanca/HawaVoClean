@@ -1,0 +1,22 @@
+{
+  "date": "2026-11-25",
+  "source_commit": "b4009223b9b29da1f0349e8b15d0138c23a3b133",
+  "url": "https://hawzhin.app/audio-cleaner",
+  "case": "Full approved Flute09 original",
+  "mode": "automatic_natural",
+  "result_download_matches_local_candidate_bytes": true,
+  "result_identical_to_previous_natural_live_release": true,
+  "original_download_matches_uploaded_bytes": true,
+  "original_sha256": "73fdacaf824651107864dcdafeabee4770de065ab34a94eba66eed8ef1508c0f",
+  "result_sha256": "6f53d5d02c0e76377f0afd2a514f11e47e7f80ac56fefa59c57344c445605c90",
+  "frames": 4541440,
+  "sample_rate": 48000,
+  "channels": 1,
+  "subtype": "PCM_24",
+  "seconds": 94.61333333333333,
+  "cloud_ai": false,
+  "reconstruction_checked": false,
+  "observed_ui": "Your recording is ready; Speech noise reduction; Matched Original/Result player; natural speech selected; reconstruction unchecked.",
+  "screenshot_saved_privately": true,
+  "limitation": "Integration/timeline/identity proof,not independent word-fidelity or perceptual qualification."
+}

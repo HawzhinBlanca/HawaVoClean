@@ -1,4 +1,5 @@
-import { useCallback, useRef, useState, type DragEvent } from 'react';
+import { useCallback, useEffect, useReducer, useRef, useState, type DragEvent } from 'react';
+import type { TrackInfo } from '../api/types';
 import { getBridge } from '../bridge';
 import {
   ACCEPTED_EXTENSIONS,
@@ -6,15 +7,32 @@ import {
   cancelAnalysis,
   channelWarning,
   cancelUpload,
+  extractAndLoadTrack,
   ingestDataTransfer,
-  ingestFile,
+  ingestFiles,
   openFileDialog,
   rateWarning,
   sourceFailureLabel,
   useResolveClip,
 } from '../state/actions';
+import { useI18n, type TranslationCatalog } from '../state/i18n';
+import { INITIAL_TRACK_PICKER_STATE, trackPickerReducer } from '../state/machines';
 import { useStore, jobInFlight } from '../state/store';
+import '../styles/studio-rack.css';
 import { IconCancel, IconClip, IconDrop, IconFolder, IconWarn } from './Icons';
+
+function localizedOrigin(origin: string, t: TranslationCatalog): string {
+  switch (origin.toLowerCase()) {
+    case 'file':
+      return t.ssOriginFile;
+    case 'upload':
+      return t.ssOriginUpload;
+    case 'resolve':
+      return t.ssOriginResolve;
+    default:
+      return origin;
+  }
+}
 
 function fmtDuration(s: number): string {
   const m = Math.floor(s / 60);
@@ -36,11 +54,7 @@ function fmtBytes(n: number): string {
   return `${v < 10 ? v.toFixed(1) : Math.round(v)} ${units[i]}`;
 }
 
-const ACCEPT_ATTR = [
-  'audio/*',
-  'video/*',
-  ...ACCEPTED_EXTENSIONS.map((e) => `.${e}`),
-].join(',');
+const ACCEPT_ATTR = ACCEPTED_EXTENSIONS.map((extension) => `.${extension}`).join(',');
 
 /**
  * B2 · the transfer, while it is happening. An upload is the only thing in
@@ -48,17 +62,12 @@ const ACCEPT_ATTR = [
  * real readout — bytes, percent, a determinate bar — and a real way out.
  */
 function UploadProgress() {
+  const { t } = useI18n();
   const upload = useStore((s) => s.upload);
   if (!upload) return null;
   const pct = upload.total > 0 ? Math.min(1, upload.loaded / upload.total) : 0;
   return (
-    // D1 · this was `role="status" aria-live="polite"` around a percentage and
-    // a byte counter that update on every XHR progress event — a screen reader
-    // read the whole strip aloud several times a second for the length of a
-    // gigabyte upload. The determinate `progressbar` below already exposes the
-    // value on demand, which is the right way to publish a number that moves;
-    // the app's one polite region (App.tsx) announces the transitions.
-    <div className="uploading" role="group" aria-label={`Uploading ${upload.name}`}>
+    <div className="uploading" role="group" aria-label={`${t.ssUploadingPrefix} ${upload.name}`}>
       <div className="up-head">
         <span className="up-name" title={upload.name}>
           {upload.name}
@@ -68,8 +77,8 @@ function UploadProgress() {
           type="button"
           className="up-cancel"
           onClick={cancelUpload}
-          title="Cancel the upload (Esc)"
-          aria-label="Cancel upload"
+          title={t.ssCancelUploadTitle}
+          aria-label={t.ssCancelUploadAria}
         >
           <IconCancel size={11} />
         </button>
@@ -80,55 +89,39 @@ function UploadProgress() {
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={Math.round(pct * 100)}
-        aria-label={`Uploading ${upload.name}`}
+        aria-label={`${t.ssUploadingPrefix} ${upload.name}`}
       >
         <i style={{ transform: `scaleX(${pct})` }} />
       </div>
       <div className="up-foot">
-        <span className="mono">
+        <span className="mono" dir="ltr">
           {fmtBytes(upload.loaded)} / {fmtBytes(upload.total)}
         </span>
         <span className="up-phase">
-          {upload.phase === 'finishing' ? 'writing to the work dir' : 'uploading'}
+          {upload.phase === 'finishing' ? t.ssUploadFinishing : t.ssUploadRunning}
         </span>
       </div>
     </div>
   );
 }
 
-/**
- * C5 · the wait, and the way out of it.
- *
- * An analysis is a single request whose cost is entirely the engine's decode:
- * measured, the reply is the same size whatever the file is (27,243 B for a
- * ten-minute clip, 27,413 B for a fifty-millisecond one) and parses in 0.3 ms,
- * so the browser never has anything to do but wait. What it lacked was a door.
- * A three-hour file is half a minute of nothing, and until now the only way
- * out was to drop a different file over the top of it — so the strip now says
- * whose analysis is running and offers to abandon it.
- */
 function AnalyzeProgress({ name }: { name: string }) {
+  const { t } = useI18n();
   return (
-    // `role="group"`, not a second `role="status" aria-live="polite"`. App.tsx
-    // already announces "Analyzing <clip>" through the app's single polite
-    // region; a second one narrating the same transition is the double
-    // announcement D1 exists to prevent, and it is the same treatment
-    // `UploadProgress` above already had. The row stays fully readable
-    // whenever the user browses to it.
-    <div className="analyzing-row" role="group" aria-label={`Analyzing ${name}`}>
+    <div className="analyzing-row" role="group" aria-label={`${t.ssAnalyzingPrefix} ${name}`}>
       <span className="an-spin" aria-hidden="true" />
       <span className="an-copy">
         <span className="an-head">
-          Analyzing <b title={name}>{name}</b>
+          {t.ssAnalyzingPrefix} <b title={name}>{name}</b>
         </span>
-        <span className="an-detail">reading the whole file once — the engine is decoding it</span>
+        <span className="an-detail">{t.ssAnalyzeDetail}</span>
       </span>
       <button
         type="button"
         className="an-cancel"
         onClick={cancelAnalysis}
-        title="Stop reading this clip"
-        aria-label="Cancel analysis"
+        title={t.ssCancelAnalyzeTitle}
+        aria-label={t.ssCancelAnalyzeAria}
       >
         <IconCancel size={11} />
       </button>
@@ -136,13 +129,8 @@ function AnalyzeProgress({ name }: { name: string }) {
   );
 }
 
-/**
- * B2 · what happened when the drop could not be used. A refused drop names the
- * thing that was refused and the formats that would have worked; a multi-file
- * drop is not a refusal at all, it is a note about which file was taken, and it
- * is toned accordingly.
- */
 function DropRejectionNote() {
+  const { t } = useI18n();
   const rejection = useStore((s) => s.rejection);
   const setRejection = useStore((s) => s.setRejection);
   if (!rejection) return null;
@@ -154,14 +142,14 @@ function DropRejectionNote() {
       </span>
       <span className="dr-copy">
         <span className="dr-head">
-          {info ? 'Loaded' : 'Cannot open'} <b title={rejection.name}>{rejection.name}</b>
+          {info ? t.ssLoadedWord : t.ssCannotOpenWord} <b title={rejection.name}>{rejection.name}</b>
         </span>
         <span className="dr-detail">
           {rejection.detail}
           {rejection.kind === 'type' ? (
             <>
               {' '}
-              Accepted: <span className="dr-types">{ACCEPTED_SHORTLIST}</span>.
+              {t.ssAcceptedLabel} <span className="dr-types">{ACCEPTED_SHORTLIST}</span>.
             </>
           ) : null}
         </span>
@@ -170,7 +158,7 @@ function DropRejectionNote() {
         type="button"
         className="dr-dismiss"
         onClick={() => setRejection(null)}
-        aria-label="Dismiss"
+        aria-label={t.bqDismissBtn}
       >
         <IconCancel size={11} />
       </button>
@@ -179,6 +167,7 @@ function DropRejectionNote() {
 }
 
 export function SourceStrip() {
+  const { t, locale } = useI18n();
   const bridge = getBridge();
   const hasResolve = Boolean(bridge.resolve);
   const isWeb = bridge.host === 'web';
@@ -193,25 +182,92 @@ export function SourceStrip() {
   // run.
   const running = useStore((s) => jobInFlight(s.job));
   const engineOffline = useStore((s) => s.engineStatus === 'offline');
+  const client = useStore((s) => s.client);
   // C5 · subscribing to `error` is what makes the clip-row failure chip
   // reactive: the classification behind `sourceFailureLabel()` is set on the
   // same beat as this string, so a change here is a change there.
   const error = useStore((s) => s.error);
   const [over, setOver] = useState(false);
+  const [trackPicker, dispatchTrackPicker] = useReducer(
+    trackPickerReducer,
+    INITIAL_TRACK_PICKER_STATE,
+  );
+  const trackInspectSeq = useRef(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const uploading = Boolean(upload);
   const disabled = !engineReady || running || uploading;
-  // B6 · every refusal in this strip names its own reason. `aria-disabled`
-  // rather than `disabled` on the buttons, because a disabled control takes no
-  // pointer events and would swallow the tooltip that carries the reason.
+  const sourcePath = source?.path ?? null;
+
+  const tracksOpen = trackPicker.phase !== 'closed';
+  const tracksLoading = trackPicker.phase === 'loading';
+  const tracksError = trackPicker.phase === 'error' ? trackPicker.message : null;
+  const tracks =
+    trackPicker.phase === 'ready' || trackPicker.phase === 'extracting'
+      ? trackPicker.tracks
+      : null;
+  const extractingTrack = trackPicker.phase === 'extracting' ? trackPicker.trackIndex : null;
+
+  useEffect(() => {
+    trackInspectSeq.current += 1;
+    dispatchTrackPicker({ type: 'RESET_SOURCE' });
+  }, [sourcePath]);
+
+  const handleToggleTracks = useCallback(async () => {
+    if (!source || !original || original.channels <= 2) return;
+    if (trackPicker.phase !== 'closed') {
+      trackInspectSeq.current += 1;
+      dispatchTrackPicker({ type: 'CLOSE' });
+      return;
+    }
+    if (trackPicker.cachedTracks !== null) {
+      dispatchTrackPicker({ type: 'OPEN_CACHED' });
+      return;
+    }
+    if (!client || !engineReady || typeof client.inspectTracks !== 'function') {
+      dispatchTrackPicker({
+        type: 'LOAD_FAILED',
+        message: t.ssTrackOfflineErr,
+      });
+      return;
+    }
+    const seq = ++trackInspectSeq.current;
+    dispatchTrackPicker({ type: 'START_LOAD' });
+    try {
+      const res = await client.inspectTracks(source.path);
+      if (trackInspectSeq.current === seq) {
+        dispatchTrackPicker({ type: 'LOAD_SUCCESS', tracks: res.tracks });
+      }
+    } catch (e) {
+      if (trackInspectSeq.current === seq) {
+        dispatchTrackPicker({
+          type: 'LOAD_FAILED',
+          message: e instanceof Error ? e.message : t.ssTrackInspectErr,
+        });
+      }
+    }
+  }, [source, original, trackPicker, client, engineReady, t.ssTrackOfflineErr, t.ssTrackInspectErr]);
+
+  const handleExtractTrack = useCallback(
+    async (track: TrackInfo) => {
+      if (!source || disabled || trackPicker.phase !== 'ready') return;
+      dispatchTrackPicker({ type: 'START_EXTRACT', trackIndex: track.index });
+      try {
+        const extracted = await extractAndLoadTrack(source.path, track.index, track.name);
+        dispatchTrackPicker({ type: extracted ? 'EXTRACT_SUCCESS' : 'EXTRACT_ABORTED' });
+      } catch {
+        dispatchTrackPicker({ type: 'EXTRACT_ABORTED' });
+      }
+    },
+    [source, disabled, trackPicker.phase],
+  );
   const why = engineOffline
-    ? 'The engine is offline — loading a clip needs it. This comes back on its own when it reconnects.'
+    ? t.ssWhyOffline
     : !engineReady
-      ? 'Connecting to the engine…'
+      ? t.ssWhyConnecting
       : running
-        ? 'A run is in flight — finish or cancel it before loading another clip.'
+        ? t.ssWhyRunning
         : uploading
-          ? 'An upload is in flight — cancel it before loading another clip.'
+          ? t.ssWhyUploading
           : null;
 
   const onDrop = useCallback(
@@ -219,8 +275,6 @@ export function SourceStrip() {
       e.preventDefault();
       setOver(false);
       if (disabled) return;
-      // The whole DataTransfer, not just files[0]: folders and multi-file
-      // drops are answered, not silently mishandled.
       void ingestDataTransfer(e.dataTransfer);
     },
     [disabled],
@@ -232,9 +286,6 @@ export function SourceStrip() {
     setOver(true);
   }, []);
 
-  // `dragleave` also fires when the pointer crosses from the strip into one of
-  // its own children, which would flicker the highlight off and on. Only a
-  // leave whose destination is outside the strip is a real leave.
   const onDragLeave = useCallback((e: DragEvent) => {
     const to = e.relatedTarget as Node | null;
     if (to && e.currentTarget.contains(to)) return;
@@ -242,10 +293,6 @@ export function SourceStrip() {
   }, []);
 
   const rateNote = original ? rateWarning(original.sample_rate) : null;
-  // C5 · the same pre-flight the rate cell has had, for the other property of
-  // a clip this pipeline refuses. An 8-channel file used to sit here on a
-  // plain cell with PROCESS armed, and the only news it ever got was the
-  // failure ten seconds later.
   const chanNote = original ? channelWarning(original.channels) : null;
 
   const onOpen = useCallback(() => {
@@ -253,12 +300,15 @@ export function SourceStrip() {
     else void openFileDialog();
   }, [isWeb]);
 
+  const tracksChannelTag =
+    locale === 'en'
+      ? `${original?.channels ?? 0}${t.channelsSuffix}`
+      : `${original?.channels ?? 0} ${t.channelsSuffix}`;
+
   return (
     <section
       className="panel source"
-      // D1 · an unnamed <section> is not a landmark, which left the drop well,
-      // the file input and the clip readout outside every region on the page.
-      aria-label="Source clip"
+      aria-label={t.ssSectionAria}
       data-uploading={uploading ? 'true' : 'false'}
       onDragOver={onDragOver}
       onDragLeave={onDragLeave}
@@ -269,29 +319,42 @@ export function SourceStrip() {
           className="btn"
           type="button"
           aria-disabled={disabled || undefined}
-          title={why ?? 'Load the clip currently selected in Resolve'}
+          title={why ?? t.ssResolveTitle}
           onClick={() => {
             if (!disabled) void useResolveClip();
           }}
         >
           <IconClip />
-          <span>Use clip selected in Resolve</span>
+          <span>{t.ssResolveBtn}</span>
         </button>
       ) : (
         <span />
       )}
-      <button
-        className="btn"
-        type="button"
-        aria-disabled={disabled || undefined}
-        title={why ?? 'Choose an audio or video file to clean'}
-        onClick={() => {
-          if (!disabled) onOpen();
-        }}
-      >
-        <IconFolder />
-        <span>Open file…</span>
-      </button>
+      <div className="source-open-btns">
+        <button
+          className="btn"
+          type="button"
+          aria-disabled={disabled || undefined}
+          title={why ?? t.ssOpenFileTitle}
+          onClick={() => {
+            if (!disabled) onOpen();
+          }}
+        >
+          <IconFolder />
+          <span>{t.ssOpenFileBtn}</span>
+        </button>
+        <button
+          className="btn btn-batch-pick"
+          type="button"
+          aria-disabled={disabled || undefined}
+          title={why ?? t.ssBatchPickTitle}
+          onClick={() => {
+            if (!disabled) onOpen();
+          }}
+        >
+          <span>{t.batchBtn}</span>
+        </button>
+      </div>
       {uploading ? (
         <UploadProgress />
       ) : analyzing && source ? (
@@ -304,24 +367,24 @@ export function SourceStrip() {
           <span className="copy">
             <span className="hint">
               {over
-                ? 'Release to load'
+                ? t.ssDropRelease
                 : disabled
                   ? running
-                    ? 'Busy — finish or cancel the job first'
+                    ? t.ssDropBusy
                     : uploading
-                      ? 'An upload is already in flight'
+                      ? t.ssDropUploading
                       : engineOffline
-                        ? 'Engine offline — reconnecting'
-                        : 'Waiting for the engine'
-                  : 'Drop an audio or video file here'}
+                        ? t.ssDropOffline
+                        : t.ssDropWaiting
+                  : t.ssDropPrompt}
             </span>
             <span className="types">
               {over
-                ? 'Analysis starts immediately'
+                ? t.ssDropStartsNow
                 : engineOffline
-                  ? 'Nothing already loaded is lost — this well opens again the moment the engine answers'
+                  ? t.ssDropOfflineSub
                   : isWeb
-                    ? `or click to browse · ${ACCEPTED_SHORTLIST}`
+                    ? `${t.ssDropBrowse} · ${ACCEPTED_SHORTLIST}`
                     : ACCEPTED_SHORTLIST}
             </span>
           </span>
@@ -329,15 +392,14 @@ export function SourceStrip() {
             <input
               ref={inputRef}
               type="file"
+              multiple
               accept={ACCEPT_ATTR}
               disabled={disabled}
-              // D1 · a `title` is not a label: the control had no accessible
-              // name at all in the tree.
-              aria-label="Choose an audio or video file to clean"
-              title="Choose a file"
+              aria-label={t.ssFileInputAria}
+              title={t.ssFileInputTitle}
               onChange={(e) => {
-                const f = e.currentTarget.files?.item(0);
-                if (f) void ingestFile(f);
+                const picked = e.currentTarget.files ? Array.from(e.currentTarget.files) : [];
+                if (picked.length > 0) void ingestFiles(picked);
                 e.currentTarget.value = '';
               }}
             />
@@ -347,57 +409,74 @@ export function SourceStrip() {
       <div className="clipinfo">
         {source ? (
           <>
-            <span className="origin">{source.origin}</span>
-            <span className="name" title={source.path}>
+            <span className="origin">{localizedOrigin(source.origin, t)}</span>
+            <span className="name" title={source.path} dir="ltr">
               {source.name}
             </span>
             {original ? (
               <>
                 <span className="kv">
-                  <span className="k">Duration</span>
-                  <span className="v">{fmtDuration(original.duration_s)}</span>
+                  <span className="k">{t.uiRowDuration}</span>
+                  <span className="v" dir="ltr">{fmtDuration(original.duration_s)}</span>
                 </span>
-                {/* C5 · a rate the pipeline will refuse is flagged here, at the
-                    moment the analysis lands, rather than a second after the
-                    user has already pressed PROCESS. */}
                 <span className={`kv${rateNote ? ' warn' : ''}`} title={rateNote ?? undefined}>
-                  <span className="k">Rate</span>
-                  <span className="v">
+                  <span className="k">{t.ssRateLabel}</span>
+                  <span className="v" dir="ltr">
                     {(original.sample_rate / 1000).toFixed(1)} kHz
                     {rateNote ? <IconWarn size={10} /> : null}
                   </span>
                 </span>
                 <span className={`kv${chanNote ? ' warn' : ''}`} title={chanNote ?? undefined}>
-                  <span className="k">Channels</span>
+                  <span className="k">{t.ssChannelsLabel}</span>
                   <span className="v">
                     {original.channels === 1
-                      ? 'Mono'
+                      ? t.ssMonoCap
                       : original.channels === 2
-                        ? 'Stereo'
-                        : `${original.channels} ch`}
+                        ? t.ssStereoCap
+                        : `${original.channels} ${t.channelsSuffix}`}
                     {chanNote ? <IconWarn size={10} /> : null}
                   </span>
                 </span>
+                {original.channels > 2 ? (
+                  <button
+                    type="button"
+                    className="btn small poly-tracks-btn"
+                    aria-expanded={tracksOpen}
+                    aria-controls="poly-track-picker"
+                    disabled={disabled || tracksLoading || extractingTrack !== null}
+                    title={t.ssPolyTracksBtnTitle}
+                    onClick={() => void handleToggleTracks()}
+                  >
+                    {tracksLoading ? t.ssInspecting : `${t.ssTracksLabel} (${tracksChannelTag})`}
+                  </button>
+                ) : null}
+                {source.name.toLowerCase().endsWith('.mp4') ? (
+                  <span
+                    className="kv mp4-tag"
+                    title={
+                      original.has_video === false
+                        ? t.ssMp4AudioOnlyTitle
+                        : t.ssMp4IsolatedTitle
+                    }
+                  >
+                    <span className="k">{t.ssContainerLabel}</span>
+                    <span className="v">
+                      {original.has_video === false ? t.ssMp4AudioOnlyVal : t.ssMp4IsolatedVal}
+                    </span>
+                  </span>
+                ) : null}
               </>
             ) : analyzing ? (
               <span className="kv">
-                <span className="k">Status</span>
-                <span className="v">analyzing…</span>
+                <span className="k">{t.ssStatusLabel}</span>
+                <span className="v">{t.ssAnalyzingLower}</span>
               </span>
             ) : (
-              /* C5 · a clip whose analysis failed used to leave this row
-                 showing a name and nothing else, so the strip looked as if it
-                 had simply not got round to it yet. The error bar carries the
-                 sentence; this says, in the one place that is about the clip,
-                 that the clip is the thing that is wrong. */
               <span
                 className="kv bad"
-                title={
-                  error ??
-                  'This clip has not been analyzed, so there is nothing to process yet.'
-                }
+                title={error ?? t.ssNotAnalyzedTitle}
               >
-                <span className="k">Status</span>
+                <span className="k">{t.ssStatusLabel}</span>
                 <span className="v">
                   <IconWarn size={10} /> {sourceFailureLabel()}
                 </span>
@@ -405,9 +484,79 @@ export function SourceStrip() {
             )}
           </>
         ) : (
-          <span className="empty">No clip loaded</span>
+          <span className="empty">{t.ssNoClipLoaded}</span>
         )}
       </div>
+      {tracksOpen && source && original && original.channels > 2 ? (
+        <div
+          id="poly-track-picker"
+          className="poly-track-picker"
+          role="region"
+          aria-label={t.ssPolyPickerAria}
+        >
+          <div className="ptp-head">
+            <span className="ptp-title">
+              {t.ssPolyPickerTitle} · <span className="mono">{tracksChannelTag}</span>
+            </span>
+            <button
+              type="button"
+              className="ptp-close"
+              aria-label={t.ssCloseTrackSelector}
+              onClick={() => {
+                trackInspectSeq.current += 1;
+                dispatchTrackPicker({ type: 'CLOSE' });
+              }}
+            >
+              <IconCancel size={11} />
+            </button>
+          </div>
+          {tracksLoading ? (
+            <p className="ptp-hint" role="status">
+              {t.ssInspectingTracks}
+            </p>
+          ) : tracksError ? (
+            <p className="ptp-error" role="alert">
+              {tracksError}
+            </p>
+          ) : tracks && tracks.length > 0 ? (
+            <ul className="ptp-list">
+              {tracks.map((track) => {
+                const rmsText = Number.isFinite(track.rms_dbfs)
+                  ? `${track.rms_dbfs.toFixed(1)} dB`
+                  : '—';
+                const speechPct = Math.round(
+                  Math.max(0, Math.min(1, track.speech_activity_ratio)) * 100,
+                );
+                const busyThis = extractingTrack === track.index;
+                return (
+                  <li className="ptp-row" key={track.index}>
+                    <span className="ptp-idx mono">#{track.index + 1}</span>
+                    <span className="ptp-name" title={track.name}>
+                      {track.name}
+                      {track.likely_dialogue ? (
+                        <span className="ptp-badge">{t.ssTrackDialogue}</span>
+                      ) : null}
+                    </span>
+                    <span className="ptp-meta mono" dir="ltr">{rmsText} RMS</span>
+                    <span className="ptp-meta mono">{speechPct}% {t.ssTrackSpeechWord}</span>
+                    <button
+                      type="button"
+                      className="btn small ptp-load-btn"
+                      disabled={disabled || extractingTrack !== null}
+                      aria-label={`${t.ssExtractTrackAriaPrefix} ${track.index + 1}: ${track.name}`}
+                      onClick={() => void handleExtractTrack(track)}
+                    >
+                      {busyThis ? t.ssLoading : t.ssLoadTrack}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          ) : (
+            <p className="ptp-hint">{t.ssNoTracksReported}</p>
+          )}
+        </div>
+      ) : null}
       <DropRejectionNote />
     </section>
   );

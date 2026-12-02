@@ -24,6 +24,8 @@ from typing import Any
 import numpy as np
 import scipy.signal
 
+from hawavoclean.runtime import evict_memmap_pages
+
 CHUNK = 1 << 20  # 1,048,576 samples per chunk (~22 s at 48 kHz)
 EDGE = 4096  # overlap on each side; comfortably beyond resample_poly's FIR half-length
 MIN_CHUNK = 1 << 16  # never split so fine that the EDGE overlap dominates the work
@@ -51,26 +53,57 @@ def _plan(channels: int, samples: int, factor: int) -> tuple[int, int]:
 def _core_envelope(
     waveform: np.ndarray[Any, np.dtype[np.float32]],
     factor: int,
-    samples: int,
     start: int,
     end: int,
     out: np.ndarray[Any, np.dtype[np.float32]],
 ) -> None:
     """Fill ``out[start:end]`` from one overlapped chunk. Touches no other index."""
+    out[start:end] = oversampled_peak_envelope_window(waveform, factor, start, end)
+
+
+def _oversampled_window(
+    waveform: np.ndarray[Any, np.dtype[np.float32]],
+    factor: int,
+    start: int,
+    end: int,
+) -> np.ndarray[Any, np.dtype[np.float32]]:
+    samples = waveform.shape[1]
+    if not 0 <= start <= end <= samples:
+        raise ValueError(f"Invalid true-peak window [{start}, {end}) for {samples} samples")
+    if start == end:
+        return np.empty((waveform.shape[0], 0), dtype=np.float32)
     lo = max(0, start - EDGE)
     hi = min(samples, end + EDGE)
     piece = waveform[:, lo:hi].astype(np.float32, copy=False)
     over = scipy.signal.resample_poly(piece, up=factor, down=1, axis=-1)
-    np.abs(over, out=over)  # resample_poly hands us a fresh array; fold in place
-    env = np.max(over, axis=0)  # (len(piece)*factor,)
-    # Fold to one value per original sample, then keep only the core.
     core_lo = (start - lo) * factor
-    core_hi = core_lo + (end - start) * factor
-    core = env[core_lo:core_hi]
-    pad = (-len(core)) % factor
-    if pad:
-        core = np.pad(core, (0, pad), mode="edge")
-    out[start:end] = core.reshape(-1, factor).max(axis=1)[: end - start]
+    return np.asarray(over[:, core_lo : core_lo + (end - start) * factor], dtype=np.float32)
+
+
+def oversampled_peak_envelope_window(
+    waveform: np.ndarray[Any, np.dtype[np.float32]],
+    factor: int,
+    start: int,
+    end: int,
+) -> np.ndarray[Any, np.dtype[np.float32]]:
+    """Return the whole-file envelope for exactly ``[start, end)``, with real context."""
+    core = _oversampled_window(waveform, factor, start, end)
+    if start == end:
+        return np.empty(0, dtype=np.float32)
+    np.abs(core, out=core)
+    return np.asarray(np.max(core, axis=0).reshape(-1, factor).max(axis=1), dtype=np.float32)
+
+
+def oversampled_peak_linear_window(
+    waveform: np.ndarray[Any, np.dtype[np.float32]],
+    factor: int,
+    start: int,
+    end: int,
+) -> float:
+    """Reduce the same oversampled window directly when only its maximum is needed."""
+    core = _oversampled_window(waveform, factor, start, end)
+    np.abs(core, out=core)
+    return float(np.max(core, initial=0.0))
 
 
 def oversampled_peak_envelope(
@@ -91,11 +124,11 @@ def oversampled_peak_envelope(
     bounds = [(s, min(samples, s + chunk)) for s in range(0, samples, chunk)]
     if workers <= 1 or len(bounds) <= 1:
         for start, end in bounds:
-            _core_envelope(waveform, factor, samples, start, end, out)
+            _core_envelope(waveform, factor, start, end, out)
         return out
 
     def run(span: tuple[int, int]) -> None:
-        _core_envelope(waveform, factor, samples, span[0], span[1], out)
+        _core_envelope(waveform, factor, span[0], span[1], out)
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         # list() drains the iterator, so a worker exception is re-raised here
@@ -105,7 +138,23 @@ def oversampled_peak_envelope(
 
 
 def true_peak_linear(waveform: np.ndarray[Any, np.dtype[np.float32]], factor: int = 4) -> float:
-    """Scalar oversampled true peak (linear), memory-bounded."""
-    if waveform.size == 0:
+    """Scalar oversampled true peak with no file-length envelope allocation."""
+    channels, samples = waveform.shape
+    if samples == 0:
         return 0.0
-    return float(np.max(oversampled_peak_envelope(waveform, factor)))
+    chunk, workers = _plan(channels, samples, factor)
+    bounds = [(s, min(samples, s + chunk)) for s in range(0, samples, chunk)]
+    if workers <= 1 or len(bounds) <= 1:
+        peak = 0.0
+        for start, end in bounds:
+            peak = max(peak, oversampled_peak_linear_window(waveform, factor, start, end))
+            evict_memmap_pages(waveform, start, end)
+        return peak
+
+    def run(span: tuple[int, int]) -> float:
+        val = oversampled_peak_linear_window(waveform, factor, span[0], span[1])
+        evict_memmap_pages(waveform, span[0], span[1])
+        return val
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return max(pool.map(run, bounds), default=0.0)

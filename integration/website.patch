@@ -1,0 +1,882 @@
+diff --git a/audio-prototype-test.config.mjs b/audio-prototype-test.config.mjs
+new file mode 100644
+index 00000000..3c61e1e2
+--- /dev/null
++++ b/audio-prototype-test.config.mjs
+@@ -0,0 +1,2 @@
++import { defineConfig } from 'vitest/config';
++export default defineConfig({cacheDir: '.audio-test-cache', resolve: { alias: { '@': new URL('./src', import.meta.url).pathname } }, test: { environment:'jsdom', globals:true, setupFiles:['./src/test/setup.ts'] } });
+diff --git a/design-qa.md b/design-qa.md
+new file mode 100644
+index 00000000..c856ea21
+--- /dev/null
++++ b/design-qa.md
+@@ -0,0 +1,37 @@
++# HawaVoClean Quiet Workspace — design QA
++
++Date: 24 November 2026. Selected visual: option 1, explicitly chosen by the owner.
++
++Source visual truth path: `/Users/hawzhin/.codex/generated_images/01a1f029-efeb-7001-aa05-d738afd5a597/exec-a187a414-0a02-44ee-8939-369fb96dc19e.png`.
++
++Implementation: `src/pages/AudioCleaner.tsx` inside the existing workspace. Rendered browser evidence: `http://localhost:18184/__audio-qa`, captured with the in-app browser in this development session. The QA-only harness uses synthetic audio and simulated job responses; it is not shipped. Tool-attached screenshots are the implementation capture artifacts; the browser did not return host screenshot paths. No invented screenshot file is cited here.
++
++Viewport/state: desktop 1440 × 1024 CSS pixels, DPR 1, ready-to-clean Interview.wav, 84 seconds, the same request text as the visual target. Source raster 1487 × 1058; compare at 1440-wide display scale, approximately 0.968. The generated waveform and size/time examples are replaced by the actual synthetic waveform, 7.7 MiB size and real playhead. Mobile captured at 390 × 844 (full content 390 × 1197); 320 × 800 overflow check also passed. A mobile sidebar-opening check verified the existing sheet navigation remains reachable.
++
++## Comparison history
++
++1. Initial full-view source and implementation were emitted together in one browser comparison call. P2: the content typography and vertical rhythm were smaller/denser than the chosen image. Increased desktop title to 44px, subtitle to 22px, privacy line to 16px, file title to 18px, instruction label to 22px, input to 18px; increased section spacing and button size. Retained smaller responsive text on phones.
++2. Revised source and rendered implementation were emitted together again at 1440 × 1024. A focused 1100 × 350 capture of the instruction, action and footer confirmed readable type, input edges, focus ring and action spacing. Full-view screenshots are less sharp than regional captures in this browser, so the regional capture was used for typography review. No remaining actionable P0/P1/P2 visual finding.
++3. Mobile full-page capture confirmed stacked actions, a legible recording row, player controls and result section without horizontal overflow. At 390px and 320px, document scrollWidth equalled innerWidth. No hidden primary action or navigation overflow.
++
++## Required fidelity surfaces
++
++- Typography: use the site's existing Bricolage Grotesque/system stack, rather than adding a new font download. Source hierarchy is retained; display title and functional labels have been enlarged after comparison. Regional capture confirms wrapping and readability. Existing workspace header/sidebar typography intentionally stays consistent with other tools.
++- Spacing/layout: flat white main work area; single recording/listening section above the request; one cleaning action; dividers and deliberate whitespace. Existing 256px workspace navigation and account/tool controls are preserved. These are intentional site integration differences from the illustration's 243px sidebar and avatar-only header.
++- Color/tokens: existing navy text, teal primary and muted gray tokens; white working canvas. No gradients, floating cards or ornamental dashboard metrics. Existing site's active-nav fill is retained.
++- Assets/data: existing icon library matches the target's simple outline controls. No new raster illustrations or custom brand marks are required. Waveform is a visualization calculated from decoded samples, including both stereo channels, not a placeholder picture.
++- Copy: preserves title, plain-language instruction and original-preservation message. Adds honest format/capacity/unsupported-separation guidance, useful job states, comparison labels and expiry guidance. No implied cloud chat, new audio engine or best-quality claim.
++
++## Interaction evidence
++
++Browser: recording chooser, actual waveform decode, play/pause, native keyboard seeking, mute/volume, text entry, queued/completed states, automatic paired preview loading and original/cleaned switching were exercised. Switching during playback kept position and continued playback. Mobile sidebar opened. A browser download-event helper stalled, so that helper is not counted as successful download evidence; real published download verification is recorded separately in the integration release report.
++
++Automated: 13 focused tests cover owned reserve/upload/submit, malformed/long recordings, busy capacity, upload cancellation, active-job cancellation, reconnect warning recovery, authenticated original/output loading, account-lifetime isolation, automatic result loading, playback/version/seek/volume and stereo peaks. Type checking, scoped lint and production build pass. This is not a whole-site accessibility certification or a listening-quality benchmark.
++
++Console: preview startup issues were traced to the QA harness (missing Vite refresh preamble and an incomplete quota mock), corrected there, and are not product changes. Review found no audio-feature console error after those harness fixes. The live private worker was separately observed running with cloud/offline protections retained.
++
++## Follow-up polish
++
++P3: a wider product-wide redesign could simplify the shared header and sidebar to match the illustration even more closely. This change intentionally preserves navigation and other tools.
++
++final result: passed
+diff --git a/src/App.tsx b/src/App.tsx
+index 92a13d10..273a05fb 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -36,6 +36,7 @@ const AdminAccess = lazy(() => import("./pages/AdminAccess"));
+ const VoiceStudio = lazy(() => import("./pages/VoiceStudio"));
+ const Workspace = lazy(() => import("./pages/Workspace"));
+ const Teleprompter = lazy(() => import("./pages/Teleprompter"));
++const AudioCleaner = lazy(() => import("./pages/AudioCleaner"));
+ const Designer = lazy(() => import("./pages/Designer"));
+ 
+ const LoadingFallback = () => (
+@@ -82,6 +83,7 @@ const App = () => (
+                     <Route path="/" element={<ProtectedRoute><RequireAccess><AppLayout><RouteErrorBoundary routeName="workspace"><Workspace /></RouteErrorBoundary></AppLayout></RequireAccess></ProtectedRoute>} />
+                     <Route path="/dengnoos" element={<ProtectedRoute><RequireAccess><AppLayout><RouteErrorBoundary routeName="home"><Index /></RouteErrorBoundary></AppLayout></RequireAccess></ProtectedRoute>} />
+                     <Route path="/teleprompter" element={<ProtectedRoute><RequireAccess><AppLayout><RouteErrorBoundary routeName="teleprompter"><Teleprompter /></RouteErrorBoundary></AppLayout></RequireAccess></ProtectedRoute>} />
++                    <Route path="/audio-cleaner" element={<ProtectedRoute><RequireAccess><AppLayout><RouteErrorBoundary routeName="audio-cleaner"><AudioCleaner /></RouteErrorBoundary></AppLayout></RequireAccess></ProtectedRoute>} />
+                     <Route path="/designer" element={<ProtectedRoute><RequireAccess><AppLayout><RouteErrorBoundary routeName="designer"><Designer /></RouteErrorBoundary></AppLayout></RequireAccess></ProtectedRoute>} />
+                     <Route path="/history" element={<ProtectedRoute><RequireAccess><AppLayout><RouteErrorBoundary routeName="history"><History /></RouteErrorBoundary></AppLayout></RequireAccess></ProtectedRoute>} />
+                     <Route path="/transcript/:id" element={<ProtectedRoute><RequireAccess><AppLayout><RouteErrorBoundary routeName="transcript-detail"><TranscriptDetail /></RouteErrorBoundary></AppLayout></RequireAccess></ProtectedRoute>} />
+diff --git a/src/components/layout/BreadcrumbNav.tsx b/src/components/layout/BreadcrumbNav.tsx
+index d61da891..67b7ddea 100644
+--- a/src/components/layout/BreadcrumbNav.tsx
++++ b/src/components/layout/BreadcrumbNav.tsx
+@@ -23,6 +23,7 @@ const routeLabels: Record<string, string> = {
+   'dengnoos': 'Dengnoos',
+   'teleprompter': 'Teleprompter',
+   'designer': 'Hawa Designer',
++  'audio-cleaner': 'HawaVoClean',
+ };
+ 
+ export function BreadcrumbNav() {
+diff --git a/src/features/audio-cleaner/RecordingPlayer.tsx b/src/features/audio-cleaner/RecordingPlayer.tsx
+new file mode 100644
+index 00000000..4605783e
+--- /dev/null
++++ b/src/features/audio-cleaner/RecordingPlayer.tsx
+@@ -0,0 +1,123 @@
++import { useEffect, useRef, useState } from 'react';
++import { Pause, Play, Volume2, VolumeX } from '@/lib/icons';
++import { getDevicePixelRatio } from '@/lib/browserContext';
++import { audioPeaks, formatTime } from './audio';
++
++type Props = { original: string; cleaned?: string; duration?: number };
++export function RecordingPlayer({ original, cleaned, duration: initialDuration = 0 }: Props) {
++  const audio = useRef<HTMLAudioElement>(null);
++  const canvas = useRef<HTMLCanvasElement>(null);
++  const [version, setVersion] = useState<'original' | 'cleaned'>(cleaned ? 'cleaned' : 'original');
++  const [playing, setPlaying] = useState(false);
++  const [time, setTime] = useState(0);
++  const [duration, setDuration] = useState(initialDuration);
++  const [volume, setVolume] = useState(1);
++  const [muted, setMuted] = useState(false);
++  const [peaks, setPeaks] = useState<Float32Array | null>(null);
++  const [playError, setPlayError] = useState('');
++  const [waveError, setWaveError] = useState(false);
++  const switchPosition = useRef(0);
++  const resume = useRef(false);
++  const source = version === 'cleaned' && cleaned ? cleaned : original;
++
++  useEffect(() => {
++    let stopped = false;
++    const abort = new AbortController();
++    const context = new AudioContext();
++    setPeaks(null); setWaveError(false); setPlayError('');
++    void fetch(source, { signal: abort.signal }).then(response => {
++      if (!response.ok) throw new Error('Preview unavailable');
++      return response.arrayBuffer();
++    }).then(bytes => context.decodeAudioData(bytes)).then(buffer => {
++      if (!stopped) { setPeaks(audioPeaks(buffer)); setDuration(buffer.duration); }
++    }).catch(() => { if (!stopped) setWaveError(true); }).finally(() => { void context.close().catch(() => undefined); });
++    return () => { stopped = true; abort.abort(); void context.close().catch(() => undefined); };
++  }, [source]);
++
++  useEffect(() => {
++    const element = canvas.current;
++    if (!element) return;
++    const draw = () => {
++      const bounds = element.getBoundingClientRect();
++      const ratio = getDevicePixelRatio() || 1;
++      element.width = Math.round(bounds.width * ratio); element.height = Math.round(bounds.height * ratio);
++      const ctx = element.getContext('2d');
++      if (!ctx) return;
++      ctx.scale(ratio, ratio);
++      const width = bounds.width, height = bounds.height, middle = height / 2;
++      ctx.clearRect(0, 0, width, height);
++      if (!peaks) return;
++      const maximum = Math.max(0.05, ...peaks);
++      ctx.strokeStyle = '#11786e'; ctx.lineWidth = Math.max(1, width / peaks.length * 0.65);
++      ctx.beginPath();
++      peaks.forEach((peak, index) => {
++        const x = (index + 0.5) * width / peaks.length;
++        const y = Math.max(0.6, peak / maximum * height * 0.39);
++        ctx.moveTo(x, middle - y); ctx.lineTo(x, middle + y);
++      });
++      ctx.stroke();
++      const x = Math.max(1, Math.min(width - 1, width * time / (duration || 1)));
++      ctx.strokeStyle = '#0e675f'; ctx.lineWidth = 1.5;
++      ctx.beginPath(); ctx.moveTo(x, 6); ctx.lineTo(x, height - 4); ctx.stroke();
++      ctx.beginPath(); ctx.arc(x, 6, 3.5, 0, 2 * Math.PI); ctx.fillStyle = '#0e675f'; ctx.fill();
++    };
++    draw(); const observer = new ResizeObserver(draw); observer.observe(element);
++    return () => observer.disconnect();
++  }, [peaks, time, duration]);
++
++  useEffect(() => {
++    if (audio.current) { audio.current.volume = volume; audio.current.muted = muted; }
++  }, [volume, muted]);
++
++  async function togglePlay() {
++    const element = audio.current;
++    if (!element) return;
++    setPlayError('');
++    if (!element.paused) element.pause();
++    else {
++      if (element.ended) element.currentTime = 0;
++      try { await element.play(); } catch { setPlayError('Playback could not start. Press play to retry.'); }
++    }
++  }
++  function selectVersion(next: 'original' | 'cleaned') {
++    if (next === version) return;
++    switchPosition.current = audio.current?.currentTime || 0;
++    resume.current = !!audio.current && !audio.current.paused;
++    audio.current?.pause(); setVersion(next);
++  }
++  return <section className="audio-player" aria-label="Recording preview">
++    {cleaned && <div className="audio-compare" role="group" aria-label="Playback version">
++      <span>Compare</span>
++      <button type="button" aria-pressed={version === 'original'} onClick={() => selectVersion('original')}>Original</button>
++      <button type="button" aria-pressed={version === 'cleaned'} onClick={() => selectVersion('cleaned')}>Cleaned</button>
++    </div>}
++    <audio ref={audio} src={source} preload="metadata" onTimeUpdate={event => setTime(event.currentTarget.currentTime)}
++      onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onEnded={() => setPlaying(false)}
++      onError={() => setPlayError('This preview could not load. Try loading the recording again.')}
++      onLoadedMetadata={event => {
++        const element = event.currentTarget;
++        if (Number.isFinite(element.duration)) setDuration(element.duration);
++        element.currentTime = Math.min(switchPosition.current, element.duration || 0);
++        setTime(element.currentTime);
++        if (resume.current) { resume.current = false; void element.play().catch(() => setPlayError('Press play to continue listening.')); }
++      }} />
++    <div className="audio-waveform">
++      <canvas ref={canvas} aria-hidden="true" />
++      {!peaks && <span className="audio-waveform-note">{waveError ? 'Waveform unavailable. You can still listen below.' : 'Preparing waveform…'}</span>}
++      <input className="audio-waveform-seek" type="range" min="0" max={duration || 1} step="0.1" value={Math.min(time, duration || 1)}
++        aria-label="Recording position" aria-valuetext={`${formatTime(time)} of ${formatTime(duration)}`}
++        disabled={!duration} onChange={event => { const value = Number(event.target.value); if (audio.current) audio.current.currentTime = value; setTime(value); }} />
++    </div>
++    <div className="audio-ruler" aria-hidden="true">{[0, 0.25, 0.5, 0.75, 1].map(fraction => <span key={fraction}>{formatTime(duration * fraction)}</span>)}</div>
++    <div className="audio-transport">
++      <button className="audio-play" type="button" aria-label={playing ? 'Pause recording' : 'Play recording'} onClick={() => void togglePlay()}>{playing ? <Pause /> : <Play />}</button>
++      <span className="audio-time">{formatTime(time)} <span>/ {formatTime(duration)}</span></span>
++      <div className="audio-volume">
++        <button type="button" className="audio-icon-button" aria-label={muted || volume === 0 ? 'Unmute recording' : 'Mute recording'} onClick={() => { if (volume === 0) setVolume(1); setMuted(!muted && volume > 0); }}>{muted || volume === 0 ? <VolumeX /> : <Volume2 />}</button>
++        <input type="range" aria-label="Volume" min="0" max="1" step="0.05" value={muted ? 0 : volume} onChange={event => { setMuted(false); setVolume(Number(event.target.value)); }} />
++      </div>
++      <span className="audio-preview-label">{version === 'cleaned' && cleaned ? 'Cleaned preview' : 'Original recording'}</span>
++    </div>
++    {playError && <p className="audio-inline-error" role="alert">{playError}</p>}
++  </section>;
++}
+diff --git a/src/features/audio-cleaner/audio-cleaner.css b/src/features/audio-cleaner/audio-cleaner.css
+new file mode 100644
+index 00000000..30dbc984
+--- /dev/null
++++ b/src/features/audio-cleaner/audio-cleaner.css
+@@ -0,0 +1,104 @@
++.audio-cleaner { --audio-ink: hsl(218 46% 10%); --audio-muted: hsl(213 16% 38%); color: var(--audio-ink); background: hsl(0 0% 100%); min-height: calc(100dvh - 4rem); padding: clamp(24px, 4vw, 56px) clamp(20px, 4vw, 56px) 28px; font-size: 15px; line-height: 1.5; }
++.audio-cleaner > * { max-width: 1120px; margin-inline: auto; }
++.audio-heading { padding-bottom: 34px; border-bottom: 1px solid hsl(var(--border)); }
++.audio-heading h1 { font-size: clamp(28px, 3.3vw, 44px); line-height: 1.15; font-weight: 750; letter-spacing: -.04em; margin-bottom: 10px; }
++.audio-subtitle { font-size: 22px; letter-spacing: -.015em; }
++.audio-privacy { margin-top: 8px; color: var(--audio-muted); font-size: 16px; }
++.audio-privacy span { margin-inline: 4px; }
++.audio-recording-section { position: relative; padding-top: 32px; }
++.audio-file-row { display: flex; align-items: center; gap: 16px; min-height: 44px; }
++.audio-file-icon { width: 24px; height: 24px; flex-shrink: 0; }
++.audio-file-details { display: flex; flex: 1; min-width: 0; align-items: baseline; gap: 22px; }
++.audio-file-details strong { font-size: 18px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 60%; }
++.audio-file-details span { color: var(--audio-muted); font-size: 14px; white-space: nowrap; }
++.audio-text-button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 44px; padding: 8px 4px; color: hsl(var(--primary)); font-weight: 600; font-size: 14px; }
++.audio-text-button svg { width: 16px; height: 16px; }
++.audio-text-button:hover:not(:disabled), .audio-example:hover:not(:disabled) { text-decoration: underline; text-underline-offset: 4px; }
++.audio-cleaner button:disabled { cursor: not-allowed; opacity: .5; }
++.audio-dropzone { display: flex; width: 100%; min-height: 218px; border: 1px dashed hsl(var(--input)); border-radius: 8px; align-items: center; justify-content: center; flex-direction: column; gap: 8px; background: hsl(170 30% 98%); transition: border-color .15s, background .15s; }
++.audio-dropzone:hover:not(:disabled), .audio-dropzone.is-dragging { background: hsl(var(--primary-soft)); border-color: hsl(var(--primary)); }
++.audio-dropzone > svg { width: 24px; height: 24px; color: hsl(var(--primary)); margin-bottom: 5px; }
++.audio-dropzone strong { font-size: 17px; font-weight: 650; }
++.audio-dropzone span { color: var(--audio-muted); font-size: 14px; }
++.audio-dropzone .audio-dropzone-limits { font-size: 12px; margin-top: 9px; }
++.audio-drop-hint { background: hsl(var(--primary-soft)); color: hsl(var(--primary)); padding: 8px 12px; }
++.audio-player { padding-top: 18px; }
++.audio-compare { display: flex; gap: 4px; align-items: center; margin-bottom: 6px; font-size: 13px; }
++.audio-compare > span { color: var(--audio-muted); margin-right: 8px; }
++.audio-compare button { min-height: 44px; padding: 8px 16px; border-bottom: 2px solid transparent; }
++.audio-compare button[aria-pressed=true] { border-bottom-color: hsl(var(--primary)); color: hsl(var(--primary)); font-weight: 650; }
++.audio-waveform { height: 156px; position: relative; border-radius: 3px; }
++.audio-waveform:focus-within { outline: 2px solid hsl(var(--ring)); outline-offset: 4px; }
++.audio-waveform canvas { width: 100%; height: 100%; display: block; }
++.audio-waveform-seek { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
++.audio-waveform-note { position: absolute; inset: 0; display: grid; place-items: center; color: var(--audio-muted); font-size: 13px; pointer-events: none; }
++.audio-ruler { display: flex; justify-content: space-between; border-top: 1px solid hsl(var(--border)); color: var(--audio-muted); font-size: 11px; font-variant-numeric: tabular-nums; }
++.audio-ruler span { padding-top: 9px; position: relative; }
++.audio-ruler span::before { content: ''; position: absolute; top: 0; left: 50%; height: 5px; border-left: 1px solid hsl(var(--input)); }
++.audio-transport { display: flex; align-items: center; gap: 14px; margin-top: 14px; min-height: 44px; }
++.audio-play, .audio-icon-button { display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; flex-shrink: 0; border-radius: 5px; }
++.audio-play:hover, .audio-icon-button:hover { background: hsl(var(--muted)); }
++.audio-play svg { width: 21px; height: 21px; fill: currentColor; }
++.audio-icon-button svg { width: 20px; height: 20px; }
++.audio-time { font-size: 16px; font-variant-numeric: tabular-nums; white-space: nowrap; }
++.audio-time > span { color: var(--audio-muted); }
++.audio-volume { display: flex; align-items: center; gap: 2px; border-left: 1px solid hsl(var(--border)); padding-left: 15px; }
++.audio-volume input { width: 96px; height: 44px; accent-color: hsl(var(--primary)); }
++.audio-preview-label { color: var(--audio-muted); font-size: 12px; margin-left: auto; }
++.audio-instruction { padding-top: 44px; }
++.audio-instruction > label { display: block; font-size: 22px; font-weight: 650; letter-spacing: -.02em; margin-bottom: 12px; }
++.audio-instruction textarea { display: block; background: white; width: 100%; border: 1px solid hsl(var(--input)); border-radius: 6px; min-height: 120px; resize: vertical; padding: 14px 16px; font-size: 18px; line-height: 1.6; }
++.audio-instruction textarea:disabled { background: hsl(213 30% 98%); color: var(--audio-muted); }
++.audio-action-row { display: flex; align-items: center; justify-content: space-between; gap: 24px; margin-top: 16px; }
++.audio-action-row > p { color: var(--audio-muted); font-size: 13px; }
++.audio-example { min-height: 32px; color: var(--audio-muted); }
++.audio-scope-note { display: block; font-size: 12px; margin-top: 2px; }
++.audio-primary, .audio-secondary { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 50px; border-radius: 6px; padding: 10px 24px; font-size: 16px; font-weight: 650; text-decoration: none; flex-shrink: 0; transition: background .15s; }
++.audio-primary { color: white; background: hsl(var(--primary)); }
++.audio-primary:hover:not(:disabled) { background: hsl(175 77% 18%); }
++.audio-secondary { border: 1px solid hsl(var(--input)); background: white; color: hsl(var(--primary)); }
++.audio-secondary:hover:not(:disabled) { background: hsl(var(--primary-soft)); }
++.audio-primary svg, .audio-secondary svg { width: 16px; height: 16px; }
++.audio-job { display: flex; align-items: center; gap: 18px; justify-content: space-between; border-top: 1px solid hsl(var(--border)); padding-top: 24px; margin-top: 28px; }
++.audio-job-copy { display: flex; align-items: flex-start; gap: 12px; min-width: 0; }
++.audio-job-copy > svg { width: 20px; height: 20px; margin-top: 2px; flex-shrink: 0; color: hsl(var(--primary)); }
++.audio-job h2 { font-size: 15px; font-weight: 650; }
++.audio-job p { color: var(--audio-muted); font-size: 13px; margin-top: 4px; overflow-wrap: anywhere; }
++.audio-job p.audio-job-note { font-size: 12px; margin-top: 7px; }
++.audio-notice, .audio-error { display: flex; gap: 16px; justify-content: space-between; align-items: center; padding: 12px 16px; margin-top: 20px; border-radius: 5px; font-size: 13px; }
++.audio-notice { background: hsl(42 70% 94%); color: hsl(30 55% 22%); }
++.audio-error { background: hsl(4 75% 97%); color: hsl(var(--destructive)); }
++.audio-inline-error { color: hsl(var(--destructive)); font-size: 13px; margin-top: 12px; }
++.audio-footer { margin-top: 32px; padding-top: 18px; border-top: 1px solid hsl(var(--border)); display: flex; gap: 16px; justify-content: space-between; color: var(--audio-muted); font-size: 13px; }
++.audio-spinner { animation: audio-spin 1.3s linear infinite; }
++@keyframes audio-spin { to { transform: rotate(360deg); } }
++@media (prefers-reduced-motion: reduce) { .audio-spinner { animation: none; } }
++@media (max-width: 1100px) { .audio-file-details { align-items: flex-start; flex-direction: column; gap: 2px; } .audio-file-details strong { max-width: 100%; } .audio-footer-extra { display: none; } }
++@media (max-width: 640px) {
++  .audio-cleaner { padding: 28px 20px 24px; }
++  .audio-heading { padding-bottom: 22px; }
++  .audio-subtitle { font-size: 17px; }
++  .audio-privacy { font-size: 13px; }
++  .audio-instruction { padding-top: 28px; }
++  .audio-instruction > label { font-size: 19px; }
++  .audio-instruction textarea { font-size: 16px; }
++  .audio-time { font-size: 14px; }
++  .audio-file-row { gap: 10px; }
++  .audio-file-details span { font-size: 11px; }
++  .audio-file-details strong { font-size: 14px; }
++  .audio-waveform { height: 120px; }
++  .audio-transport { gap: 8px; }
++  .audio-volume { padding-left: 6px; }
++  .audio-volume input { width: 65px; }
++  .audio-preview-label { display: none; }
++  .audio-action-row { flex-direction: column; align-items: stretch; gap: 14px; }
++  .audio-action-row > .audio-primary { width: 100%; }
++  .audio-job { align-items: stretch; flex-direction: column; }
++  .audio-job > .audio-text-button { align-self: flex-start; }
++  .audio-footer { flex-direction: column; gap: 6px; }
++}
++
++.audio-restored-recording { display: flex; align-items: center; gap: 16px; min-height: 100px; }
++.audio-restored-recording > svg { width: 24px; height: 24px; flex-shrink: 0; }
++.audio-restored-recording > div { flex: 1; min-width: 0; }
++.audio-restored-recording p { color: var(--audio-muted); font-size: 13px; margin-top: 4px; }
+diff --git a/src/features/audio-cleaner/audio.ts b/src/features/audio-cleaner/audio.ts
+new file mode 100644
+index 00000000..a936112c
+--- /dev/null
++++ b/src/features/audio-cleaner/audio.ts
+@@ -0,0 +1,55 @@
++export const MAX_AUDIO_BYTES = 20 * 1024 * 1024;
++export type RecordingInfo = { duration: number; sampleRate: number; channels: number };
++
++export function formatTime(seconds: number) {
++  const value = Math.max(0, Math.floor(Number.isFinite(seconds) ? seconds : 0));
++  return `${Math.floor(value / 60).toString().padStart(2, '0')}:${(value % 60).toString().padStart(2, '0')}`;
++}
++
++/** Read the bounded RIFF header before asking the browser to decode or upload it. */
++export async function inspectRecording(file: Blob & { name?: string }): Promise<RecordingInfo> {
++  if (!file.size || file.size > MAX_AUDIO_BYTES || (file.name && !/\.wav$/i.test(file.name))) {
++    throw new Error('Choose a WAV recording up to 20 MiB.');
++  }
++  const buffer = await file.arrayBuffer();
++  const view = new DataView(buffer);
++  const text = (offset: number, length: number) => String.fromCharCode(...new Uint8Array(buffer, offset, length));
++  if (buffer.byteLength < 44 || text(0, 4) !== 'RIFF' || text(8, 4) !== 'WAVE' || view.getUint32(4, true) + 8 > buffer.byteLength) {
++    throw new Error('This file is not a readable WAV recording. Export it as a standard WAV and try again.');
++  }
++  let channels = 0, sampleRate = 0, blockAlign = 0, dataBytes = 0, format = 0;
++  for (let offset = 12; offset + 8 <= buffer.byteLength;) {
++    const kind = text(offset, 4);
++    const size = view.getUint32(offset + 4, true);
++    const start = offset + 8;
++    if (start + size > buffer.byteLength) throw new Error('This WAV recording is incomplete. Export it again and retry.');
++    if (kind === 'fmt ' && size >= 16) {
++      format = view.getUint16(start, true);
++      channels = view.getUint16(start + 2, true);
++      sampleRate = view.getUint32(start + 4, true);
++      blockAlign = view.getUint16(start + 12, true);
++      if (format === 0xfffe && size >= 40) format = view.getUint16(start + 24, true);
++    }
++    if (kind === 'data') dataBytes += size;
++    offset = start + size + (size % 2);
++  }
++  if (![1, 3].includes(format) || ![1, 2].includes(channels) || sampleRate < 8000 || sampleRate > 48000 || !blockAlign || !dataBytes || dataBytes % blockAlign) {
++    throw new Error('Use an uncompressed mono or stereo WAV at 8–48 kHz.');
++  }
++  const duration = dataBytes / blockAlign / sampleRate;
++  if (!Number.isFinite(duration) || duration <= 0 || duration > 120) throw new Error('Choose a recording no longer than two minutes.');
++  return { duration, sampleRate, channels };
++}
++
++/** A bounded peak envelope from decoded samples, never a decorative waveform. */
++export function audioPeaks(buffer: AudioBuffer, count = 640): Float32Array {
++  const peaks = new Float32Array(count);
++  for (let channel = 0; channel < buffer.numberOfChannels; channel++) {
++    const data = buffer.getChannelData(channel);
++    for (let i = 0; i < count; i++) {
++      const end = Math.min(data.length, Math.ceil((i + 1) * data.length / count));
++      for (let j = Math.floor(i * data.length / count); j < end; j++) peaks[i] = Math.max(peaks[i], Math.abs(data[j]));
++    }
++  }
++  return peaks;
++}
+diff --git a/src/features/audio-cleaner/useAudioJob.ts b/src/features/audio-cleaner/useAudioJob.ts
+new file mode 100644
+index 00000000..ad342ab8
+--- /dev/null
++++ b/src/features/audio-cleaner/useAudioJob.ts
+@@ -0,0 +1,157 @@
++import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
++import { createClient } from '@supabase/supabase-js';
++import { captureAuthRequestOwner, useAuth } from '@/hooks/useAuth';
++import { MAX_AUDIO_BYTES, inspectRecording } from './audio';
++
++export type AudioJob = {
++  id: string; state: 'uploading' | 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
++  instruction: string; message: string; expires_at: string; cancel_requested: boolean;
++};
++export const isActiveJob = (job: AudioJob | null) => !!job && ['uploading', 'queued', 'running'].includes(job.state);
++type LoadedAudio = { jobId: string; original: string; cleaned: string };
++const columns = 'id,state,instruction,message,expires_at,cancel_requested';
++
++function friendlyError(error: unknown) {
++  const message = error && typeof error === 'object' && 'message' in error ? String(error.message) : '';
++  if (/prototype is busy/i.test(message)) return 'The audio processor is busy with another recording. Please try again shortly.';
++  if (/access denied|jwt|sign in|account changed/i.test(message)) return 'Your session has changed. Please sign in again to continue.';
++  if (/network|fetch|offline/i.test(message)) return 'Connection interrupted. Check your connection and try again.';
++  return 'Could not start this recording. Check your connection and try again.';
++}
++
++export function useAudioJob(enabled: boolean) {
++  const { user, principalRevision } = useAuth();
++  const [job, setJob] = useState<AudioJob | null>(null);
++  const [stage, setStage] = useState<'reserving' | 'uploading' | 'submitting' | null>(null);
++  const [error, setError] = useState('');
++  const [refreshError, setRefreshError] = useState('');
++  const [cancelling, setCancelling] = useState(false);
++  const [loadingResult, setLoadingResult] = useState(false);
++  const [loaded, setLoaded] = useState<LoadedAudio | null>(null);
++  const scope = useMemo(() => ({ userId: user?.id, revision: principalRevision, alive: false }), [user?.id, principalRevision]);
++  const requestVersion = useRef(0);
++  const mutation = useRef(false);
++  const resultRequest = useRef(false);
++  const urls = useRef<string[]>([]);
++  const currentJobId = useRef<string | null>(null);
++  const revoke = useCallback(() => { urls.current.forEach(URL.revokeObjectURL); urls.current = []; }, []);
++  const client = useCallback(() => {
++    const owner = scope.userId && captureAuthRequestOwner(scope.userId);
++    const current = () => !!owner && scope.alive && owner.isCurrent() && owner.principalRevision === scope.revision;
++    if (!owner || !current()) throw new Error('Account changed. Please sign in again.');
++    const api = createClient(import.meta.env.VITE_SUPABASE_URL, import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY, {
++      // Use the existing account lifetime without starting another auth client.
++      accessToken: async () => owner.token,
++      auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
++      global: { headers: { Authorization: `Bearer ${owner.token}` }, fetch: (url, options) => fetch(url, { ...options, signal: owner.signal }) },
++    });
++    return { api, owner, current, userId: scope.userId! };
++  }, [scope]);
++
++  useEffect(() => {
++    scope.alive = true;
++    requestVersion.current++;
++    mutation.current = false; resultRequest.current = false;
++    currentJobId.current = null; setJob(null); setLoaded(null); setStage(null); setError(''); setRefreshError(''); setCancelling(false); setLoadingResult(false);
++    const versions = requestVersion;
++    return () => { scope.alive = false; versions.current++; revoke(); };
++  }, [scope, revoke]);
++
++  const refresh = useCallback(async () => {
++    if (!enabled || !scope.userId || mutation.current) return;
++    const version = ++requestVersion.current;
++    try {
++      const { api, owner, current } = client();
++      const response = await api.from('audio_prototype_jobs').select(columns).order('created_at', { ascending: false }).limit(1).abortSignal(owner.signal);
++      if (response.error) throw response.error;
++      if (current() && version === requestVersion.current) {
++        const next = (response.data?.[0] as AudioJob | undefined) ?? null;
++        currentJobId.current = next?.id ?? null; setJob(next); setRefreshError('');
++        setLoaded(previous => {
++          if (previous && (previous.jobId !== next?.id || next.state !== 'completed')) { revoke(); return null; }
++          return previous;
++        });
++      }
++    } catch {
++      if (scope.alive && version === requestVersion.current) setRefreshError('Status is temporarily unavailable. Your recording may still be processing.');
++    }
++  }, [enabled, client, scope, revoke]);
++
++  useEffect(() => {
++    if (!enabled || !scope.userId) return;
++    let stopped = false;
++    let timer: ReturnType<typeof setTimeout>;
++    const poll = async () => { await refresh(); if (!stopped) timer = setTimeout(() => void poll(), 3000); };
++    void poll();
++    const recover = () => { void refresh(); };
++    window.addEventListener('online', recover); window.addEventListener('focus', recover);
++    return () => { stopped = true; clearTimeout(timer); window.removeEventListener('online', recover); window.removeEventListener('focus', recover); };
++  }, [enabled, scope, refresh]);
++
++  async function start(file: File, instruction: string) {
++    if (mutation.current || !enabled || isActiveJob(job)) return false;
++    mutation.current = true; requestVersion.current++;
++    setStage('reserving'); setError('');
++    const id = crypto.randomUUID();
++    let reserved = false;
++    const context = (() => { try { return client(); } catch { return null; } })();
++    try {
++      if (!context) throw new Error('Please sign in again.');
++      const { api, current, userId } = context;
++      await inspectRecording(file);
++      if (!current()) return false;
++      const reserve = await api.rpc('audio_prototype_reserve', { job_id: id, instruction_text: instruction.trim() });
++      if (reserve.error) throw reserve.error;
++      reserved = true;
++      if (!current()) return false;
++      revoke(); setLoaded(null); setStage('uploading');
++      const upload = await api.storage.from('audio-prototype').upload(`${userId}/${id}/input.wav`, file, { contentType: 'audio/wav', upsert: false });
++      if (upload.error) throw upload.error;
++      if (!current()) return false;
++      setStage('submitting');
++      const submit = await api.rpc('audio_prototype_submit', { job_id: id });
++      if (submit.error) throw submit.error;
++      if (!current()) return false;
++      currentJobId.current = id;
++      setJob({ id, state: 'queued', instruction: instruction.trim(), message: 'Waiting for the private audio processor.', expires_at: '', cancel_requested: false });
++      setRefreshError('');
++      return id;
++    } catch (failure) {
++      if (context?.current()) {
++        if (reserved) await Promise.resolve(context.api.rpc('audio_prototype_cancel', { job_id: id })).catch(() => undefined);
++        if (context.current()) setError(friendlyError(failure));
++      } else if (scope.alive && !context) setError('Please sign in again to continue.');
++      return false;
++    } finally {
++      if (scope.alive) { mutation.current = false; setStage(null); void refresh(); }
++    }
++  }
++
++  async function cancel() {
++    if (!job || cancelling) return;
++    setCancelling(true); setError('');
++    try {
++      const { api, current } = client();
++      const response = await api.rpc('audio_prototype_cancel', { job_id: job.id });
++      if (response.error) throw response.error;
++      if (current()) await refresh();
++    } catch { if (scope.alive) setError('Cancellation could not be confirmed. Please retry; your recording may still be processing.'); }
++    finally { if (scope.alive) setCancelling(false); }
++  }
++
++  async function loadResult() {
++    if (!job || job.state !== 'completed' || resultRequest.current || loaded?.jobId === job.id) return;
++    resultRequest.current = true; setLoadingResult(true); setError('');
++    try {
++      const { api, current, userId } = client();
++      const [original, cleaned] = await Promise.all(['input', 'output'].map(name => api.storage.from('audio-prototype').download(`${userId}/${job.id}/${name}.wav`)));
++      if (original.error || cleaned.error || !original.data || !cleaned.data || original.data.size > MAX_AUDIO_BYTES || cleaned.data.size > MAX_AUDIO_BYTES) throw new Error('Download unavailable');
++      if (!current() || currentJobId.current !== job.id) return;
++      revoke();
++      const first = URL.createObjectURL(original.data), second = URL.createObjectURL(cleaned.data);
++      urls.current = [first, second]; setLoaded({ jobId: job.id, original: first, cleaned: second });
++    } catch { if (scope.alive) setError('Could not load the result. It is available for 24 hours. Check your connection and retry.'); }
++    finally { if (scope.alive) { resultRequest.current = false; setLoadingResult(false); } }
++  }
++  return { job, stage, error, clearError: () => setError(''), refreshError, refresh, cancelling, cancel, start, loaded, loadingResult, loadResult };
++}
+diff --git a/src/lib/workspaceApps.ts b/src/lib/workspaceApps.ts
+index d393eae7..1440a4a2 100644
+--- a/src/lib/workspaceApps.ts
++++ b/src/lib/workspaceApps.ts
+@@ -9,7 +9,7 @@ import {
+ export interface WorkspaceNavItem { title: string; url: string; icon: LucideIcon; end?: boolean }
+ 
+ export interface WorkspaceApp {
+-  id: 'dengnoos' | 'voice' | 'prompter' | 'designer';
++  id: 'dengnoos' | 'voice' | 'prompter' | 'designer' | 'audio-cleaner';
+   name: string;
+   /** Plain-words label shown large on the launcher tile, e.g. "Speech to text". */
+   category: string;
+@@ -25,6 +25,9 @@ export interface WorkspaceApp {
+ }
+ 
+ export const WORKSPACE_APPS: WorkspaceApp[] = [
++  { id: 'audio-cleaner', name: 'HawaVoClean', category: 'Audio cleanup', tagline: 'Clean sound with a private audio processor',
++    route: '/audio-cleaner', icon: AudioLines, accentVar: '--app-voice', status: 'live', paths: ['/audio-cleaner'],
++    nav: [{ title: 'Audio Cleaner', url: '/audio-cleaner', icon: AudioLines }] },
+   {
+     id: 'dengnoos', name: 'Dengnoos', category: 'Speech to text',
+     tagline: 'Kurdish speech to text and subtitles',
+diff --git a/src/pages/AudioCleaner.tsx b/src/pages/AudioCleaner.tsx
+new file mode 100644
+index 00000000..736f6f08
+--- /dev/null
++++ b/src/pages/AudioCleaner.tsx
+@@ -0,0 +1,135 @@
++import { useEffect, useRef, useState } from 'react';
++import { AudioLines, Check, Download, RefreshCw, Upload, X } from '@/lib/icons';
++import { useAuth } from '@/hooks/useAuth';
++import { inspectRecording, formatTime, type RecordingInfo } from '@/features/audio-cleaner/audio';
++import { RecordingPlayer } from '@/features/audio-cleaner/RecordingPlayer';
++import { isActiveJob, useAudioJob } from '@/features/audio-cleaner/useAudioJob';
++import '@/features/audio-cleaner/audio-cleaner.css';
++
++type Draft = { file: File; info: RecordingInfo; url: string };
++const statusLabels: Record<string, string> = { uploading: 'Uploading recording', queued: 'Waiting for the processor', running: 'Cleaning your recording', completed: 'Your recording is ready', failed: 'This recording could not be cleaned', cancelled: 'Cleaning cancelled' };
++export default function AudioCleaner() {
++  const { user, principalRevision } = useAuth();
++  return <AudioCleanerWorkspace key={`${user?.id ?? 'signed-out'}:${principalRevision}`} />;
++}
++
++function AudioCleanerWorkspace() {
++  const { user, principalRevision } = useAuth();
++  const enabled = import.meta.env.VITE_AUDIO_PROTOTYPE_ENABLED !== 'false';
++  const workflow = useAudioJob(enabled);
++  const [draft, setDraft] = useState<Draft | null>(null);
++  const [newDraft, setNewDraft] = useState(false);
++  const [draftJobId, setDraftJobId] = useState<string | null>(null);
++  const [instruction, setInstruction] = useState('Clean noise gently');
++  const [validation, setValidation] = useState('');
++  const [checking, setChecking] = useState(false);
++  const [dragging, setDragging] = useState(false);
++  const input = useRef<HTMLInputElement>(null);
++  const previewRegion = useRef<HTMLElement>(null);
++  const focusResult = useRef(false);
++  const autoLoadedJob = useRef<string | null>(null);
++  const selected = useRef(0);
++  const draftURL = useRef<string | null>(null);
++  const scope = useRef(0);
++  const job = workflow.job;
++  const active = isActiveJob(job);
++  const uploading = !!workflow.stage;
++  const locked = active || uploading;
++  const visibleJob = job && (!newDraft || active) ? job : null;
++  const loaded = visibleJob && workflow.loaded?.jobId === visibleJob.id ? workflow.loaded : null;
++  const shownDraft = draft && (newDraft || job?.id === draftJobId) ? draft : null;
++
++  useEffect(() => {
++    scope.current++; selected.current++;
++    autoLoadedJob.current = null; focusResult.current = false; setDraft(null); setDraftJobId(null); setNewDraft(false); setInstruction('Clean noise gently'); setValidation(''); setChecking(false); setDragging(false);
++    const selections = selected, lifetimes = scope;
++    return () => { selections.current++; lifetimes.current++; if (draftURL.current) URL.revokeObjectURL(draftURL.current); draftURL.current = null; };
++  }, [user?.id, principalRevision]);
++  const restoredInstruction = visibleJob?.instruction;
++  useEffect(() => { if (!draft && restoredInstruction) setInstruction(restoredInstruction); }, [restoredInstruction, draft]);
++
++  async function choose(file?: File) {
++    if (!file || locked) return;
++    const version = ++selected.current;
++    setChecking(true); setValidation(''); workflow.clearError();
++    try {
++      const info = await inspectRecording(file);
++      if (version !== selected.current) return;
++      if (draftURL.current) URL.revokeObjectURL(draftURL.current);
++      const url = URL.createObjectURL(file); draftURL.current = url;
++      setDraft({ file, info, url }); setNewDraft(true);
++    } catch (failure) {
++      if (version === selected.current) setValidation(failure instanceof Error ? failure.message : 'This recording could not be opened. Please try another WAV.');
++    } finally { if (version === selected.current) setChecking(false); if (input.current) input.current.value = ''; }
++  }
++  async function submit() {
++    if (!draft || locked || checking || !instruction.trim()) return;
++    const currentScope = scope.current;
++    const jobId = await workflow.start(draft.file, instruction);
++    if (jobId && currentScope === scope.current) { setDraftJobId(jobId); setNewDraft(false); }
++  }
++  const { loadingResult, loadResult } = workflow;
++  useEffect(() => {
++    if (job?.state === 'completed' && job.id === draftJobId && !newDraft && !loaded && !loadingResult && autoLoadedJob.current !== job.id) {
++      autoLoadedJob.current = job.id;
++      void loadResult();
++    }
++  }, [job, draftJobId, newDraft, loaded, loadingResult, loadResult]);
++  useEffect(() => {
++    if (loaded && focusResult.current) {
++      focusResult.current = false;
++      previewRegion.current?.querySelector<HTMLButtonElement>('.audio-compare button[aria-pressed="true"]')?.focus();
++    }
++  }, [loaded]);
++  const ready = visibleJob?.state === 'completed';
++  const hasRecording = !!shownDraft || !!loaded;
++  const primaryLabel = workflow.stage === 'reserving' ? 'Preparing upload…' : workflow.stage === 'uploading' ? 'Uploading recording…' : workflow.stage === 'submitting' ? 'Starting cleanup…' : 'Clean recording';
++
++  return <div className="audio-cleaner">
++    <header className="audio-heading">
++      <h1>HawaVoClean</h1>
++      <p className="audio-subtitle">Make your recording clearer.</p>
++      <p className="audio-privacy">Private processor <span aria-hidden="true">·</span> Cloud AI off</p>
++    </header>
++    {!enabled ? <p role="status" className="audio-notice">The audio prototype is being prepared. Processing will open after the project limits are verified.</p> : <>
++      <input ref={input} id="audio-recording" className="sr-only" tabIndex={-1} type="file" accept=".wav,audio/wav,audio/x-wav" aria-label="Recording" disabled={locked || checking} onChange={event => void choose(event.target.files?.[0])} />
++      <section ref={previewRegion} className="audio-recording-section" aria-label="Your recording" onDragOver={event => { event.preventDefault(); if (!locked) setDragging(true); }} onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node)) setDragging(false); }} onDrop={event => { event.preventDefault(); setDragging(false); if (!locked) void choose(event.dataTransfer.files[0]); }}>
++        {hasRecording ? <>
++          <div className="audio-file-row">
++            <AudioLines className="audio-file-icon" aria-hidden="true" />
++            <div className="audio-file-details"><strong title={shownDraft?.file.name}>{shownDraft?.file.name || 'Your recording.wav'}</strong><span>{shownDraft ? `${formatTime(shownDraft.info.duration)} · WAV · ${(shownDraft.file.size / 1024 / 1024).toFixed(1)} MiB` : 'WAV · Restored from your latest job'}</span></div>
++            <button type="button" className="audio-text-button" disabled={locked || checking} onClick={() => input.current?.click()}>{checking ? 'Checking…' : 'Replace'}</button>
++          </div>
++          <RecordingPlayer key={loaded ? loaded.jobId : shownDraft ? shownDraft.url : 'recording'} original={loaded?.original || shownDraft!.url} cleaned={loaded?.cleaned} duration={shownDraft?.info.duration} />
++        </> : visibleJob ? <div className="audio-restored-recording"><AudioLines aria-hidden="true" /><div><strong>Your latest recording</strong><p>{ready ? 'Load the result below to listen and compare.' : 'Your recording is saved with this job.'}</p></div><button type="button" className="audio-text-button" disabled={locked || checking} onClick={() => input.current?.click()}>Choose another</button></div> : <button type="button" className={`audio-dropzone ${dragging ? 'is-dragging' : ''}`} disabled={locked || checking} onClick={() => input.current?.click()} aria-describedby="audio-limits">
++          <Upload aria-hidden="true" />
++          <strong>{checking ? 'Checking your recording…' : 'Choose a recording'}</strong>
++          <span>{checking ? 'Checking format and length before upload.' : 'or drop your WAV file here'}</span>
++          <span className="audio-dropzone-limits">WAV · Up to 20 MiB · 2 minutes</span>
++        </button>}
++        {dragging && hasRecording && <p className="audio-drop-hint">Drop to replace this recording</p>}
++        {validation && <p role="alert" className="audio-inline-error">{validation}</p>}
++      </section>
++      <form className="audio-instruction" onSubmit={event => { event.preventDefault(); void submit(); }}>
++        <label htmlFor="audio-instruction">What would you like to change?</label>
++        <textarea id="audio-instruction" value={instruction} maxLength={2000} rows={3} disabled={locked} dir="auto" aria-describedby="audio-instruction-help" onChange={event => setInstruction(event.target.value)} />
++        <div className="audio-action-row">
++          <p id="audio-instruction-help">Try: <button type="button" className="audio-example" disabled={locked} onClick={() => setInstruction('Clean noise gently')}>Clean noise gently</button><br /><span className="audio-scope-note">Noise cleanup and strength. Sound separation is not available yet.</span></p>
++          <button className="audio-primary" type="submit" disabled={!shownDraft || !instruction.trim() || locked || checking}>{uploading && <RefreshCw className="audio-spinner" aria-hidden="true" />}{primaryLabel}</button>
++        </div>
++      </form>
++      {visibleJob && <section className={`audio-job audio-job-${visibleJob.state}`} aria-label="Cleaning status">
++        <div role="status" aria-live="polite" aria-atomic="true" className="audio-job-copy">
++          {ready ? <Check aria-hidden="true" /> : active ? <RefreshCw className="audio-spinner" aria-hidden="true" /> : <AudioLines aria-hidden="true" />}
++          <div><h2>{visibleJob.cancel_requested && active ? 'Stopping cleanup…' : statusLabels[visibleJob.state]}</h2><p>{visibleJob.message}</p>{visibleJob.state === 'queued' && <p className="audio-job-note">If the private processor is offline, your recording waits here. You can return to this page.</p>}{ready && <p className="audio-job-note">Listen and compare before downloading. Available for 24 hours after upload.</p>}</div>
++        </div>
++        {active && <button type="button" className="audio-text-button" disabled={workflow.cancelling || visibleJob.cancel_requested} onClick={() => void workflow.cancel()}><X aria-hidden="true" />{workflow.cancelling || visibleJob.cancel_requested ? 'Cancelling…' : 'Cancel job'}</button>}
++        {ready && !loaded && <button type="button" className="audio-secondary" disabled={workflow.loadingResult} onClick={() => { focusResult.current = true; void workflow.loadResult(); }}>{workflow.loadingResult && <RefreshCw className="audio-spinner" aria-hidden="true" />}{workflow.loadingResult ? 'Loading previews…' : 'Listen to result'}</button>}
++        {loaded && <a className="audio-primary" href={loaded.cleaned} download={shownDraft ? shownDraft.file.name.replace(/\.wav$/i, '-cleaned.wav') : 'recording-cleaned.wav'}><Download aria-hidden="true" />Download cleaned WAV</a>}
++      </section>}
++      {workflow.refreshError && <div className="audio-notice" role="status"><span>{workflow.refreshError}</span><button type="button" className="audio-text-button" onClick={() => void workflow.refresh()}>Reconnect</button></div>}
++      {workflow.error && <div className="audio-error" role="alert"><span>{workflow.error}</span><button type="button" className="audio-icon-button" aria-label="Dismiss message" onClick={workflow.clearError}><X /></button></div>}
++      <footer className="audio-footer"><span>Your original stays unchanged.</span><span id="audio-limits">WAV · Up to 20 MiB · 2 minutes <span className="audio-footer-extra">· One recording at a time</span></span></footer>
++    </>}
++  </div>;
++}
+diff --git a/src/test/audio-cleaner/player.test.tsx b/src/test/audio-cleaner/player.test.tsx
+new file mode 100644
+index 00000000..7b0bf8bd
+--- /dev/null
++++ b/src/test/audio-cleaner/player.test.tsx
+@@ -0,0 +1,36 @@
++import { render, screen, fireEvent, cleanup, waitFor } from '@testing-library/react';
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
++import { RecordingPlayer } from '@/features/audio-cleaner/RecordingPlayer';
++import { audioPeaks } from '@/features/audio-cleaner/audio';
++beforeEach(() => {
++  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
++  vi.stubGlobal('AudioContext', class { decodeAudioData = vi.fn(async () => ({ duration: 10, numberOfChannels: 1, getChannelData: () => new Float32Array([0, .2, -.5, .1]) })); close = vi.fn(async () => undefined); });
++  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(0) })));
++  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
++  vi.spyOn(HTMLMediaElement.prototype, 'play').mockImplementation(async function (this: HTMLMediaElement) { fireEvent.play(this); });
++  vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(function (this: HTMLMediaElement) { fireEvent.pause(this); });
++});
++afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
++describe('Recording comparison player', () => {
++  it('uses the selected audio version and carries listening position between versions', async () => {
++    const { container } = render(<RecordingPlayer original="blob:original" cleaned="blob:cleaned" duration={10} />);
++    const audio = container.querySelector('audio')!;
++    Object.defineProperty(audio, 'duration', { configurable: true, value: 10 });
++    audio.currentTime = 4; fireEvent.timeUpdate(audio);
++    fireEvent.click(screen.getByRole('button', { name: 'Original' }));
++    expect(audio).toHaveAttribute('src', 'blob:original'); fireEvent.loadedMetadata(audio);
++    expect(audio.currentTime).toBe(4); expect(screen.getByRole('button', { name: 'Original' })).toHaveAttribute('aria-pressed', 'true');
++    fireEvent.change(screen.getByRole('slider', { name: 'Recording position' }), { target: { value: '7.5' } });
++    expect(audio.currentTime).toBe(7.5);
++    fireEvent.click(screen.getByRole('button', { name: 'Play recording' }));
++    await waitFor(() => expect(screen.getByRole('button', { name: 'Pause recording' })).toBeVisible());
++    fireEvent.click(screen.getByRole('button', { name: 'Mute recording' })); expect(audio.muted).toBe(true);
++    fireEvent.change(screen.getByRole('slider', { name: 'Volume' }), { target: { value: '.4' } });
++    expect(audio.muted).toBe(false); expect(audio.volume).toBe(.4);
++  });
++  it('includes peak samples from both channels', () => {
++    const buffer = { numberOfChannels: 2, length: 4, getChannelData: (channel: number) => new Float32Array(channel ? [0, -.9, 0, .4] : [.2, .3, -.6, 0]) } as AudioBuffer;
++    const peaks = audioPeaks(buffer, 2);
++    expect(peaks[0]).toBeCloseTo(.9); expect(peaks[1]).toBeCloseTo(.6);
++  });
++});
+diff --git a/src/test/audio-cleaner/prototype.test.tsx b/src/test/audio-cleaner/prototype.test.tsx
+new file mode 100644
+index 00000000..2e187005
+--- /dev/null
++++ b/src/test/audio-cleaner/prototype.test.tsx
+@@ -0,0 +1,124 @@
++import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
++import { vi, describe, it, expect, afterEach, beforeEach } from 'vitest';
++import AudioCleaner from '@/pages/AudioCleaner';
++import { inspectRecording } from '@/features/audio-cleaner/audio';
++const mocks = vi.hoisted(() => ({ rpc: vi.fn(), upload: vi.fn(), download: vi.fn(), client: vi.fn(), query: vi.fn(), current: true,
++  auth: { user: { id: 'owner-a' } as { id: string } | null, principalRevision: 1 } }));
++vi.mock('@/hooks/useAuth', () => ({ useAuth: () => mocks.auth,
++  captureAuthRequestOwner: () => mocks.auth.user ? ({ token: 'test-only', principalRevision: mocks.auth.principalRevision, signal: new AbortController().signal, isCurrent: () => mocks.current }) : null }));
++vi.mock('@/features/audio-cleaner/RecordingPlayer', () => ({ RecordingPlayer: (props: { original: string; cleaned?: string }) => <div aria-label="Recording preview">{props.cleaned ? 'Original and cleaned previews' : 'Original preview'}</div> }));
++vi.mock('@supabase/supabase-js', () => ({ createClient: (...args: unknown[]) => {
++  mocks.client(...args);
++  return { rpc: mocks.rpc, storage: { from: () => ({ upload: mocks.upload, download: mocks.download }) },
++    from: () => ({ select: () => ({ order: () => ({ limit: () => ({ abortSignal: mocks.query }) }) }) }) };
++} }));
++function wav(seconds = 1, name = 'Interview.wav') {
++  const bytes = new ArrayBuffer(44 + 16000 * seconds); const view = new DataView(bytes);
++  const text = (at: number, value: string) => [...value].forEach((char, i) => view.setUint8(at + i, char.charCodeAt(0)));
++  text(0, 'RIFF'); view.setUint32(4, bytes.byteLength - 8, true); text(8, 'WAVE'); text(12, 'fmt '); view.setUint32(16, 16, true);
++  view.setUint16(20, 1, true); view.setUint16(22, 1, true); view.setUint32(24, 8000, true); view.setUint32(28, 16000, true);
++  view.setUint16(32, 2, true); view.setUint16(34, 16, true); text(36, 'data'); view.setUint32(40, bytes.byteLength - 44, true);
++  const file = new File([bytes], name, { type: 'audio/wav' });
++  file.arrayBuffer = async () => bytes;
++  return file;
++}
++const job = (state: string) => ({ id: 'job-a', state, instruction: 'Clean noise gently', message: state === 'completed' ? 'Cleaned at 60% strength.' : 'Waiting for the private audio processor.', expires_at: new Date(Date.now() + 3600000).toISOString(), cancel_requested: false });
++const pick = (file = wav()) => fireEvent.change(screen.getByLabelText('Recording'), { target: { files: [file] } });
++beforeEach(() => {
++  mocks.auth = { user: { id: 'owner-a' }, principalRevision: 1 }; mocks.current = true;
++  mocks.rpc.mockResolvedValue({ error: null }); mocks.upload.mockResolvedValue({ error: null }); mocks.query.mockResolvedValue({ data: [], error: null });
++  vi.stubGlobal('URL', Object.assign(URL, { createObjectURL: vi.fn(() => 'blob:test-' + Math.random()), revokeObjectURL: vi.fn() }));
++});
++afterEach(() => { cleanup(); vi.unstubAllEnvs(); vi.clearAllMocks(); });
++describe('HawaVoClean complete workflow', () => {
++  it('does not contact the audio backend when disabled', () => {
++    vi.stubEnv('VITE_AUDIO_PROTOTYPE_ENABLED', 'false'); render(<AudioCleaner />);
++    expect(screen.getByRole('status')).toHaveTextContent('limits are verified'); expect(mocks.client).not.toHaveBeenCalled();
++  });
++  it('validates a WAV, reserves, uploads and submits with the captured owner', async () => {
++    render(<AudioCleaner />); pick();
++    await waitFor(() => expect(screen.getByRole('button', { name: 'Clean recording' })).toBeEnabled());
++    fireEvent.click(screen.getByRole('button', { name: 'Clean recording' }));
++    await waitFor(() => expect(mocks.rpc).toHaveBeenCalledWith('audio_prototype_submit', expect.any(Object)));
++    expect(mocks.rpc.mock.calls[0][0]).toBe('audio_prototype_reserve');
++    expect(mocks.upload.mock.calls[0][0]).toMatch(/^owner-a\/.+\/input.wav$/);
++    expect(mocks.upload.mock.calls[0][2].upsert).toBe(false);
++    expect(mocks.client.mock.calls[0][2].global.headers.Authorization).toBe('Bearer test-only');
++  });
++  it('rejects a damaged or too-long recording before any reservation', async () => {
++    render(<AudioCleaner />); pick(wav(121));
++    expect(await screen.findByRole('alert')).toHaveTextContent('two minutes');
++    expect(mocks.rpc).not.toHaveBeenCalled();
++    const file = wav(); file.arrayBuffer = async () => new ArrayBuffer(44); pick(file);
++    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('not a readable WAV'));
++  });
++  it('reports busy capacity and keeps the selected recording ready for retry', async () => {
++    mocks.rpc.mockResolvedValueOnce({ error: { message: 'The prototype is busy. Try again when the current job finishes.' } });
++    render(<AudioCleaner />); pick();
++    await waitFor(() => expect(screen.getByRole('button', { name: 'Clean recording' })).toBeEnabled());
++    fireEvent.click(screen.getByRole('button', { name: 'Clean recording' }));
++    expect(await screen.findByRole('alert')).toHaveTextContent('busy with another recording');
++    expect(mocks.upload).not.toHaveBeenCalled(); expect(screen.getByText('Interview.wav')).toBeVisible();
++  });
++  it('releases its reservation when an upload fails', async () => {
++    mocks.upload.mockResolvedValueOnce({ error: { message: 'Network error' } });
++    render(<AudioCleaner />); pick(); await waitFor(() => expect(screen.getByRole('button', { name: 'Clean recording' })).toBeEnabled());
++    fireEvent.click(screen.getByRole('button', { name: 'Clean recording' }));
++    await waitFor(() => expect(mocks.rpc).toHaveBeenCalledWith('audio_prototype_cancel', expect.any(Object)));
++    expect(mocks.rpc).not.toHaveBeenCalledWith('audio_prototype_submit', expect.anything());
++  });
++  it('restores an active job and confirms cancellation through the backend', async () => {
++    mocks.query.mockResolvedValue({ data: [job('running')], error: null });
++    render(<AudioCleaner />);
++    expect(await screen.findByRole('heading', { name: 'Cleaning your recording' })).toBeVisible();
++    expect(screen.getByRole('button', { name: 'Clean recording' })).toBeDisabled();
++    fireEvent.click(screen.getByRole('button', { name: 'Cancel job' }));
++    await waitFor(() => expect(mocks.rpc).toHaveBeenCalledWith('audio_prototype_cancel', { job_id: 'job-a' }));
++  });
++  it('clears a temporary status warning after a successful reconnect', async () => {
++    mocks.query.mockResolvedValueOnce({ data: null, error: new Error('offline') });
++    render(<AudioCleaner />); expect(await screen.findByText(/Status is temporarily unavailable/)).toBeVisible();
++    fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }));
++    await waitFor(() => expect(screen.queryByText(/Status is temporarily unavailable/)).not.toBeInTheDocument());
++  });
++  it('loads both previews with authenticated storage and exposes a local download', async () => {
++    mocks.query.mockResolvedValue({ data: [job('completed')], error: null });
++    mocks.download.mockResolvedValue({ data: wav(), error: null });
++    render(<AudioCleaner />); fireEvent.click(await screen.findByRole('button', { name: 'Listen to result' }));
++    expect(await screen.findByText('Original and cleaned previews')).toBeVisible();
++    expect(mocks.download).toHaveBeenCalledWith('owner-a/job-a/input.wav'); expect(mocks.download).toHaveBeenCalledWith('owner-a/job-a/output.wav');
++    expect(screen.getByRole('link', { name: 'Download cleaned WAV' })).toHaveAttribute('href', expect.stringMatching(/^blob:/));
++  });
++  it('drops an in-flight result and clears UI when the account lifetime changes', async () => {
++    mocks.query.mockResolvedValue({ data: [job('completed')], error: null });
++    const finishers: ((value: { data: File; error: null }) => void)[] = [];
++    mocks.download.mockImplementation(() => new Promise(resolve => { finishers.push(resolve); }));
++    const { rerender } = render(<AudioCleaner />); fireEvent.click(await screen.findByRole('button', { name: 'Listen to result' }));
++    await waitFor(() => expect(mocks.download).toHaveBeenCalledTimes(2));
++    mocks.query.mockResolvedValue({ data: [], error: null });
++    mocks.auth = { user: { id: 'owner-b' }, principalRevision: 2 }; rerender(<AudioCleaner />);
++    finishers.forEach(finish => finish({ data: wav(), error: null }));
++    await waitFor(() => expect(screen.queryByRole('link', { name: 'Download cleaned WAV' })).not.toBeInTheDocument());
++    expect(URL.createObjectURL).not.toHaveBeenCalled();
++  });
++  it('automatically loads the previews when this page’s submitted job completes', async () => {
++    let submittedId = '';
++    mocks.rpc.mockImplementation(async (name, args) => {
++      if (name === 'audio_prototype_submit') {
++        submittedId = args.job_id;
++        mocks.query.mockResolvedValue({ data: [{ ...job('completed'), id: submittedId }], error: null });
++      }
++      return { error: null };
++    });
++    mocks.download.mockResolvedValue({ data: wav(), error: null });
++    render(<AudioCleaner />); pick();
++    await waitFor(() => expect(screen.getByRole('button', { name: 'Clean recording' })).toBeEnabled());
++    fireEvent.click(screen.getByRole('button', { name: 'Clean recording' }));
++    expect(await screen.findByRole('link', { name: 'Download cleaned WAV' })).toBeVisible();
++    expect(mocks.download).toHaveBeenCalledWith(`owner-a/${submittedId}/output.wav`);
++  });
++  it('reads a real header rather than trusting extension or file size', async () => {
++    expect(await inspectRecording(wav(2))).toEqual({ duration: 2, channels: 1, sampleRate: 8000 });
++    await expect(inspectRecording(wav(1, 'test.mp3'))).rejects.toThrow('WAV');
++  });
++});

@@ -1,0 +1,133 @@
+{
+  "date": "2026-11-24",
+  "owner_feedback": "Speech/background separation was poor",
+  "clarified_goal": "Hiss, room noise or echo",
+  "diagnosis": "Semantic speech selection retained almost the whole mixture; no speech denoiser or dedicated dereverb was applied.",
+  "full_sam_signal": {
+    "energy_retained_fraction": 0.9598117084302081,
+    "correlation": 0.9945830430199599,
+    "residual_rms_dbfs": -78.91832659793415
+  },
+  "comparison": {
+    "purpose": "Owner-reported poor hiss/room-noise/echo result; same20s source comparisons",
+    "cloud_ai": false,
+    "reconstruction": false,
+    "loudness_target_lufs": -25.658306857170242,
+    "limitations": [
+      "No clean ground truth or human quality approval. Quiet/active masks are signal proxies. Do not infer word fidelity.",
+      "Alternative engines operate on original, not SAM output, to isolate the effect of routing.",
+      "Previews use only attenuation for level matching; full originals and old outputs retained."
+    ],
+    "cases": {
+      "original20": {
+        "duration_seconds": 20.0,
+        "sample_rate": 48000,
+        "frames": 960000,
+        "channels": 1,
+        "measurements": {
+          "lufs": -25.5575436323488,
+          "true_peak_dbtp": -3.780660376183299
+        },
+        "preview_gain_db": -0.10076322482144207,
+        "quiet_proxy_dbfs": -48.857502536645605,
+        "fixed_quiet_window_11_3_12_7_dbfs": -47.89669415961259,
+        "high_energy_proxy_dbfs": -22.108862631936574,
+        "speech_floor_spread_proxy_db": 26.421053556100674,
+        "source_sha256": "0490faeac1179de4366e09b1d14fce807a6d30e149117a3518dcde75d4e290de",
+        "preview_sha256": "e7c97ea4ba30ab008bd4689b6dd60acc6044c1b55af5b0874f475dbb770c6b34",
+        "quiet_proxy_change_db": 0.0,
+        "fixed_quiet_proxy_change_db": 0.0
+      },
+      "sam_speech20": {
+        "duration_seconds": 20.0,
+        "sample_rate": 48000,
+        "frames": 960000,
+        "channels": 1,
+        "measurements": {
+          "lufs": -25.658306857170242,
+          "true_peak_dbtp": -4.442151642931396
+        },
+        "preview_gain_db": 0,
+        "quiet_proxy_dbfs": -48.78408979052474,
+        "fixed_quiet_window_11_3_12_7_dbfs": -47.840245651395364,
+        "high_energy_proxy_dbfs": -22.210577765489845,
+        "speech_floor_spread_proxy_db": 26.18854809683446,
+        "source_sha256": "048cb0c3f4c325effd36deb7d9b77ac5fe73b56ff18f44e2b77095eba5bb770b",
+        "preview_sha256": "507a740adb658c791814257304b0de669c3ff3e1a2660b82180006914cd841c2",
+        "quiet_proxy_change_db": 0.07341274612086579,
+        "fixed_quiet_proxy_change_db": 0.05644850821722969
+      },
+      "studio20": {
+        "duration_seconds": 20.0,
+        "sample_rate": 48000,
+        "frames": 960000,
+        "channels": 1,
+        "measurements": {
+          "lufs": -25.557543670394864,
+          "true_peak_dbtp": -3.6521699007995165
+        },
+        "preview_gain_db": -0.10076318677537799,
+        "quiet_proxy_dbfs": -73.62736804705352,
+        "fixed_quiet_window_11_3_12_7_dbfs": -85.61817883878048,
+        "high_energy_proxy_dbfs": -22.076386156043,
+        "speech_floor_spread_proxy_db": 64.08743023902841,
+        "source_sha256": "a0c8696a8c9efae23eb8aae4a3da0132e12d910dec9044207346d4fd15bb8e97",
+        "preview_sha256": "162699f95d660ab031f71debc856c02508e5f04f5e42318eb10e32a11a936ac3",
+        "actual_enhanced_units": 1,
+        "reverted_units": 0,
+        "runtime_device": "cpu",
+        "reconstruction": false,
+        "quiet_proxy_change_db": -24.769865510407918,
+        "fixed_quiet_proxy_change_db": -37.72148467916789
+      },
+      "studio-pro20": {
+        "duration_seconds": 20.0,
+        "sample_rate": 48000,
+        "frames": 960000,
+        "channels": 1,
+        "measurements": {
+          "lufs": -25.55754362259376,
+          "true_peak_dbtp": -3.6023602653594726
+        },
+        "preview_gain_db": -0.10076323457648328,
+        "quiet_proxy_dbfs": -64.75333274113336,
+        "fixed_quiet_window_11_3_12_7_dbfs": -69.27514194613182,
+        "high_energy_proxy_dbfs": -22.089129837613516,
+        "speech_floor_spread_proxy_db": 47.22534511149891,
+        "source_sha256": "5882051de2474bf8a24884672723a946072a703e600c830f9ea4e22bd118420b",
+        "preview_sha256": "f10186296f91e57ed9943eae02815af7ef83482f3d592b6162439c4114c88e8b",
+        "actual_enhanced_units": 1,
+        "reverted_units": 0,
+        "runtime_device": "mps",
+        "reconstruction": false,
+        "quiet_proxy_change_db": -15.895830204487758,
+        "fixed_quiet_proxy_change_db": -21.37844778651923
+      },
+      "dereverb20": {
+        "duration_seconds": 20.0,
+        "sample_rate": 48000,
+        "frames": 960000,
+        "channels": 1,
+        "measurements": {
+          "lufs": -25.557543607431366,
+          "true_peak_dbtp": -3.7841309686032085
+        },
+        "preview_gain_db": -0.10076324973887552,
+        "quiet_proxy_dbfs": -48.76851697654831,
+        "fixed_quiet_window_11_3_12_7_dbfs": -47.99071118851468,
+        "high_energy_proxy_dbfs": -22.111335384761,
+        "speech_floor_spread_proxy_db": 26.506663860802917,
+        "source_sha256": "0f1997e5ecb481a57b5a18a32df4f3dd7167e2398ebc7794d1825af8741bbb7b",
+        "preview_sha256": "254cc45914f57073f34356060c5611e34751b1c72ed44514ecb5af4cd1bb314e",
+        "actual_enhanced_units": 1,
+        "reverted_units": 0,
+        "runtime_device": "mps",
+        "reconstruction": false,
+        "quiet_proxy_change_db": 0.0889855600972922,
+        "fixed_quiet_proxy_change_db": -0.09401702890208696
+      }
+    }
+  },
+  "new_candidates_human_approved": false,
+  "production_engine_changed": false
+}

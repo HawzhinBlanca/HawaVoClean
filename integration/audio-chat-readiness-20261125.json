@@ -1,0 +1,140 @@
+{
+  "date": "2026-11-25",
+  "status": "deployed_worker_restored",
+  "cloud_ai": false,
+  "scope": "Real local text planner audit and narrow correction; no broader conversational-audio feature added.",
+  "implementation_sha256": "912b65e6001395f72e871f7e4c19eec0ee5d9cde92521b0ca048e5c0c3cbff08",
+  "checks": {
+    "related_regressions_passed": 157,
+    "automatic_assessment_phrase_fixed": true,
+    "extra_operations_still_clarify": true,
+    "offline_fallback_does_not_offer_unsupported_desktop_tools": true,
+    "instruction_cases_checked": 9,
+    "confirmed_successful_local_model_plans": 5,
+    "clarifications_of_unsupported_or_ambiguous_requests": 4
+  },
+  "actual_model_cases": [
+    {
+      "case": "automatic",
+      "instruction": "Analyze this recording and clean only what needs fixing.",
+      "operation": "clean",
+      "target": null,
+      "cleanup_profile": "auto",
+      "strength": 1,
+      "provider": "ollama",
+      "explanation": "Analyzing the recording to automatically assess and clean speech without altering the original content.",
+      "seconds": 4.695
+    },
+    {
+      "case": "natural_hiss",
+      "instruction": "Reduce the background hiss and keep the voice natural.",
+      "operation": "clean",
+      "target": null,
+      "cleanup_profile": "auto",
+      "strength": 1,
+      "provider": "ollama",
+      "explanation": "This will automatically assess and clean the recording to reduce background hiss while keeping the voice natural.",
+      "seconds": 2.457
+    },
+    {
+      "case": "extract",
+      "instruction": "Keep only the flute.",
+      "operation": "extract",
+      "target": "flute",
+      "cleanup_profile": null,
+      "strength": 1.0,
+      "provider": "ollama",
+      "explanation": "Extracting the flute sound from the recording.",
+      "seconds": 2.089
+    },
+    {
+      "case": "remove",
+      "instruction": "Remove the voices.",
+      "operation": "remove",
+      "target": "speech",
+      "cleanup_profile": null,
+      "strength": 1.0,
+      "provider": "ollama",
+      "explanation": "Removing the voices will return the other sounds without speech.",
+      "seconds": 2.699
+    },
+    {
+      "case": "natural_voice",
+      "instruction": "Make it cleaner but do not change my voice.",
+      "operation": "clean",
+      "target": null,
+      "cleanup_profile": "auto",
+      "strength": 1,
+      "provider": "ollama",
+      "explanation": "Cleaning the recording while preserving the voice naturally.",
+      "seconds": 2.698
+    },
+    {
+      "case": "regional",
+      "instruction": "Make the last sentence louder.",
+      "operation": "clarify",
+      "explanation": "This request processes the whole recording. Please name one sound to keep or remove without a time range.",
+      "seconds": 0.0
+    },
+    {
+      "case": "multiple_changes",
+      "instruction": "Remove echo, reduce noise, and level the voice.",
+      "operation": "clarify",
+      "explanation": "Please restate the sound to keep or remove; I could not safely match that request.",
+      "seconds": 2.274
+    },
+    {
+      "case": "negation",
+      "instruction": "Do not remove the flute.",
+      "operation": "clarify",
+      "explanation": "Please clarify what you want to achieve since 'Do not remove the flute' alone does not authorize an edit.",
+      "seconds": 2.3
+    },
+    {
+      "case": "revision",
+      "instruction": "Make it less processed than that.",
+      "operation": "clarify",
+      "explanation": "Could you clarify what specific aspects of the recording you want to reduce in terms of processing?",
+      "seconds": 2.156
+    }
+  ],
+  "capabilities": {
+    "audio_engine": "Measures speech/noise,mains lines,levels,clipping and uncertain content; compares guarded treatments and verifies final audio.",
+    "chat": "Local text instructions select one whole-recording cleanup,extract or remove operation.",
+    "originals": "Each request starts from the original recording.",
+    "history": "Website records clarification turns,not a persistent sequence of completed edits."
+  },
+  "limitations": [
+    "Text planner does not receive audio findings or listen to the recording.",
+    "No perfect intent recognition or perceptual-quality guarantee.",
+    "No general multi-step/region editor,conversational edit-strength revision or word-fidelity qualification.",
+    "Echo estimates and sound separation remain experimental."
+  ],
+  "engine_pilot": {
+    "source": "Approved Lamo first20s",
+    "instruction": "Analyze this recording and clean only what needs fixing.",
+    "operation": "clean",
+    "outcome": "processed",
+    "cleanup_profile": "auto",
+    "local_planner_provider": "ollama",
+    "frames": 960000,
+    "sample_rate": 48000,
+    "channels": 1,
+    "cloud_ai": false,
+    "reconstruction_applied": false,
+    "result_sha256": "e4da04f669648ba3d70e26618dac7fa788d7c689eadb33920d8652aaf3514872"
+  },
+  "functional_self_test": {
+    "passed": true,
+    "seconds": 51.250133583991555,
+    "operation": "extract",
+    "provider": "mps",
+    "cloud_ai": false,
+    "reconstruction_applied": false,
+    "engine_commit": "1b2e2be49d4e660426ae791c8c09506210a1fa5f"
+  },
+  "engine_source_commit": "1b2e2be49d4e660426ae791c8c09506210a1fa5f",
+  "worker_running": true,
+  "source_bound_receipt_valid": true,
+  "frontend_database_and_permissions_unchanged": true
+}

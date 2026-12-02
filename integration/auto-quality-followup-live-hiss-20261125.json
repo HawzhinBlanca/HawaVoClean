@@ -1,0 +1,19 @@
+{
+  "date": "2026-11-25",
+  "source_commit": "b4009223b9b29da1f0349e8b15d0138c23a3b133",
+  "url": "https://hawzhin.app/audio-cleaner",
+  "case": "Known added-hiss control derived from owner-approved processed B",
+  "mode": "automatic",
+  "result_download_matches_local_candidate_bytes": true,
+  "original_download_matches_uploaded_bytes": true,
+  "original_sha256": "fc8726f67dc3b30889e3c94b27d8c6b1570a9b5c188db5561d9482d2ee9e2881",
+  "result_sha256": "dc6e3562b21333eb17d3a1baf9c49d19478ac7216b3f4b9bc6b3ac0db5b37ada",
+  "frames": 1152000,
+  "sample_rate": 48000,
+  "channels": 1,
+  "subtype": "PCM_24",
+  "cloud_ai": false,
+  "reconstruction_checked": false,
+  "observed_ui": "Your recording is ready; Speech noise reduction; Original/Result comparison; Match listening level enabled.",
+  "limitation": "Synthetic development control,not independent naturalness or word-fidelity qualification."
+}

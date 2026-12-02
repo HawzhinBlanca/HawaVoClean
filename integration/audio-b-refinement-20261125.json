@@ -1,0 +1,601 @@
+{
+  "date": "2026-11-25",
+  "owner_preference": "B / Studio DeepFilterNet3 over A / Studio Pro MossFormer2",
+  "cloud_ai": false,
+  "reconstruction": false,
+  "production_changed": false,
+  "limitations": [
+    "NISQA is an offline non-reference prediction, not listening approval or word-fidelity proof.",
+    "Quiet masks are taken from source energy; not ground-truth speech/noise labels or measured SNR.",
+    "Raw pipeline reports guard the neural stages; the explicit 95% blend is a subsequent aligned edit.",
+    "Dedicated dereverb trial is not evidence that reverb was present or removed."
+  ],
+  "preview_target_lufs": -25.658306857170242,
+  "same20s": {
+    "original20": {
+      "lufs": -25.5575436323488,
+      "local_nisqa_v2": {
+        "mos": 3.17,
+        "noisiness": 2.673,
+        "discontinuity": 4.328,
+        "coloration": 3.543,
+        "loudness": 3.933,
+        "confidence": 0.92,
+        "backend": "nisqa_v2",
+        "calibrated": true
+      },
+      "quiet_source_mask_delta_db": 0.0,
+      "fixed_pause_delta_db": 0.0,
+      "high_energy_mask_delta_db": 0.0,
+      "preview_gain_db": -0.10076322482144207,
+      "preview_lufs": -25.65830674477115,
+      "preview_peak_dbfs": -3.903576374053955,
+      "preview_sha256": "b79d294ddd4d5244c0c4b073b1046ca52b78bea11feb5f32597432db28882ee4"
+    },
+    "studio-pro20": {
+      "lufs": -25.55754362259376,
+      "local_nisqa_v2": {
+        "mos": 4.098,
+        "noisiness": 3.719,
+        "discontinuity": 4.492,
+        "coloration": 4.035,
+        "loudness": 4.394,
+        "confidence": 0.92,
+        "backend": "nisqa_v2",
+        "calibrated": true
+      },
+      "quiet_source_mask_delta_db": -10.773219744721786,
+      "fixed_pause_delta_db": -21.378447786518862,
+      "high_energy_mask_delta_db": 0.04299341164489334,
+      "preview_gain_db": -0.10076323457648328,
+      "preview_lufs": -25.65830675172221,
+      "preview_peak_dbfs": -3.7258973121643066,
+      "preview_sha256": "1ac9b0028a5cb7a9be1f215affacdecdba115cd564b055d0167bb6a29d576c3c"
+    },
+    "studio20": {
+      "lufs": -25.557543670394864,
+      "local_nisqa_v2": {
+        "mos": 4.646,
+        "noisiness": 4.476,
+        "discontinuity": 4.662,
+        "coloration": 4.274,
+        "loudness": 4.6,
+        "confidence": 0.92,
+        "backend": "nisqa_v2",
+        "calibrated": true
+      },
+      "quiet_source_mask_delta_db": -15.952177032763053,
+      "fixed_pause_delta_db": -37.721484679152056,
+      "high_energy_mask_delta_db": 0.07015437808668068,
+      "preview_gain_db": -0.10076318677537799,
+      "preview_lufs": -25.658306722910396,
+      "preview_peak_dbfs": -3.774951457977295,
+      "preview_sha256": "c935fc677f8bdedc68c665c065c0e40ca4558346ab5738c49becde2f0a3cec49"
+    },
+    "b-natural20": {
+      "lufs": -25.557543652882615,
+      "local_nisqa_v2": {
+        "mos": 4.578,
+        "noisiness": 4.176,
+        "discontinuity": 4.622,
+        "coloration": 4.278,
+        "loudness": 4.575,
+        "confidence": 0.92,
+        "backend": "nisqa_v2",
+        "calibrated": true
+      },
+      "quiet_source_mask_delta_db": -15.245163136923694,
+      "fixed_pause_delta_db": -25.04963477508528,
+      "high_energy_mask_delta_db": 0.06663086442111421,
+      "preview_gain_db": -0.10076320428762742,
+      "preview_lufs": -25.6583067472861,
+      "preview_peak_dbfs": -3.7802443504333496,
+      "preview_sha256": "9fea60e5f97a4ba811ac3abb68e5018ef6ae51fe63fbc256e59104a1ee258f8c"
+    },
+    "b-dereverb20": {
+      "lufs": -25.557543686272638,
+      "local_nisqa_v2": {
+        "mos": 4.614,
+        "noisiness": 4.466,
+        "discontinuity": 4.655,
+        "coloration": 4.247,
+        "loudness": 4.579,
+        "confidence": 0.92,
+        "backend": "nisqa_v2",
+        "calibrated": true
+      },
+      "quiet_source_mask_delta_db": -15.881078323603127,
+      "fixed_pause_delta_db": -37.13896472565648,
+      "high_energy_mask_delta_db": 0.07488449496027982,
+      "preview_gain_db": -0.10076317089760423,
+      "preview_lufs": -25.65830672338835,
+      "preview_peak_dbfs": -3.7336063385009766,
+      "preview_sha256": "4e3ee31b572f771cd7b1dc76ad834e974ca26e04a9e2e4f5d9831a2e9e8d1fa7"
+    }
+  },
+  "full_B": {
+    "sample_rate": 48000,
+    "frames": 4541440,
+    "duration_s": 94.61333333333333,
+    "lufs": -24.887459446388537,
+    "summary": {
+      "units_total": 5,
+      "enhanced": 5,
+      "reverted": 0,
+      "unverified": 0,
+      "error_passthrough": 0,
+      "continuity_reverted": 0,
+      "continuity_crossfaded": 0,
+      "no_speech": 0,
+      "finish_applied": 5,
+      "finish_bypassed": 0
+    },
+    "clipped_samples": 0,
+    "quiet_windows_delta_db": {
+      "11.3-12.7": -37.61240181817732,
+      "45.6-47.2": -31.419339324829053,
+      "56.1-58.7": -39.586849485349916
+    }
+  },
+  "full_window_review": {
+    "date": "2026-11-25",
+    "cloud_ai": false,
+    "reconstruction": false,
+    "limitation": "Scores are non-reference predictions, not word verification. No speech has been transcribed or reconstructed.",
+    "windows": {
+      "0-12": {
+        "original": {
+          "mos": 3.118,
+          "noisiness": 2.581,
+          "discontinuity": 4.353,
+          "coloration": 3.441,
+          "loudness": 3.891,
+          "confidence": 0.92,
+          "backend": "nisqa_v2",
+          "calibrated": true
+        },
+        "b": {
+          "mos": 4.541,
+          "noisiness": 4.451,
+          "discontinuity": 4.595,
+          "coloration": 4.196,
+          "loudness": 4.524,
+          "confidence": 0.92,
+          "backend": "nisqa_v2",
+          "calibrated": true
+        },
+        "gentler": {
+          "mos": 4.456,
+          "noisiness": 4.126,
+          "discontinuity": 4.535,
+          "coloration": 4.198,
+          "loudness": 4.483,
+          "confidence": 0.92,
+          "backend": "nisqa_v2",
+          "calibrated": true
+        },
+        "dereverb": {
+          "mos": 4.505,
+          "noisiness": 4.444,
+          "discontinuity": 4.591,
+          "coloration": 4.168,
+          "loudness": 4.507,
+          "confidence": 0.92,
+          "backend": "nisqa_v2",
+          "calibrated": true
+        }
+      },
+      "12-24": {
+        "original": {
+          "mos": 3.214,
+          "noisiness": 2.326,
+          "discontinuity": 4.367,
+          "coloration": 3.585,
+          "loudness": 3.971,
+          "confidence": 0.918,
+          "backend": "nisqa_v2",
+          "calibrated": true
+        },
+        "b": {
+          "mos": 4.65,
+          "noisiness": 4.412,
+          "discontinuity": 4.67,
+          "coloration": 4.319,
+          "loudness": 4.626,
+          "confidence": 0.92,
+          "backend": "nisqa_v2",
+          "calibrated": true
+        },
+        "gentler": {
+          "mos": 4.543,
+          "noisiness": 4.032,
+          "discontinuity": 4.578,
+          "coloration": 4.296,
+          "loudness": 4.574,
+          "confidence": 0.92,
+          "backend": "nisqa_v2",
+          "calibrated": true
+        },
+        "dereverb": {
+          "mos": 4.606,
+          "noisiness": 4.382,
+          "discontinuity": 4.633,
+          "coloration": 4.273,
+          "loudness": 4.583,
+          "confidence": 0.92,
+          "backend": "nisqa_v2",
+          "calibrated": true
+        }
+      },
+      "24-36": {
+        "original": {
+          "mos": 2.987,
+          "noisiness": 2.469,
+          "discontinuity": 4.039,
+          "coloration": 3.202,
+          "loudness": 3.865,
+          "confidence": 0.92,
+          "backend": "nisqa_v2",
+          "calibrated": true
+        },
+        "b": {
+          "mos": 4.497,
+          "noisiness": 4.342,
+          "discontinuity": 4.606,
+          "coloration": 4.216,
+          "loudness": 4.517,
+          "confidence": 0.92,
+          "backend": "nisqa_v2",
+          "calibrated": true
+        },
+        "gentler": {
+          "mos": 4.429,
+          "noisiness": 4.031,
+          "discontinuity": 4.558,
+          "coloration": 4.172,
+          "loudness": 4.481,
+          "confidence": 0.92,
+          "backend": "nisqa_v2",
+          "calibrated": true
+        },
+        "dereverb": {
+          "mos": 4.425,
+          "noisiness": 4.31,
+          "discontinuity": 4.566,
+          "coloration": 4.169,
+          "loudness": 4.477,
+          "confidence": 0.92,
+          "backend": "nisqa_v2",
+          "calibrated": true
+        }
+      },
+      "36-48": {
+        "original": {
+          "mos": 2.849,
+          "noisiness": 2.339,
+          "discontinuity": 4.066,
+          "coloration": 2.891,
+          "loudness": 3.682,
+          "confidence": 0.92,
+          "backend": "nisqa_v2",
+          "calibrated": true
+        },
+        "b": {
+          "mos": 4.42,
+          "noisiness": 4.376,
+          "discontinuity": 4.371,
+          "coloration": 4.077,
+          "loudness": 4.427,
+          "confidence": 0.92,
+          "backend": "nisqa_v2",
+          "calibrated": true
+        },
+        "gentler": {
+          "mos": 4.356,
+          "noisiness": 4.044,
+          "discontinuity": 4.43,
+          "coloration": 4.083,
+          "loudness": 4.399,
+          "confidence": 0.92,
+          "backend": "nisqa_v2",
+          "calibrated": true
+        },
+        "dereverb": {
+          "mos": 4.337,
+          "noisiness": 4.348,
+          "discontinuity": 4.333,
+          "coloration": 3.997,
+          "loudness": 4.379,
+          "confidence": 0.92,
+          "backend": "nisqa_v2",
+          "calibrated": true
+        }
+      },
+      "48-60": {
+        "original": {
+          "mos": 2.705,
+          "noisiness": 2.322,
+          "discontinuity": 4.134,
+          "coloration": 2.885,
+          "loudness": 3.558,
+          "confidence": 0.92,
+          "backend": "nisqa_v2",
+          "calibrated": true
+        },
+        "b": {
+          "mos": 4.068,
+          "noisiness": 4.111,
+          "discontinuity": 4.247,
+          "coloration": 3.947,
+          "loudness": 4.167,
+          "confidence": 0.92,
+          "backend": "nisqa_v2",
+          "calibrated": true
+        },
+        "gentler": {
+          "mos": 3.965,
+          "noisiness": 3.786,
+          "discontinuity": 4.208,
+          "coloration": 3.96,
+          "loudness": 4.086,
+          "confidence": 0.92,
+          "backend": "nisqa_v2",
+          "calibrated": true
+        },
+        "dereverb": {
+          "mos": 4.036,
+          "noisiness": 4.08,
+          "discontinuity": 4.218,
+          "coloration": 3.882,
+          "loudness": 4.118,
+          "confidence": 0.92,
+          "backend": "nisqa_v2",
+          "calibrated": true
+        }
+      },
+      "60-72": {
+        "original": {
+          "mos": 2.551,
+          "noisiness": 2.368,
+          "discontinuity": 4.035,
+          "coloration": 2.923,
+          "loudness": 3.386,
+          "confidence": 0.92,
+          "backend": "nisqa_v2",
+          "calibrated": true
+        },
+        "b": {
+          "mos": 3.855,
+          "noisiness": 4.05,
+          "discontinuity": 4.145,
+          "coloration": 3.824,
+          "loudness": 4.204,
+          "confidence": 0.92,
+          "backend": "nisqa_v2",
+          "calibrated": true
+        },
+        "gentler": {
+          "mos": 3.749,
+          "noisiness": 3.921,
+          "discontinuity": 4.124,
+          "coloration": 3.755,
+          "loudness": 4.171,
+          "confidence": 0.92,
+          "backend": "nisqa_v2",
+          "calibrated": true
+        },
+        "dereverb": {
+          "mos": 3.856,
+          "noisiness": 4.035,
+          "discontinuity": 4.146,
+          "coloration": 3.819,
+          "loudness": 4.194,
+          "confidence": 0.92,
+          "backend": "nisqa_v2",
+          "calibrated": true
+        }
+      },
+      "72-84": {
+        "original": {
+          "mos": 2.933,
+          "noisiness": 2.714,
+          "discontinuity": 4.318,
+          "coloration": 3.468,
+          "loudness": 3.847,
+          "confidence": 0.92,
+          "backend": "nisqa_v2",
+          "calibrated": true
+        },
+        "b": {
+          "mos": 4.27,
+          "noisiness": 4.132,
+          "discontinuity": 4.369,
+          "coloration": 4.042,
+          "loudness": 4.301,
+          "confidence": 0.92,
+          "backend": "nisqa_v2",
+          "calibrated": true
+        },
+        "gentler": {
+          "mos": 4.192,
+          "noisiness": 4.038,
+          "discontinuity": 4.425,
+          "coloration": 4.104,
+          "loudness": 4.318,
+          "confidence": 0.92,
+          "backend": "nisqa_v2",
+          "calibrated": true
+        },
+        "dereverb": {
+          "mos": 4.243,
+          "noisiness": 4.118,
+          "discontinuity": 4.349,
+          "coloration": 3.985,
+          "loudness": 4.271,
+          "confidence": 0.92,
+          "backend": "nisqa_v2",
+          "calibrated": true
+        }
+      },
+      "84-94.61333333333333": {
+        "original": {
+          "mos": 3.099,
+          "noisiness": 2.651,
+          "discontinuity": 4.231,
+          "coloration": 3.38,
+          "loudness": 3.96,
+          "confidence": 0.92,
+          "backend": "nisqa_v2",
+          "calibrated": true
+        },
+        "b": {
+          "mos": 4.377,
+          "noisiness": 4.279,
+          "discontinuity": 4.479,
+          "coloration": 4.037,
+          "loudness": 4.368,
+          "confidence": 0.92,
+          "backend": "nisqa_v2",
+          "calibrated": true
+        },
+        "gentler": {
+          "mos": 4.375,
+          "noisiness": 4.1,
+          "discontinuity": 4.534,
+          "coloration": 4.099,
+          "loudness": 4.402,
+          "confidence": 0.92,
+          "backend": "nisqa_v2",
+          "calibrated": true
+        },
+        "dereverb": {
+          "mos": 4.331,
+          "noisiness": 4.238,
+          "discontinuity": 4.457,
+          "coloration": 3.978,
+          "loudness": 4.329,
+          "confidence": 0.92,
+          "backend": "nisqa_v2",
+          "calibrated": true
+        }
+      }
+    },
+    "listening": {
+      "full": {
+        "target_lufs": -24.887459513048842,
+        "files": {
+          "original": {
+            "frames": 4541440,
+            "sample_rate": 48000,
+            "lufs": -24.887459380397964,
+            "gain_db": -6.347505632220418e-08,
+            "peak_dbfs": -1.2009334564208984
+          },
+          "b": {
+            "frames": 4541440,
+            "sample_rate": 48000,
+            "lufs": -24.887459446388537,
+            "gain_db": -6.666030571977899e-08,
+            "peak_dbfs": -0.9139743447303772
+          },
+          "gentler": {
+            "frames": 4541440,
+            "sample_rate": 48000,
+            "lufs": -24.887459445227673,
+            "gain_db": -6.782116912518177e-08,
+            "peak_dbfs": -0.925848126411438
+          },
+          "dereverb": {
+            "frames": 4541440,
+            "sample_rate": 48000,
+            "lufs": -24.887459513048842,
+            "gain_db": 0.0,
+            "peak_dbfs": -0.8580381870269775
+          }
+        }
+      },
+      "later40-60": {
+        "target_lufs": -25.156690762106553,
+        "files": {
+          "original": {
+            "frames": 960000,
+            "sample_rate": 48000,
+            "lufs": -25.156690604786345,
+            "gain_db": -0.6942646480810524,
+            "peak_dbfs": -4.886279582977295
+          },
+          "b": {
+            "frames": 960000,
+            "sample_rate": 48000,
+            "lufs": -25.156690762106553,
+            "gain_db": 0.0,
+            "peak_dbfs": -4.8757781982421875
+          },
+          "gentler": {
+            "frames": 960000,
+            "sample_rate": 48000,
+            "lufs": -25.156690624833363,
+            "gain_db": -0.002906405256815958,
+            "peak_dbfs": -4.8957929611206055
+          },
+          "dereverb": {
+            "frames": 960000,
+            "sample_rate": 48000,
+            "lufs": -25.156690674771347,
+            "gain_db": -0.008883485100476207,
+            "peak_dbfs": -4.865024566650391
+          }
+        }
+      },
+      "later60-72": {
+        "target_lufs": -24.844549422145494,
+        "files": {
+          "original": {
+            "frames": 576000,
+            "sample_rate": 48000,
+            "lufs": -24.84454933874095,
+            "gain_db": 0.0,
+            "peak_dbfs": -1.2009334564208984
+          },
+          "b": {
+            "frames": 576000,
+            "sample_rate": 48000,
+            "lufs": -24.84454927295709,
+            "gain_db": -0.1245529580563911,
+            "peak_dbfs": -1.038527250289917
+          },
+          "gentler": {
+            "frames": 576000,
+            "sample_rate": 48000,
+            "lufs": -24.84454931319097,
+            "gain_db": -0.11797728053068113,
+            "peak_dbfs": -1.043825626373291
+          },
+          "dereverb": {
+            "frames": 576000,
+            "sample_rate": 48000,
+            "lufs": -24.84454934901968,
+            "gain_db": -0.13205853799503942,
+            "peak_dbfs": -0.9900965690612793
+          }
+        }
+      }
+    }
+  },
+  "full_dereverb_pipeline_summary": {
+    "units_total": 7,
+    "enhanced": 5,
+    "reverted": 0,
+    "unverified": 0,
+    "error_passthrough": 0,
+    "continuity_reverted": 0,
+    "continuity_crossfaded": 0,
+    "no_speech": 2,
+    "finish_applied": 5,
+    "finish_bypassed": 0
+  },
+  "decision": "Keep owner-preferred B as reference: no demonstrated benefit from 95% blend or dedicated dereverb; full-result listening pending.",
+  "source_state": "e223588 with a new local investigation receipt; no production source or model-lock changes.",
+  "same20s_quiet_mask_method": "20 ms frames; lowest source-power quintile. This differs from the earlier summary mask; fixed 11.3-12.7 s pause is directly comparable.",
+  "owner_naturalness_feedback": "B already sounds natural"
+}

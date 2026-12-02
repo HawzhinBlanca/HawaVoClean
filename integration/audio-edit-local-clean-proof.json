@@ -1,0 +1,33 @@
+{
+  "verified_at": "2026-11-24",
+  "transport": "local CLI real engine",
+  "instruction": "Clean noise gently",
+  "planner": {
+    "fallback_reason": null,
+    "provider": "ollama"
+  },
+  "outcome": "processed",
+  "operation": "clean",
+  "requested_cleanup": {
+    "profile": "production",
+    "strength": 0.6
+  },
+  "cloud_ai": false,
+  "reconstruction_applied": false,
+  "audio": {
+    "sample_rate": 48000,
+    "channels": 1,
+    "frames": 960000
+  },
+  "artifacts": {
+    "reference.wav": {
+      "bytes": 3840080,
+      "sha256": "ca6b1bbbab2ed93cdae92b708de7ac7092dbcf7cf48074cab391659dbddbfe58"
+    },
+    "result.wav": {
+      "bytes": 2880044,
+      "sha256": "0b0ba7edfbe1643ca346a08a95eb986710de2e78ac1752041895e82f9c6b8e0b"
+    }
+  },
+  "scope": "Integration/integrity evidence; no human perceptual or vendor comparison qualification."
+}

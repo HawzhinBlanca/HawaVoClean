@@ -1,3 +1,4 @@
+import { useI18n } from '../state/i18n';
 import { useStore } from '../state/store';
 
 interface TileProps {
@@ -17,6 +18,7 @@ function fmt(v: number | null | undefined, digits: number): string {
 }
 
 function Tile({ label, unit, orig, clean, hasCleaned, better, digits = 1 }: TileProps) {
+  const { t } = useI18n();
   const hasOrig = orig !== null && orig !== undefined && Number.isFinite(orig);
   const hasClean = hasCleaned && clean !== null && clean !== undefined && Number.isFinite(clean);
   let delta: number | null = null;
@@ -28,21 +30,12 @@ function Tile({ label, unit, orig, clean, hasCleaned, better, digits = 1 }: Tile
   }
   const deltaText =
     delta !== null ? `${delta > 0 ? '+' : delta < 0 ? '−' : '±'}${Math.abs(delta).toFixed(digits)}` : null;
-  // A meter with no signal is still a meter: the key dims, the value holds an
-  // em-dash at full size so the tile keeps its height, and the delta row
-  // carries a skeleton bar where the number will land (it shimmers while the
-  // clip is being analyzed — see interaction.css).
   const dataState = hasClean ? 'ab' : hasOrig ? 'single' : 'empty';
-  // D1 · read as separate nodes the tile is a pile of loose numbers — "Noise
-  // floor", "−84.7", "dB", "−48.5", "−36.2" — with the one mark that says how
-  // they relate (the delta operator) already hidden as decoration. The tile is
-  // therefore named as a whole and its interior is hidden from assistive
-  // technology, so it is announced once, as the sentence it draws.
   const say = hasClean
-    ? `${label}: ${fmt(clean, digits)} ${unit}, from ${fmt(orig, digits)} ${unit}, change ${deltaText ?? '—'} ${unit}`
+    ? `${label}: ${fmt(clean, digits)} ${unit}, ${t.mtSayFrom} ${fmt(orig, digits)} ${unit}, ${t.mtSayChange} ${deltaText ?? '—'} ${unit}`
     : hasOrig
-      ? `${label}: ${fmt(orig, digits)} ${unit}, original only`
-      : `${label}: not measured yet`;
+      ? `${label}: ${fmt(orig, digits)} ${unit}, ${t.mtSayOriginalOnly}`
+      : `${label}: ${t.mtSayNotMeasured}`;
   return (
     <div className="tile" data-state={dataState} role="group" aria-label={say}>
       <div className="k" aria-hidden="true">
@@ -61,22 +54,18 @@ function Tile({ label, unit, orig, clean, hasCleaned, better, digits = 1 }: Tile
       <div className="sub" aria-hidden="true">
         {hasClean ? (
           <>
-            {/* This row used to read `−24.9 → +3.2`, which every reader parses
-                as before → after — and +3.2 is not the after value, it is the
-                change. The arrow is replaced by the delta operator, which can
-                only be read one way. */}
-            <span className="orig" title="Original">
+            <span className="orig" title={t.original}>
               {fmt(orig, digits)}
             </span>
             <span className="op" aria-hidden="true">
               Δ
             </span>
-            <span className={`delta${deltaCls}`} title="Change after cleaning">
+            <span className={`delta${deltaCls}`} title={t.mtChangeTitle}>
               {deltaText ?? '—'}
             </span>
           </>
         ) : hasOrig ? (
-          <span className="tag">original</span>
+          <span className="tag">{t.mtOriginalTag}</span>
         ) : (
           <span className="skel" aria-hidden="true" />
         )}
@@ -86,13 +75,14 @@ function Tile({ label, unit, orig, clean, hasCleaned, better, digits = 1 }: Tile
 }
 
 export function MetricsTiles() {
+  const { t } = useI18n();
   const original = useStore((s) => s.original);
   const cleaned = useStore((s) => s.cleaned);
   const hasCleaned = Boolean(cleaned);
   return (
-    <div className="metrics" role="group" aria-label="Loudness and noise measurements">
+    <div className="metrics" role="group" aria-label={t.mtGroupAria}>
       <Tile
-        label="Integrated"
+        label={t.mtIntegrated}
         unit="LUFS"
         orig={original?.loudness.integrated_lufs}
         clean={cleaned?.loudness.integrated_lufs}
@@ -100,7 +90,7 @@ export function MetricsTiles() {
         better="none"
       />
       <Tile
-        label="True peak"
+        label={t.mtTruePeak}
         unit="dBTP"
         orig={original?.loudness.true_peak_dbtp}
         clean={cleaned?.loudness.true_peak_dbtp}
@@ -108,7 +98,7 @@ export function MetricsTiles() {
         better="none"
       />
       <Tile
-        label="Noise floor"
+        label={t.mtNoiseFloor}
         unit="dB"
         orig={original?.noise_floor_db}
         clean={cleaned?.noise_floor_db}

@@ -1,0 +1,24 @@
+{
+  "checked_at": "2026-11-24T21:59:35.011853+00:00",
+  "url": "https://hawzhin.app/audio-cleaner",
+  "website_commit": "6e5816c7",
+  "served_main_asset": "/assets/index-CSoMbvqO.js",
+  "publisher_observed": "Your website was updated",
+  "verified_in_authenticated_browser": true,
+  "cleanup_treatment_names_shown": true,
+  "correct_cleanup_qualification_shown": true,
+  "duplicate_listening_guidance_removed": true,
+  "matched_listening_enabled": true,
+  "ab_playhead_seconds": [
+    0.5,
+    0.5,
+    0.5
+  ],
+  "native_duration_seconds": 94.613333,
+  "cloud_ai": false,
+  "frontend_checks": 46,
+  "locked_dependency_build_passed": true,
+  "typescript_passed": true,
+  "direct_http_probe": "403; release was verified through the authenticated rendered website instead.",
+  "screenshot": "Private local evidence retained; no account screenshot committed."
+}

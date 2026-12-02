@@ -1,0 +1,19 @@
+{
+  "date": "2026-11-24",
+  "url": "https://hawzhin.app/audio-cleaner",
+  "quiet_selection": {
+    "instruction": "Keep only the flute",
+    "observed": "The selected sound is very quiet. The target may be absent or was not isolated reliably. Listen before downloading.",
+    "downloads_remained_available": true
+  },
+  "clarification": {
+    "instruction": "Separate one of the voices",
+    "observed_question": "Please specify which voice you want to separate or what distinguishes the voice.",
+    "source_retained": true,
+    "reply": "Keep all speech instead",
+    "observed_outcome": "completed",
+    "observed_target": "speech"
+  },
+  "cloud_ai": false,
+  "reconstruction_applied": false
+}

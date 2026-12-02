@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { useI18n } from '../state/i18n';
 import { useStore } from '../state/store';
 import { IconCancel, IconWarn } from './Icons';
 import { Led } from './Led';
@@ -43,14 +44,9 @@ function useReservedStrip(active: boolean): (el: HTMLDivElement | null) => void 
 }
 
 export function Footer() {
+  const { t } = useI18n();
   const statusLine = useStore((s) => s.statusLine);
   const error = useStore((s) => s.error);
-  // Honesty · the label said ENGINE ERROR over everything that ever reached
-  // this bar. It was measured saying it over a clipboard permission the
-  // browser refused, which named the wrong culprit in the largest type on the
-  // screen. Each failure now arrives with its own source (state/errors.ts,
-  // `failureSource`); anything that somehow arrives without one says the
-  // neutral thing rather than inventing an engine to blame.
   const errorLabel = useStore((s) => s.errorLabel);
   const setError = useStore((s) => s.setError);
   const job = useStore((s) => s.job);
@@ -75,26 +71,19 @@ export function Footer() {
           {statusLine}
         </span>
         <span className="meta">
-          {job ? `job ${job.id.slice(0, 10)}${job.streamConnected ? ' · live' : ''}` : 'idle'}
+          {job
+            ? `${t.footerJobPrefix} ${job.id.slice(0, 10)}${job.streamConnected ? ` · ${t.footerLive}` : ''}`
+            : t.footerIdle}
         </span>
       </footer>
-      {/* The bar used to enter and leave through `AnimatePresence`. Measured on
-          React 19 + motion 12: the exit animation runs, but the child is never
-          unmounted — the dismissed bar stays in the DOM as a `position: fixed`,
-          `z-index: 40`, opacity-0 slab 1416x38 across the bottom of the window,
-          and `elementFromPoint` at its centre still returns it. Every control
-          in that band (the whole artefact row at 1440x900) stopped responding
-          after any error had been dismissed. The entrance is now a CSS
-          animation — which the reduced-motion block already governs — and the
-          dismissal is instant, which is what a dismissal should be. */}
       {error ? (
         <div className="errbar" role="alert" ref={reserve}>
           <IconWarn />
           <span className="text" title={error}>
-            <b>{errorLabel ?? 'Error'}</b>
+            <b>{errorLabel ?? t.footerErrorFallback}</b>
             {error}
           </span>
-          <button className="dismiss" onClick={() => setError(null)} aria-label="Dismiss error">
+          <button className="dismiss" onClick={() => setError(null)} aria-label={t.footerDismissError}>
             <IconCancel size={14} />
           </button>
         </div>
