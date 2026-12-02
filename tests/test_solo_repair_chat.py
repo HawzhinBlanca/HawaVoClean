@@ -51,3 +51,55 @@ def test_long_untargeted_request_clarifies_without_result(tmp_path: Path) -> Non
     result = edit.run_website_edit(src, out, instruction="Use RE-USE")
     assert result["outcome"] == "needs_clarification" and not result["cloud_ai"]
     assert sorted(p.name for p in out.iterdir()) == ["phase.json", "summary.json"]
+
+
+@pytest.mark.parametrize("gpu_result", ["ok", "error", "truncated", "silence"])
+def test_repair_device_and_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gpu_result: str
+) -> None:
+    from collections.abc import Callable
+
+    from hawavoclean.finishing import solo_repair as repair
+
+    devices = []
+    wet = tmp_path / "wet.wav"
+    samples = np.full(16000, 0.25, dtype="float32")
+
+    def render(args: list[str], _check: Callable[[], None]) -> int:
+        dev = args[args.index("--device") + 1]
+        devices.append(dev)
+        assert not wet.exists()
+        case = gpu_result if dev == "gpu" else "ok"
+        if case == "error":
+            wet.write_bytes(b"partial")
+            return 1
+        data = (
+            samples
+            if case == "ok"
+            else samples[:200]
+            if case == "truncated"
+            else np.zeros_like(samples)
+        )
+        sf.write(wet, data, 16000, subtype="FLOAT")
+        return 0
+
+    monkeypatch.setattr(repair, "_run", render)
+    out, device = repair._render_phrase(tmp_path / "in.wav", wet, 16000, 16000, lambda: None)
+    assert devices == (["gpu"] if gpu_result == "ok" else ["gpu", "cpu"])
+    assert device == devices[-1] and np.array_equal(out, samples)
+
+
+def test_cancelled_repair_does_not_retry_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from collections.abc import Callable
+
+    from hawavoclean.finishing import solo_repair as repair
+
+    def cancel(args: list[str], _check: Callable[[], None]) -> int:
+        assert args[args.index("--device") + 1] == "gpu"
+        raise TimeoutError("cancelled")
+
+    monkeypatch.setattr(repair, "_run", cancel)
+    with pytest.raises(TimeoutError, match="cancelled"):
+        repair._render_phrase(tmp_path / "in.wav", tmp_path / "wet.wav", 16000, 16000, lambda: None)

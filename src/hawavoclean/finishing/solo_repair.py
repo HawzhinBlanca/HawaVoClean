@@ -51,6 +51,45 @@ def _run(args: list[str], check: Callable[[], None]) -> int:
                 process.wait()
 
 
+def _render_phrase(
+    clip: Path, wet: Path, rate: int, frames: int, check: Callable[[], None]
+) -> tuple[np.ndarray, str]:
+    """Prefer Metal. Retry once on CPU if the device fails or returns unusable audio."""
+    for device in ("gpu", "cpu"):
+        check()
+        # A failed device may have left a partial WAV in this private scratch directory.
+        wet.unlink(missing_ok=True)
+        status = _run(
+            [
+                str(ASSETS / "speech"),
+                "enhance",
+                str(ASSETS / "model.gguf"),
+                str(clip),
+                "-o",
+                str(wet),
+                "--device",
+                device,
+                "--chunk-size-in-seconds",
+                "10",
+            ],
+            check,
+        )
+        if status:
+            continue
+        try:
+            with sf.SoundFile(wet) as wav:
+                if (wav.samplerate, wav.channels, wav.frames) != (rate, 1, frames):
+                    continue
+                audio = wav.read(dtype="float32")
+        except (OSError, sf.SoundFileError):
+            continue
+        if audio.shape == (frames,) and np.isfinite(audio).all() and np.any(audio):
+            return audio, device
+    raise SoloRepairUnavailable(
+        "Local RE-USE did not finish this repair. Try Auto or a shorter solo phrase."
+    )
+
+
 def finish_solo_repair(
     reference: Path,
     bounds: tuple[int, int] | None,
@@ -113,28 +152,7 @@ def finish_solo_repair(
             raise SoloRepairUnavailable(
                 "The local speaker check is unavailable. Auto cleanup is available."
             )
-        status = _run(
-            [
-                str(ASSETS / "speech"),
-                "enhance",
-                str(ASSETS / "model.gguf"),
-                str(clip),
-                "-o",
-                str(wet),
-                "--device",
-                "cpu",
-                "--chunk-size-in-seconds",
-                "10",
-            ],
-            check,
-        )
-        if status:
-            raise SoloRepairUnavailable(
-                "Local RE-USE did not finish this repair. Try Auto or a shorter solo phrase."
-            )
-        y, output_rate = sf.read(wet, dtype="float32")
-        if y.shape != (len(phrase),) or output_rate != rate or not np.isfinite(y).all():
-            raise ValueError("Local repair changed the phrase timeline.")
+        y, device = _render_phrase(clip, wet, rate, len(phrase), check)
         measured = _measure(y[None], rate)
         peak, level = measured["true_peak_dbtp"], measured["lufs"]
         before = _measure(phrase[:, 0][None], rate)["lufs"]
@@ -180,7 +198,7 @@ def finish_solo_repair(
         "voice_repair": {
             "model": "NVIDIA NemotronLabs RE-USE",
             "model_sha256": CHECKSUMS["model.gguf"],
-            "device": "cpu",
+            "device": device,
             "solo_check": "passed",
             "start_s": start / rate,
             "end_s": end / rate,
